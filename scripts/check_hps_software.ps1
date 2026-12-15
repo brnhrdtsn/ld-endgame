@@ -36,7 +36,9 @@ try {
         'host.test_rf_stream_send',
         'host.test_rf_transfer',
         'host.test_rf_send_trace',
-        'host.test_record_rf'
+        'host.test_record_rf',
+        # Release packager & SD installer checks
+        'deploy.test_deploy'
     )
 
     & python -m unittest @suites -v

@@ -55,9 +55,10 @@ Canonical project: [`fpga/audio_video_board.qpf`](fpga/audio_video_board.qpf) (Q
 
 ---
 
-## Hardware Setup & Flashing
+## Hardware Setup, Prebuilt Releases & Flashing
 
-See [`docs/HARDWARE_SETUP.md`](docs/HARDWARE_SETUP.md) for the complete BOM, verified Domesday Duplicator v3.0.2 `J102` ↔ DE25-Nano `JP1` (`GPIO_0`) pinout, Quartus build + HPS-first QSPI/RBF packaging, and `SW5` switch settings. See [`docs/STANDALONE_BOOT.md`](docs/STANDALONE_BOOT.md) for the Linux boot chain and SD provisioning flow.
+- **Fastest path (no Quartus / kernel build needed):** See [`deploy/README.md`](deploy/README.md) for the turnkey SD installer (`sudo ./install.sh`) and prebuilt GitHub Release assets (`de25-qspi.jic`, `de25-sd-bundle.tar.gz`, `playback.core.rbf`).
+- **Build from source & hardware wiring:** See [`docs/HARDWARE_SETUP.md`](docs/HARDWARE_SETUP.md) for the complete BOM, verified Domesday Duplicator v3.0.2 `J102` ↔ DE25-Nano `JP1` (`GPIO_0`) pinout, Quartus build + HPS-first QSPI/RBF packaging, and `SW5` switch settings. See [`docs/STANDALONE_BOOT.md`](docs/STANDALONE_BOOT.md) for the Linux boot chain and SD layout.
 
 ---
 
@@ -98,7 +99,7 @@ python -m host.tcp_recording --bind 127.0.0.1 --port 9900 --output-dir ./capture
 ## Quick Start & Regression Tests
 
 ### 1. Production RTL Simulation + HPS/Host Python Tests (Windows + Questa FSE)
-Runs all **35 self-checking Questa testbenches** against `fpga/rtl/` plus **159 Windows Python unit tests**:
+Runs all **35 self-checking Questa testbenches** against `fpga/rtl/` plus **162 Windows Python unit tests**:
 ```powershell
 ./scripts/run_sim.ps1 -ProductionOnly
 ```
@@ -134,6 +135,7 @@ KDIR=/path/to/linux-6.12.11 ARCH=arm64 CROSS_COMPILE=aarch64-none-linux-gnu- \
 | `sim/` | Self-checking SystemVerilog testbenches for `fpga/rtl/` |
 | `decoder/` | Offline Python/NumPy NTSC/PAL FM, TBC, 3D comb, and RGB reference models & fixtures |
 | [`scripts/`](scripts/README.md) | Regression runners (`run_sim.ps1`, `check_hps_software.ps1`, `check_linux_driver.sh`, `test_hdmi_pq_metrics.py`) and ROM/font generators |
+| [`deploy/`](deploy/README.md) | Turnkey DE25-Nano SD installer (`install.sh`), systemd units, U-Boot/DT sources, and audited GitHub Release packager (`package_release.py`) |
 | [`docs/`](docs/HARDWARE_SETUP.md) | Hardware wiring/BOM/flashing guide (`HARDWARE_SETUP.md`), standalone boot guide (`STANDALONE_BOOT.md`), and technical docs |
 | [`LICENSE`](LICENSE) / [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | Licensing and upstream open-source attributions |
 

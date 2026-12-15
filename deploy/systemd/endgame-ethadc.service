@@ -1,0 +1,24 @@
+[Unit]
+Description=ld-endgame live LaserDisc RF over ETHADC
+Requires=endgame-runtime.service
+After=endgame-runtime.service network-online.target
+Wants=network-online.target
+ConditionKernelCommandLine=endgame.fabric_trial=1
+ConditionPathExists=/var/lib/ld-endgame/ethadc.env
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+Environment=ENDGAME_ETHADC_AUDIO_LOCK=/run/endgame-ui/ethadc-audio.lock
+EnvironmentFile=/var/lib/ld-endgame/ethadc.env
+ExecCondition=/usr/bin/test ${ETHADC_ENABLED} = 1
+WorkingDirectory=/opt/endgame-boot/ethadc
+CPUAffinity=1
+ExecStart=/usr/bin/python3 rf_ethadc.py --receiver ${ETHADC_RECEIVER} --port 5000 --source-port 5003 --pack-cpu 0 --sender-cpu 3
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=20
+TimeoutStopSec=12
+
+[Install]
+WantedBy=multi-user.target

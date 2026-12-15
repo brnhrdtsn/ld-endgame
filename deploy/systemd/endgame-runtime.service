@@ -1,0 +1,10 @@
+[Unit]
+Description=Prepare ld-endgame DE25 playback drivers and runtime
+Requires=endgame-fabric-trial.service
+After=endgame-fabric-trial.service
+ConditionKernelCommandLine=endgame.fabric_trial=1
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /opt/endgame-boot/prepare.sh
+RemainAfterExit=yes

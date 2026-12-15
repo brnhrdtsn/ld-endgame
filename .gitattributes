@@ -16,6 +16,10 @@
 *.cpp text eol=lf
 *.hpp text eol=lf
 *.sh text eol=lf
+*.service text eol=lf
+*.dts text eol=lf
+*.its text eol=lf
+deploy/boot/boot.cmd text eol=lf
 Makefile text eol=lf
 *.md text eol=lf
 *.json text eol=lf

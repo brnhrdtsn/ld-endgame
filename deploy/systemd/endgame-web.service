@@ -1,0 +1,11 @@
+[Unit]
+Description=ld-endgame LaserDisc playback dashboard
+Requires=endgame-runtime.service
+After=endgame-runtime.service network.target
+
+[Service]
+WorkingDirectory=/run/endgame-ui
+CPUAffinity=0
+ExecStart=/bin/sh /opt/endgame-boot/web.sh
+Restart=on-failure
+RestartSec=3

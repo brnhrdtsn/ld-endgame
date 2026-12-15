@@ -1,0 +1,13 @@
+[Unit]
+Description=ld-endgame live LaserDisc ADC playback
+Requires=endgame-runtime.service
+After=endgame-runtime.service
+
+[Service]
+WorkingDirectory=/run/endgame-ui
+ExecStart=/usr/bin/python3 -m hps.adc_live_owner --enable-adc --runtime /run/endgame-ui/playback.json --settings /var/lib/ld-endgame/settings.json
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=25
+ExecStopPost=-/bin/cp /run/endgame-ui/playback.session /var/lib/ld-endgame/session-seed

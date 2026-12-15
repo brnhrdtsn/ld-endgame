@@ -89,6 +89,7 @@
 *.mod.c
 *.mod.cmd
 *.cmd
+!deploy/boot/boot.cmd
 *.dtbo
 *.uimg
 *.exe

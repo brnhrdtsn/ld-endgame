@@ -1,0 +1,10 @@
+[Unit]
+Description=Load ld-endgame DE25 FPGA fabric via Linux FPGA Manager
+ConditionKernelCommandLine=endgame.fabric_trial=1
+After=sys-kernel-config.mount local-fs.target
+Requires=sys-kernel-config.mount
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /lib/firmware/endgame-linux-trial-v1/load.sh
+RemainAfterExit=yes

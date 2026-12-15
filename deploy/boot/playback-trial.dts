@@ -1,0 +1,11 @@
+/dts-v1/;
+/plugin/;
+
+/ {
+    fragment@0 {
+        target-path = "/fpga-region";
+        __overlay__ {
+            firmware-name = "endgame-linux-trial-v1/playback.core.rbf";
+        };
+    };
+};
