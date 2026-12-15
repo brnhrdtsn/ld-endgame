@@ -1,0 +1,746 @@
+set_global_assignment -name FAMILY "Agilex 5"
+set_global_assignment -name DEVICE A5EB013BB23BE4SCS
+set_global_assignment -name TOP_LEVEL_ENTITY audio_video_board
+set_global_assignment -name SEARCH_PATH rtl
+set_global_assignment -name SEARCH_PATH data
+set_global_assignment -name IP_SEARCH_PATHS "custom_ip/**/*"
+set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
+set_global_assignment -name NUM_PARALLEL_PROCESSORS 12
+set_global_assignment -name MAX_BALANCING_DSP_BLOCKS 188
+set_global_assignment -name IP_FILE "ip/EMIF_Qsys_emif_io96b_lpddr4_0.ip"
+set_global_assignment -name IP_FILE "ip/EMIF_Qsys_iopll_0.ip"
+set_global_assignment -name IP_FILE "ip/pixel_pll.ip"
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to CLOCK1_50
+set_location_assignment PIN_V16  -to CLOCK1_50
+set_instance_assignment -name IO_STANDARD "1.1-V TRUE DIFFERENTIAL SIGNALING" -to LPDDR4B_REFCLK_p
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_CS_n
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_CA[0]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_CA[1]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_CA[2]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_CA[3]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_CA[4]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_CA[5]
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4B_CK
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_CKE
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4B_CK_n
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DM[0]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DM[1]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DM[2]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DM[3]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[0]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[1]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[2]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[3]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[4]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[5]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[6]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[7]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[8]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[9]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[10]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[11]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[12]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[13]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[14]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[15]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[16]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[17]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[18]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[19]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[20]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[21]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[22]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[23]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[24]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[25]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[26]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[27]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[28]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[29]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[30]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_DQ[31]
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4B_DQS[0]
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4B_DQS[1]
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4B_DQS[2]
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4B_DQS[3]
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4B_DQS_n[0]
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4B_DQS_n[1]
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4B_DQS_n[2]
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4B_DQS_n[3]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4B_RESET_n
+set_instance_assignment -name IO_STANDARD "1.1-V" -to LPDDR4B_RZQ
+set_location_assignment PIN_DK39 -to LPDDR4B_REFCLK_p
+set_location_assignment PIN_DD42 -to LPDDR4B_CS_n
+set_location_assignment PIN_DJ51 -to LPDDR4B_CA[0]
+set_location_assignment PIN_DF51 -to LPDDR4B_CA[1]
+set_location_assignment PIN_DD51 -to LPDDR4B_CA[2]
+set_location_assignment PIN_DD48 -to LPDDR4B_CA[3]
+set_location_assignment PIN_DK48 -to LPDDR4B_CA[4]
+set_location_assignment PIN_DJ48 -to LPDDR4B_CA[5]
+set_location_assignment PIN_DP47 -to LPDDR4B_CK
+set_location_assignment PIN_DJ42 -to LPDDR4B_CKE
+set_location_assignment PIN_DN45 -to LPDDR4B_CK_n
+set_location_assignment PIN_DJ59 -to LPDDR4B_DM[0]
+set_location_assignment PIN_DP66 -to LPDDR4B_DM[1]
+set_location_assignment PIN_DP10 -to LPDDR4B_DM[2]
+set_location_assignment PIN_DJ12 -to LPDDR4B_DM[3]
+set_location_assignment PIN_DJ65 -to LPDDR4B_DQ[0]
+set_location_assignment PIN_DF65 -to LPDDR4B_DQ[1]
+set_location_assignment PIN_DD59 -to LPDDR4B_DQ[2]
+set_location_assignment PIN_DJ56 -to LPDDR4B_DQ[3]
+set_location_assignment PIN_DD56 -to LPDDR4B_DQ[4]
+set_location_assignment PIN_DK56 -to LPDDR4B_DQ[5]
+set_location_assignment PIN_DD65 -to LPDDR4B_DQ[6]
+set_location_assignment PIN_DD62 -to LPDDR4B_DQ[7]
+set_location_assignment PIN_DN73 -to LPDDR4B_DQ[8]
+set_location_assignment PIN_DN74 -to LPDDR4B_DQ[9]
+set_location_assignment PIN_DP60 -to LPDDR4B_DQ[10]
+set_location_assignment PIN_DN58 -to LPDDR4B_DQ[11]
+set_location_assignment PIN_DN61 -to LPDDR4B_DQ[12]
+set_location_assignment PIN_DP61 -to LPDDR4B_DQ[13]
+set_location_assignment PIN_DN68 -to LPDDR4B_DQ[14]
+set_location_assignment PIN_DP70 -to LPDDR4B_DQ[15]
+set_location_assignment PIN_DN10 -to LPDDR4B_DQ[16]
+set_location_assignment PIN_DN17 -to LPDDR4B_DQ[17]
+set_location_assignment PIN_DP20 -to LPDDR4B_DQ[18]
+set_location_assignment PIN_DN20 -to LPDDR4B_DQ[19]
+set_location_assignment PIN_DP7  -to LPDDR4B_DQ[20]
+set_location_assignment PIN_DP22 -to LPDDR4B_DQ[21]
+set_location_assignment PIN_DN3  -to LPDDR4B_DQ[22]
+set_location_assignment PIN_DN7  -to LPDDR4B_DQ[23]
+set_location_assignment PIN_DD9  -to LPDDR4B_DQ[24]
+set_location_assignment PIN_DD12 -to LPDDR4B_DQ[25]
+set_location_assignment PIN_DJ21 -to LPDDR4B_DQ[26]
+set_location_assignment PIN_DD21 -to LPDDR4B_DQ[27]
+set_location_assignment PIN_DF21 -to LPDDR4B_DQ[28]
+set_location_assignment PIN_DD18 -to LPDDR4B_DQ[29]
+set_location_assignment PIN_DJ9  -to LPDDR4B_DQ[30]
+set_location_assignment PIN_DK9  -to LPDDR4B_DQ[31]
+set_location_assignment PIN_DK62 -to LPDDR4B_DQS[0]
+set_location_assignment PIN_DP68 -to LPDDR4B_DQS[1]
+set_location_assignment PIN_DP15 -to LPDDR4B_DQS[2]
+set_location_assignment PIN_DK18 -to LPDDR4B_DQS[3]
+set_location_assignment PIN_DJ62 -to LPDDR4B_DQS_n[0]
+set_location_assignment PIN_DN66 -to LPDDR4B_DQS_n[1]
+set_location_assignment PIN_DN15 -to LPDDR4B_DQS_n[2]
+set_location_assignment PIN_DJ18 -to LPDDR4B_DQS_n[3]
+set_location_assignment PIN_DN55 -to LPDDR4B_RESET_n
+set_location_assignment PIN_DP58 -to LPDDR4B_RZQ
+set_global_assignment -name DEVICE_INITIALIZATION_CLOCK OSC_CLK_1_125MHZ
+set_global_assignment -name PWRMGT_VOLTAGE_OUTPUT_FORMAT "LINEAR FORMAT"
+set_global_assignment -name PWRMGT_LINEAR_FORMAT_N "-12"
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to CLOCK2_50
+set_location_assignment PIN_BF23 -to CLOCK2_50
+set_instance_assignment -name IO_STANDARD "1.1-V" -to HDMI_TX_CLK
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_HS
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_VS
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[0]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[1]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[2]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[3]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[4]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[5]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[6]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[7]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[8]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[9]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[10]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[11]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[12]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[13]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[14]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[15]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[16]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[17]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[18]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[19]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[20]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[21]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[22]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_D[23]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_DE
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_I2C_SCL
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_I2C_SDA
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_TX_INT
+set_location_assignment PIN_DJ24 -to HDMI_TX_CLK
+set_location_assignment PIN_BR11 -to HDMI_TX_HS
+set_location_assignment PIN_BR14 -to HDMI_TX_VS
+set_location_assignment PIN_AV19 -to HDMI_TX_D[0]
+set_location_assignment PIN_AT11 -to HDMI_TX_D[1]
+set_location_assignment PIN_BE11 -to HDMI_TX_D[2]
+set_location_assignment PIN_AV14 -to HDMI_TX_D[3]
+set_location_assignment PIN_AT19 -to HDMI_TX_D[4]
+set_location_assignment PIN_AT14 -to HDMI_TX_D[5]
+set_location_assignment PIN_AV16 -to HDMI_TX_D[6]
+set_location_assignment PIN_AV11 -to HDMI_TX_D[7]
+set_location_assignment PIN_BH11 -to HDMI_TX_D[8]
+set_location_assignment PIN_BE14 -to HDMI_TX_D[9]
+set_location_assignment PIN_BE19 -to HDMI_TX_D[10]
+set_location_assignment PIN_BH14 -to HDMI_TX_D[11]
+set_location_assignment PIN_BV6  -to HDMI_TX_D[12]
+set_location_assignment PIN_BJ23 -to HDMI_TX_D[13]
+set_location_assignment PIN_BV4  -to HDMI_TX_D[14]
+set_location_assignment PIN_BU23 -to HDMI_TX_D[15]
+set_location_assignment PIN_BH16 -to HDMI_TX_D[16]
+set_location_assignment PIN_DA1  -to HDMI_TX_D[17]
+set_location_assignment PIN_BH19 -to HDMI_TX_D[18]
+set_location_assignment PIN_CP2  -to HDMI_TX_D[19]
+set_location_assignment PIN_CM1  -to HDMI_TX_D[20]
+set_location_assignment PIN_DA2  -to HDMI_TX_D[21]
+set_location_assignment PIN_CP1  -to HDMI_TX_D[22]
+set_location_assignment PIN_CU2  -to HDMI_TX_D[23]
+set_location_assignment PIN_CJ2  -to HDMI_TX_DE
+set_location_assignment PIN_BT1  -to HDMI_I2C_SCL
+set_location_assignment PIN_BW2  -to HDMI_I2C_SDA
+set_location_assignment PIN_CF2  -to HDMI_TX_INT
+set_instance_assignment -name IO_STANDARD "1.1-V" -to LED[0]
+set_instance_assignment -name IO_STANDARD "1.1-V" -to LED[1]
+set_instance_assignment -name IO_STANDARD "1.1-V" -to LED[2]
+set_instance_assignment -name IO_STANDARD "1.1-V" -to LED[3]
+set_instance_assignment -name IO_STANDARD "1.1-V" -to LED[4]
+set_instance_assignment -name IO_STANDARD "1.1-V" -to LED[5]
+set_instance_assignment -name IO_STANDARD "1.1-V" -to LED[6]
+set_instance_assignment -name IO_STANDARD "1.1-V" -to LED[7]
+set_location_assignment PIN_DF35 -to LED[0]
+set_location_assignment PIN_DJ32 -to LED[1]
+set_location_assignment PIN_DN22 -to LED[2]
+set_location_assignment PIN_DP23 -to LED[3]
+set_location_assignment PIN_DN25 -to LED[4]
+set_location_assignment PIN_DP25 -to LED[5]
+set_location_assignment PIN_DJ27 -to LED[6]
+set_location_assignment PIN_DP30 -to LED[7]
+set_global_assignment -name RESERVE_ALL_UNUSED_PINS "AS INPUT TRI-STATED"
+set_global_assignment -name RESERVE_ALL_UNUSED_PINS_NO_OUTPUT_GND "AS INPUT TRI-STATED"
+set_global_assignment -name IP_FILE "ip/core_pll.ip"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/video_deemphasis.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_sync.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_edge_refine.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_sample_store.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_resampler_mac.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_resampler.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_burst_measure.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_burst_lock.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_burst_tracker.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_setup_divider.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_early_coordinates.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_line_metadata.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_fm_fir.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_fm_phase.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_rf_analytic65.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_fm_conj_phase.sv"
+set_global_assignment -name MISC_FILE "data/analytic65_i.bin"
+set_global_assignment -name MISC_FILE "data/analytic65_q.bin"
+set_global_assignment -name MISC_FILE "data/analytic65_outer_i.bin"
+set_global_assignment -name MISC_FILE "data/analytic65_outer_q.bin"
+set_global_assignment -name MISC_FILE "data/fm_inv_pwl.hex"
+set_global_assignment -name MISC_FILE "data/fm_atan_pwl.hex"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_video_fm.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_rf_conditioner.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_rgb_preview.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_preview_field_ingest.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/video_cdc_fifo.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/video_axi_channel.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/video_axi_bridge.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/video_memory_emif.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/hdmi_rgb_output.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/i2c_register_master.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/edid_480p_check.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/adv7513_control.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/axil_driver_calibration.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/rf_replay_axi_mux.sv"
+set_global_assignment -name SDC_FILE "constraints/video_memory_cdc.sdc"
+set_global_assignment -name SDC_FILE "constraints/video_axi_cdc.sdc"
+set_global_assignment -name SDC_FILE "constraints/rf_stream_cdc.sdc"
+set_global_assignment -name LAST_QUARTUS_VERSION "26.1.1 Pro Edition"
+set_instance_assignment -name IO_STANDARD "1.1-V TRUE DIFFERENTIAL SIGNALING" -to LPDDR4A_REFCLK_p
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_CS_n
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_CA[0]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_CA[1]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_CA[2]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_CA[3]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_CA[4]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_CA[5]
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4A_CK
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_CKE
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4A_CK_n
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DM[0]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DM[1]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DM[2]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DM[3]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[0]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[1]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[2]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[3]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[4]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[5]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[6]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[7]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[8]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[9]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[10]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[11]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[12]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[13]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[14]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[15]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[16]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[17]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[18]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[19]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[20]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[21]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[22]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[23]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[24]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[25]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[26]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[27]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[28]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[29]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[30]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_DQ[31]
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4A_DQS[0]
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4A_DQS[1]
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4A_DQS[2]
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4A_DQS[3]
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4A_DQS_n[0]
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4A_DQS_n[1]
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4A_DQS_n[2]
+set_instance_assignment -name IO_STANDARD "DIFFERENTIAL 1.1-V LVSTL" -to LPDDR4A_DQS_n[3]
+set_instance_assignment -name IO_STANDARD "1.1-V LVSTL" -to LPDDR4A_RESET_n
+set_instance_assignment -name IO_STANDARD "1.1-V" -to LPDDR4A_RZQ
+set_location_assignment PIN_B55  -to LPDDR4A_REFCLK_p
+set_location_assignment PIN_B58  -to LPDDR4A_CS_n
+set_location_assignment PIN_B66  -to LPDDR4A_CA[0]
+set_location_assignment PIN_A68  -to LPDDR4A_CA[1]
+set_location_assignment PIN_B68  -to LPDDR4A_CA[2]
+set_location_assignment PIN_A70  -to LPDDR4A_CA[3]
+set_location_assignment PIN_B63  -to LPDDR4A_CA[4]
+set_location_assignment PIN_A66  -to LPDDR4A_CA[5]
+set_location_assignment PIN_J42  -to LPDDR4A_CK
+set_location_assignment PIN_A61  -to LPDDR4A_CKE
+set_location_assignment PIN_G42  -to LPDDR4A_CK_n
+set_location_assignment PIN_J59  -to LPDDR4A_DM[0]
+set_location_assignment PIN_T59  -to LPDDR4A_DM[1]
+set_location_assignment PIN_J27  -to LPDDR4A_DM[2]
+set_location_assignment PIN_A25  -to LPDDR4A_DM[3]
+set_location_assignment PIN_T62  -to LPDDR4A_DQ[0]
+set_location_assignment PIN_T56  -to LPDDR4A_DQ[1]
+set_location_assignment PIN_G56  -to LPDDR4A_DQ[2]
+set_location_assignment PIN_E56  -to LPDDR4A_DQ[3]
+set_location_assignment PIN_G65  -to LPDDR4A_DQ[4]
+set_location_assignment PIN_J65  -to LPDDR4A_DQ[5]
+set_location_assignment PIN_M56  -to LPDDR4A_DQ[6]
+set_location_assignment PIN_M62  -to LPDDR4A_DQ[7]
+set_location_assignment PIN_W62  -to LPDDR4A_DQ[8]
+set_location_assignment PIN_M65  -to LPDDR4A_DQ[9]
+set_location_assignment PIN_M51  -to LPDDR4A_DQ[10]
+set_location_assignment PIN_T51  -to LPDDR4A_DQ[11]
+set_location_assignment PIN_AB48 -to LPDDR4A_DQ[12]
+set_location_assignment PIN_W48  -to LPDDR4A_DQ[13]
+set_location_assignment PIN_T65  -to LPDDR4A_DQ[14]
+set_location_assignment PIN_AB62 -to LPDDR4A_DQ[15]
+set_location_assignment PIN_G24  -to LPDDR4A_DQ[16]
+set_location_assignment PIN_E24  -to LPDDR4A_DQ[17]
+set_location_assignment PIN_J35  -to LPDDR4A_DQ[18]
+set_location_assignment PIN_T32  -to LPDDR4A_DQ[19]
+set_location_assignment PIN_M32  -to LPDDR4A_DQ[20]
+set_location_assignment PIN_T24  -to LPDDR4A_DQ[21]
+set_location_assignment PIN_G35  -to LPDDR4A_DQ[22]
+set_location_assignment PIN_M24  -to LPDDR4A_DQ[23]
+set_location_assignment PIN_A22  -to LPDDR4A_DQ[24]
+set_location_assignment PIN_A23  -to LPDDR4A_DQ[25]
+set_location_assignment PIN_A33  -to LPDDR4A_DQ[26]
+set_location_assignment PIN_B33  -to LPDDR4A_DQ[27]
+set_location_assignment PIN_B30  -to LPDDR4A_DQ[28]
+set_location_assignment PIN_A36  -to LPDDR4A_DQ[29]
+set_location_assignment PIN_A20  -to LPDDR4A_DQ[30]
+set_location_assignment PIN_B22  -to LPDDR4A_DQ[31]
+set_location_assignment PIN_G62  -to LPDDR4A_DQS[0]
+set_location_assignment PIN_AB56 -to LPDDR4A_DQS[1]
+set_location_assignment PIN_G32  -to LPDDR4A_DQS[2]
+set_location_assignment PIN_B28  -to LPDDR4A_DQS[3]
+set_location_assignment PIN_E62  -to LPDDR4A_DQS_n[0]
+set_location_assignment PIN_W56  -to LPDDR4A_DQS_n[1]
+set_location_assignment PIN_E32  -to LPDDR4A_DQS_n[2]
+set_location_assignment PIN_A30  -to LPDDR4A_DQS_n[3]
+set_location_assignment PIN_M48  -to LPDDR4A_RESET_n
+set_location_assignment PIN_T48  -to LPDDR4A_RZQ
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_CLK_25
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_ENET_MDC
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_ENET_MDIO
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_ENET_RX_CLK
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_ENET_RX_CTL
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_ENET_RX_DATA[0]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_ENET_RX_DATA[1]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_ENET_RX_DATA[2]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_ENET_RX_DATA[3]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_ENET_TX_CLK
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_ENET_TX_CTL
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_ENET_TX_DATA[0]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_ENET_TX_DATA[1]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_ENET_TX_DATA[2]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_ENET_TX_DATA[3]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_GSENSOR_I2C_EN
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_GSENSOR_INT
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_I2C_SCL
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_I2C_SDA
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_KEY
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_LED
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_SD_CLK
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_SD_CMD
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_SD_DATA[0]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_SD_DATA[1]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_SD_DATA[2]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_SD_DATA[3]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_UART_RX
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_UART_TX
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_USB_CLK
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_USB_DATA[0]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_USB_DATA[1]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_USB_DATA[2]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_USB_DATA[3]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_USB_DATA[4]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_USB_DATA[5]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_USB_DATA[6]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_USB_DATA[7]
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_USB_DIR
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_USB_NXT
+set_instance_assignment -name IO_STANDARD "1.8-V" -to HPS_USB_STP
+set_location_assignment PIN_AN67 -to HPS_CLK_25
+set_location_assignment PIN_D71  -to HPS_ENET_MDC
+set_location_assignment PIN_C74  -to HPS_ENET_MDIO
+set_location_assignment PIN_BL75 -to HPS_ENET_RX_CLK
+set_location_assignment PIN_AP74 -to HPS_ENET_RX_CTL
+set_location_assignment PIN_BD74 -to HPS_ENET_RX_DATA[0]
+set_location_assignment PIN_AN71 -to HPS_ENET_RX_DATA[1]
+set_location_assignment PIN_AJ74 -to HPS_ENET_RX_DATA[2]
+set_location_assignment PIN_AJ75 -to HPS_ENET_RX_DATA[3]
+set_location_assignment PIN_BP75 -to HPS_ENET_TX_CLK
+set_location_assignment PIN_BL74 -to HPS_ENET_TX_CTL
+set_location_assignment PIN_BG74 -to HPS_ENET_TX_DATA[0]
+set_location_assignment PIN_AP75 -to HPS_ENET_TX_DATA[1]
+set_location_assignment PIN_BD75 -to HPS_ENET_TX_DATA[2]
+set_location_assignment PIN_AM74 -to HPS_ENET_TX_DATA[3]
+set_location_assignment PIN_P75  -to HPS_GSENSOR_I2C_EN
+set_location_assignment PIN_Y75  -to HPS_GSENSOR_INT
+set_location_assignment PIN_N72  -to HPS_I2C_SCL
+set_location_assignment PIN_L75  -to HPS_I2C_SDA
+set_location_assignment PIN_F75  -to HPS_KEY
+set_location_assignment PIN_AD71 -to HPS_LED
+set_location_assignment PIN_AC74 -to HPS_SD_CLK
+set_location_assignment PIN_AK69 -to HPS_SD_CMD
+set_location_assignment PIN_AF75 -to HPS_SD_DATA[0]
+set_location_assignment PIN_AC75 -to HPS_SD_DATA[1]
+set_location_assignment PIN_AN64 -to HPS_SD_DATA[2]
+set_location_assignment PIN_Y74  -to HPS_SD_DATA[3]
+set_location_assignment PIN_AD72 -to HPS_UART_RX
+set_location_assignment PIN_N71  -to HPS_UART_TX
+set_location_assignment PIN_BC64 -to HPS_USB_CLK
+set_location_assignment PIN_AN72 -to HPS_USB_DATA[0]
+set_location_assignment PIN_AY69 -to HPS_USB_DATA[1]
+set_location_assignment PIN_BC71 -to HPS_USB_DATA[2]
+set_location_assignment PIN_AU74 -to HPS_USB_DATA[3]
+set_location_assignment PIN_AY71 -to HPS_USB_DATA[4]
+set_location_assignment PIN_AU75 -to HPS_USB_DATA[5]
+set_location_assignment PIN_BC72 -to HPS_USB_DATA[6]
+set_location_assignment PIN_BP74 -to HPS_USB_DATA[7]
+set_location_assignment PIN_AY67 -to HPS_USB_DIR
+set_location_assignment PIN_BA75 -to HPS_USB_NXT
+set_location_assignment PIN_BC67 -to HPS_USB_STP
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/audio_video_board.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/reset_sync.sv"
+set_global_assignment -name SDC_FILE "constraints/hdmi_board.sdc"
+set_global_assignment -name SDC_FILE "constraints/hps_analog_stream_cdc.sdc"
+set_global_assignment -name SEED 13
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/qsys_top.sv"
+set_global_assignment -name QSYS_FILE "ip/hps_subsys/hps_subsys.qsys"
+set_global_assignment -name IP_FILE "ip/hps_subsys/ip/hps_subsys/agilex_hps.ip"
+set_global_assignment -name IP_FILE "ip/hps_subsys/ip/hps_subsys/f2sdram_adapter.ip"
+set_global_assignment -name IP_FILE "ip/hps_subsys/ip/qsys_top/emif_io96b_hps.ip"
+set_global_assignment -name IP_FILE "ip/qsys_top/clk_100.ip"
+set_global_assignment -name QIP_FILE "qsys/packed_replay/packed_replay.qip"
+
+set_global_assignment -name IP_FILE "ip/qsys_top/rst_in.ip"
+set_global_assignment -name IP_FILE "ip/qsys_top/user_rst_clkgate_0.ip"
+set_global_assignment -name IP_FILE "ip/peripheral_subsys/ip/peripheral_subsys/button_pio.ip"
+set_global_assignment -name IP_FILE "ip/peripheral_subsys/ip/peripheral_subsys/dipsw_pio.ip"
+set_global_assignment -name IP_FILE "ip/peripheral_subsys/ip/peripheral_subsys/led_pio.ip"
+set_global_assignment -name IP_FILE "ip/peripheral_subsys/ip/peripheral_subsys/pb_cpu_0.ip"
+set_global_assignment -name IP_FILE "ip/peripheral_subsys/ip/peripheral_subsys/periph_clk.ip"
+set_global_assignment -name IP_FILE "ip/peripheral_subsys/ip/peripheral_subsys/periph_rst_in.ip"
+set_global_assignment -name IP_FILE "ip/peripheral_subsys/ip/peripheral_subsys/sysid.ip"
+set_global_assignment -name QSYS_FILE "ip/peripheral_subsys/peripheral_subsys.qsys"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/rf_stream_banks.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/rf_stream_memory.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/rf_stream_picture_probe.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/rf_stream_epoch_reset.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_fm_repair.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_video_fm_repaired.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_video_early_av.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_video_early_tagged_av.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_video_rgb_av.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_rf_rgb_av.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_rf_preview_av.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_rf_memory_av.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_rf_hdmi_av.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/audio_presentation.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/audio_clock_delivery.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/audio_i2s.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/audio_video_events.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/axi_write_register.sv"
+set_global_assignment -name IP_FILE "ip/audio_pll.ip"
+set_global_assignment -name IP_FILE "ip/audio_pll_48k.ip"
+set_global_assignment -name IP_FILE "ip/audio_clk_mux.ip"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/audio_mode_csr.sv"
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_LRCLK
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_MCLK
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_SCLK
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to HDMI_I2S
+set_location_assignment PIN_BR6  -to HDMI_LRCLK
+set_location_assignment PIN_CF1  -to HDMI_MCLK
+set_location_assignment PIN_BW1  -to HDMI_SCLK
+set_location_assignment PIN_CB2  -to HDMI_I2S
+set_global_assignment -name SDC_FILE "constraints/audio_board.sdc"
+set_global_assignment -name QIP_FILE "qsys/analog_writer/analog_writer.qip"
+set_global_assignment -name SDC_FILE "constraints/analog_timed_board_cdc.sdc"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/hps_audio_control.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/hps_audio_return.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/hps_audio_field_map.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/hps_pcm_output.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/hps_pcm_ingress.sv"
+set_global_assignment -name SDC_FILE "constraints/hps_audio_return_board.sdc"
+set_global_assignment -name IP_FILE "ip/qsys_top/qsys_top_audio_csr_3.ip"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/audio_startup_stamp.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_rf_conditioner_candidate.sv"
+
+
+
+
+
+
+
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/fm_repair_1fsc_bridge.sv"
+
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/core_status_probe.sv"
+
+
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_fm_lowpass_exact.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/burst_geometry_policy.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/line_speed_guard.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/speed_level.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/amc6821_fan.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/i2c_command_share.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_fm_iir_stream.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_fm_iir_local.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_fm_iir_section.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_fm_iir_block_pass.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/rgb_shared_line.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/neural_cache_ram.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/neural_cached_raster.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/neural_field_capture.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/neural_memory_lines.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/neural_memory_output.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/neural_read_arbiter.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/neural_write_arbiter.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/rf_sample_fifo.sv"
+
+set_location_assignment PIN_AL37 -to ADC_D[0]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to ADC_D[0]
+set_location_assignment PIN_AL31 -to ADC_D[1]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to ADC_D[1]
+set_location_assignment PIN_AG31 -to ADC_D[2]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to ADC_D[2]
+set_location_assignment PIN_V14 -to ADC_D[3]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to ADC_D[3]
+set_location_assignment PIN_V19 -to ADC_D[4]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to ADC_D[4]
+set_location_assignment PIN_R14 -to ADC_D[5]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to ADC_D[5]
+set_location_assignment PIN_R19 -to ADC_D[6]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to ADC_D[6]
+set_location_assignment PIN_AH19 -to ADC_D[7]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to ADC_D[7]
+set_location_assignment PIN_H19 -to ADC_D[8]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to ADC_D[8]
+set_location_assignment PIN_C19 -to ADC_D[9]
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to ADC_D[9]
+set_location_assignment PIN_AL34 -to ADC_CLK
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to ADC_CLK
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/rf_adc_fifo.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/rf_source_select.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/rf_source_csr.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ddd_adc_capture.sv"
+set_global_assignment -name SDC_FILE "constraints/adc_live.sdc"
+
+
+
+
+
+
+
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_native_chain.v"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_low_dsp.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_ring.sv"
+
+
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_residual_cache.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_reuse_writer.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_reuse_capture_ram.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_reuse_reader.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_reuse_cache.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_board_engine.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_board_frontend.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_board_ingest.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_board_line.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_board_owner.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_board_preprocess.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_board_select.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_board_worker.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_scene_blend.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_ingest_scene_gate.sv"
+
+set_global_assignment -name MISC_FILE "data/comb3d_recip.hex"
+
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/sync_native_mac.v"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_rf_fir_dsp.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/rf_native_mac.v"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_hilbert_dsp.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/hilbert_native_mac.v"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/fast_slots.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/chroma_native_mac.v"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/rgb_phase_filter_240.sv"
+
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ivtc_relative_score.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ivtc_relative_cadence.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ivtc_owner.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ivtc_rf_age_gate.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ivtc_metric_reader.sv"
+
+# Area candidate: retain core/HDMI/audio diagnostics, omit picture observer.
+set_parameter -name PICTURE_DIAGNOSTICS 0
+
+set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 1.0
+set_global_assignment -name OPTIMIZATION_MODE AGGRESSIVE_AREA
+set_global_assignment -name DONT_MERGE_REGISTER -entity ipm_cdc_async_rst ON
+set_global_assignment -name DONT_MERGE_REGISTER -entity ipm_cdc_1clk_sync ON
+
+
+set_global_assignment -name QIP_FILE "qsys/rf_capture/rf_capture.qip"
+set_global_assignment -name QIP_FILE "qsys/rf_reset_join/rf_reset_join.qip"
+
+set_global_assignment -name SDC_FILE "constraints/rf_capture_board_cdc.sdc"
+set_global_assignment -name DONT_MERGE_REGISTER -entity rf_hps_quiesce ON
+set_global_assignment -name DONT_MERGE_REGISTER -entity rf_capture_reset_join ON
+set_global_assignment -name DONT_MERGE_REGISTER -entity ddd_adc_capture ON
+set_global_assignment -name DONT_MERGE_REGISTER -entity fast_slots ON
+
+set_global_assignment -name SDC_FILE "constraints/rf_split_dma.sdc"
+
+set_global_assignment -name SDC_FILE "constraints/rf_boot_diag.sdc"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/folded_history.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/folded_sync.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/hilbert_240.sv"
+
+
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/scale_rgb4_pairs.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_shared_difference.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_luma_correction.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/yiq_dnr_csr.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/vbi_philips_decoder.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/vbi_philips_csr.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/video_text_osd.sv"
+set_global_assignment -name MISC_FILE "data/osd_font_8x16.hex"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_yiq_dnr_preview.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/tbc_sample_history.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/tbc_event_history.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/tbc_timing_history.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/tbc_pixel_mask.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/tbc_pixel_repair.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/isolated_eq.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/tbc_gap_lookahead.sv"
+
+
+set_global_assignment -name ROUTER_TIMING_OPTIMIZATION_LEVEL MAXIMUM
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/burst32_phase.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/tbc_late_sync.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/rf_dropout_mask.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/tbc_line_level.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/rgb_matrix_sum.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/fallback_field_history.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/bwdif_field_reader.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/bwdif_stripe.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/bwdif_component.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/bwdif_missing_writer.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/bwdif_picture_queue.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/bwdif_pair.sv"
+
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/reconstructed_pixel.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/axi4_replay_payload_bridge.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/axi4_lwhps_csr_bridge.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/axi4_f2sdram_write_arb.sv"

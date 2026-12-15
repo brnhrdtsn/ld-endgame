@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0
+// Offline candidate only. Enable only with the matched, boot-qualified image.
+#include "socfpga_agilex5_de25_nano.dts"
+
+/ {
+    replay_lw: bus@20000000 {
+        compatible = "simple-bus";
+        #address-cells = <1>;
+        #size-cells = <1>;
+        ranges = <0x0 0x0 0x20000000 0x20000000>;
+
+        replay@20000 {
+            compatible = "endgame,rf-replay-1.0";
+            reg = <0x20000 0x80>;
+            status = "disabled";
+        };
+    };
+};

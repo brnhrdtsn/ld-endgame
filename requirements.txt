@@ -1,0 +1,8 @@
+# Optional Python dependencies for host tools and PQ/decoder offline tests.
+# Core HPS runtime (hps/audio_web.py, hps/osd_renderer.py, hps/vbi_decoder.py,
+# hps/adc_live_owner.py) and raw .lds host streaming/recording use Python stdlib only.
+#
+# Required for compressed .ldf/.flac RF streaming (host/rf_flac.py),
+# offline decoder models (decoder/), and HDMI PQ metric tests:
+numpy>=1.24
+Pillow>=10.0

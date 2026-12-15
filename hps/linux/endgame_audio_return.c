@@ -1,0 +1,918 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* ACT1/PCM1 audio return, RF source mux (word 31), and signature-gated video/RF
+ * sysfs controls. No DMA, arbitrary physical mapping, bridge or system reset. */
+#include <linux/module.h>
+#include <linux/platform_device.h>
+#include <linux/of.h>
+#include <linux/io.h>
+#include <linux/ioport.h>
+#include <linux/miscdevice.h>
+#include <linux/fs.h>
+#include <linux/uaccess.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/sysfs.h>
+#include <linux/delay.h>
+#include <linux/version.h>
+
+#define RF_SOURCE_OFFSET 124
+#define RF_SOURCE_KEY 0xADC10000u
+#define VIDEO_RATE_OFFSET 120
+#define VIDEO_RATE_KEY 0x56520000u
+#define VBI_OFFSET 120
+#define VBI_WRITE_KEY 0x56420000u
+#define RF_CORRECTION_OFFSET 116
+#define RF_CORRECTION_KEY 0x52430000u
+#define VIDEO_DNR_OFFSET 112
+#define VIDEO_DNR_KEY 0x444E0000u
+#define AUDIO_MODE_OFFSET 108
+#define AUDIO_MODE_KEY 0x414D0000u
+#define VIDEO_CTI_OFFSET 104
+#define VIDEO_CTI_KEY 0x43540000u
+#define VIDEO_OSD_OFFSET 100
+#define VIDEO_OSD_KEY 0x4F530000u
+#define VIDEO_OSD_CELL_KEY 0x4F400000u
+#define VIDEO_OSD_ROWS 4u
+#define VIDEO_OSD_COLS 60u
+
+struct ar_device {
+	struct device *dev;
+	struct resource *region;
+	void __iomem *regs;
+	struct miscdevice misc;
+	struct mutex lock;
+	bool opened, online;
+	bool has_video_rate, has_rf_correction, has_video_dnr, has_video_cti, has_audio_mode, has_vbi,
+	     has_video_deint, has_video_osd;
+};
+
+static bool ar_optional_csr_present(struct ar_device *d, unsigned int offset, u32 key)
+{
+	return (readl(d->regs + RF_SOURCE_OFFSET) >> 16) == 0xadc1 &&
+	       (readl(d->regs + 108) >> 16) != 0x5246 &&
+	       (readl(d->regs + offset) & ~3u) == key;
+}
+
+static bool ar_dnr_csr_present(struct ar_device *d)
+{
+	return (readl(d->regs + RF_SOURCE_OFFSET) >> 16) == 0xadc1 &&
+	       (readl(d->regs + 108) >> 16) != 0x5246 &&
+	       (readl(d->regs + VIDEO_DNR_OFFSET) & ~0xffffu) == VIDEO_DNR_KEY;
+}
+
+static bool ar_cti_csr_present(struct ar_device *d)
+{
+	return (readl(d->regs + RF_SOURCE_OFFSET) >> 16) == 0xadc1 &&
+	       (readl(d->regs + 108) >> 16) != 0x5246 &&
+	       (readl(d->regs + VIDEO_CTI_OFFSET) & ~0xfu) == VIDEO_CTI_KEY;
+}
+
+static bool ar_audio_mode_csr_present(struct ar_device *d)
+{
+	return (readl(d->regs + RF_SOURCE_OFFSET) >> 16) == 0xadc1 &&
+	       (readl(d->regs + AUDIO_MODE_OFFSET) & ~0x1fu) == AUDIO_MODE_KEY;
+}
+
+static bool ar_vbi_csr_present(struct ar_device *d)
+{
+	u32 v;
+
+	if ((readl(d->regs + RF_SOURCE_OFFSET) >> 16) != 0xadc1)
+		return false;
+	v = readl(d->regs + VBI_OFFSET);
+	return ((v >> 24) == 0x56u || (v >> 24) == 0x57u) &&
+	       (v & 0xffff0000u) != VIDEO_RATE_KEY;
+}
+
+static int ar_vbi_read_word(struct ar_device *d, u32 cmd, u32 *out)
+{
+	int tries;
+	u32 v;
+
+	writel(VBI_WRITE_KEY | cmd, d->regs + VBI_OFFSET);
+	for (tries = 0; tries < 200; ++tries) {
+		v = readl(d->regs + VBI_OFFSET);
+		if ((v >> 24) == 0x56u) {
+			*out = v & 0x00ffffffu;
+			return 0;
+		}
+		if ((v >> 24) != 0x57u)
+			return -ENODEV;
+		udelay(1);
+	}
+	return -ETIMEDOUT;
+}
+
+static ssize_t vbi_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	u32 status = 0, w[6] = { 0 };
+	int i, err;
+	ssize_t ret;
+
+	mutex_lock(&d->lock);
+	if (!d->online || !ar_vbi_csr_present(d)) {
+		ret = -ENODEV;
+	} else {
+		/* Bit 3 triggers atomic snapshot of all 6 VBI words + {mask, seq} */
+		err = ar_vbi_read_word(d, 0x0eu, &status);
+		for (i = 0; !err && i < 6; ++i)
+			err = ar_vbi_read_word(d, (u32)i, &w[i]);
+		if (err)
+			ret = err;
+		else
+			ret = sysfs_emit(buf, "%04x %02x %06x %06x %06x %06x %06x %06x\n",
+					 status & 0xffffu, (status >> 16) & 0x3fu,
+					 w[0], w[1], w[2], w[3], w[4], w[5]);
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+static DEVICE_ATTR_RO(vbi);
+static struct attribute *vbi_attrs[] = { &dev_attr_vbi.attr, NULL };
+static const struct attribute_group vbi_group = { .attrs = vbi_attrs };
+
+static bool ar_deint_csr_present(struct ar_device *d)
+{
+	u32 vbi_st = 0, word = 0;
+
+	if (!ar_vbi_csr_present(d))
+		return false;
+	/* Read sel=6 first (top 2 bits always 0), then sel=7 (magic nibble 0xD). */
+	if (ar_vbi_read_word(d, 0x0eu, &vbi_st))
+		return false;
+	if (ar_vbi_read_word(d, 0x07u, &word))
+		return false;
+	return (word >> 20) == 0xdu;
+}
+
+static ssize_t video_deint_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	u32 word = 0;
+	int err;
+	ssize_t ret;
+
+	mutex_lock(&d->lock);
+	if (!d->online || !ar_vbi_csr_present(d)) {
+		ret = -ENODEV;
+	} else {
+		err = ar_vbi_read_word(d, 0x07u, &word);
+		if (err)
+			ret = err;
+		else if ((word >> 20) != 0xdu)
+			ret = -ENODEV;
+		else
+			ret = sysfs_emit(buf, "%u %u %u %u %u\n",
+					 (word >> 19) & 1u, (word >> 18) & 1u,
+					 (word >> 17) & 1u, (word >> 16) & 1u,
+					 word & 0xffffu);
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static ssize_t video_deint_store(struct device *dev, struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	unsigned int val = 1;
+	u32 word = 0;
+	int err;
+	ssize_t ret = count;
+
+	if (!sysfs_streq(buf, "reset") && (kstrtouint(buf, 10, &val) || val != 0u))
+		return -EINVAL;
+	mutex_lock(&d->lock);
+	if (!d->online || !ar_vbi_csr_present(d)) {
+		ret = -ENODEV;
+	} else {
+		/* Bit 4 emits a 1-cycle deint_clear pulse in core_clk and returns cleared sel=7. */
+		err = ar_vbi_read_word(d, 0x17u, &word);
+		if (err)
+			ret = err;
+		else if ((word >> 20) != 0xdu)
+			ret = -EIO;
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+static DEVICE_ATTR_RW(video_deint);
+static struct attribute *video_deint_attrs[] = { &dev_attr_video_deint.attr, NULL };
+static const struct attribute_group video_deint_group = { .attrs = video_deint_attrs };
+
+static ssize_t video_osd_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	u32 value;
+	ssize_t ret;
+
+	mutex_lock(&d->lock);
+	if (!d->online) {
+		ret = -ENODEV;
+	} else {
+		value = readl(d->regs + VIDEO_OSD_OFFSET);
+		if ((value & ~3u) != VIDEO_OSD_KEY)
+			ret = -ENODEV;
+		else
+			ret = sysfs_emit(buf, "%u %u\n", value & 1u, (value >> 1) & 1u);
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static ssize_t video_osd_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	unsigned int enable;
+	ssize_t ret = count;
+
+	if (kstrtouint(buf, 10, &enable) || enable > 1u)
+		return -EINVAL;
+	mutex_lock(&d->lock);
+	if (!d->online || !ar_optional_csr_present(d, VIDEO_OSD_OFFSET, VIDEO_OSD_KEY)) {
+		ret = -ENODEV;
+	} else {
+		writel(VIDEO_OSD_KEY | enable, d->regs + VIDEO_OSD_OFFSET);
+		if ((readl(d->regs + VIDEO_OSD_OFFSET) & ~2u) != (VIDEO_OSD_KEY | enable))
+			ret = -EIO;
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+static DEVICE_ATTR_RW(video_osd);
+
+/* Encoded text grid: up to 4 '\n'-separated rows, each a sequence of (attr, ch) pairs
+ * where attr in '0'..'7' (bit 2 = bg_en, bits 1:0 = color) and ch in 0x20..0x7f.
+ * Omitted trailing columns and rows are automatically cleared to transparent spaces. */
+static ssize_t video_osd_cells_store(struct device *dev, struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	u16 cells[VIDEO_OSD_ROWS * VIDEO_OSD_COLS];
+	unsigned int row = 0, col = 0, r, c;
+	size_t i = 0;
+	ssize_t ret = count;
+
+	for (i = 0; i < VIDEO_OSD_ROWS * VIDEO_OSD_COLS; ++i)
+		cells[i] = 0x0020u;
+
+	i = 0;
+	while (i < count) {
+		unsigned char a, ch;
+
+		if (buf[i] == '\n') {
+			++row;
+			col = 0;
+			++i;
+			continue;
+		}
+		if (buf[i] == '\r') {
+			++i;
+			continue;
+		}
+		if (row >= VIDEO_OSD_ROWS || col >= VIDEO_OSD_COLS || i + 1 >= count)
+			return -EINVAL;
+		a = (unsigned char)buf[i];
+		ch = (unsigned char)buf[i + 1];
+		if (a < '0' || a > '7' || ch < 0x20u || ch > 0x7fu)
+			return -EINVAL;
+		cells[row * VIDEO_OSD_COLS + col] = (u16)(((a - '0') << 7) | ch);
+		++col;
+		i += 2;
+	}
+
+	mutex_lock(&d->lock);
+	if (!d->online || !ar_optional_csr_present(d, VIDEO_OSD_OFFSET, VIDEO_OSD_KEY)) {
+		ret = -ENODEV;
+	} else {
+		for (r = 0; r < VIDEO_OSD_ROWS; ++r) {
+			for (c = 0; c < VIDEO_OSD_COLS; ++c) {
+				u32 addr = (r << 6) | c;
+				u32 word = VIDEO_OSD_CELL_KEY | (addr << 10) |
+					   (u32)cells[r * VIDEO_OSD_COLS + c];
+				writel(word, d->regs + VIDEO_OSD_OFFSET);
+			}
+		}
+		readl(d->regs + VIDEO_OSD_OFFSET);
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+static DEVICE_ATTR_WO(video_osd_cells);
+
+static struct attribute *video_osd_attrs[] = {
+	&dev_attr_video_osd.attr,
+	&dev_attr_video_osd_cells.attr,
+	NULL,
+};
+static const struct attribute_group video_osd_group = { .attrs = video_osd_attrs };
+
+static ssize_t video_rate_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	u32 value;
+	ssize_t ret;
+
+	mutex_lock(&d->lock);
+	if (!d->online) {
+		ret = -ENODEV;
+	} else {
+		value = readl(d->regs + VIDEO_RATE_OFFSET);
+		if ((value & ~3u) != VIDEO_RATE_KEY)
+			ret = -ENODEV;
+		else
+			ret = sysfs_emit(buf, "%u %u\n", value & 1u, (value >> 1) & 1u);
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static ssize_t video_rate_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	unsigned int rate;
+	ssize_t ret = count;
+
+	if (kstrtouint(buf, 10, &rate) || rate > 1)
+		return -EINVAL;
+	mutex_lock(&d->lock);
+	if (!d->online || !ar_optional_csr_present(d, VIDEO_RATE_OFFSET, VIDEO_RATE_KEY)) {
+		ret = -ENODEV;
+	} else {
+		writel(VIDEO_RATE_KEY | rate, d->regs + VIDEO_RATE_OFFSET);
+		if ((readl(d->regs + VIDEO_RATE_OFFSET) & ~2u) != (VIDEO_RATE_KEY | rate))
+			ret = -EIO;
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+static DEVICE_ATTR_RW(video_rate);
+static struct attribute *video_attrs[] = { &dev_attr_video_rate.attr, NULL };
+static const struct attribute_group video_group = { .attrs = video_attrs };
+
+static ssize_t rf_correction_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	u32 value;
+	ssize_t ret;
+
+	mutex_lock(&d->lock);
+	if (!d->online) {
+		ret = -ENODEV;
+	} else {
+		value = readl(d->regs + RF_CORRECTION_OFFSET);
+		if ((value & ~3u) != RF_CORRECTION_KEY)
+			ret = -ENODEV;
+		else
+			ret = sysfs_emit(buf, "%u %u\n", value & 1u, (value >> 1) & 1u);
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static ssize_t rf_correction_store(struct device *dev, struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	unsigned int value;
+	ssize_t ret = count;
+
+	if (kstrtouint(buf, 10, &value) || value > 1)
+		return -EINVAL;
+	mutex_lock(&d->lock);
+	if (!d->online || !ar_optional_csr_present(d, RF_CORRECTION_OFFSET, RF_CORRECTION_KEY)) {
+		ret = -ENODEV;
+	} else {
+		writel(RF_CORRECTION_KEY | value, d->regs + RF_CORRECTION_OFFSET);
+		if ((readl(d->regs + RF_CORRECTION_OFFSET) & ~2u) != (RF_CORRECTION_KEY | value))
+			ret = -EIO;
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+static DEVICE_ATTR_RW(rf_correction);
+static struct attribute *rf_correction_attrs[] = { &dev_attr_rf_correction.attr, NULL };
+static const struct attribute_group rf_correction_group = { .attrs = rf_correction_attrs };
+
+static ssize_t video_dnr_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	u32 value;
+	ssize_t ret;
+
+	mutex_lock(&d->lock);
+	if (!d->online) {
+		ret = -ENODEV;
+	} else {
+		value = readl(d->regs + VIDEO_DNR_OFFSET);
+		if ((value & ~0xffffu) != VIDEO_DNR_KEY)
+			ret = -ENODEV;
+		else
+			ret = sysfs_emit(buf, "%u %u %u %u %u %u %u %u %u %u\n",
+					 value & 3u, (value >> 2) & 3u,
+					 (value >> 4) & 3u, (value >> 6) & 3u,
+					 (value >> 8) & 3u, (value >> 10) & 3u,
+					 (value >> 12) & 1u, (value >> 13) & 1u,
+					 (value >> 14) & 1u, (value >> 15) & 1u);
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static ssize_t video_dnr_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	unsigned int y_mode, c_mode, dehalo_mode = 0, rf_mtf_mode = 0, ire0_mode = 0;
+	u32 req;
+	char extra;
+	int parsed;
+	ssize_t ret = count;
+
+	parsed = sscanf(buf, "%u %u %u %u %u %c", &y_mode, &c_mode, &dehalo_mode, &rf_mtf_mode,
+			&ire0_mode, &extra);
+	if ((parsed < 2 || parsed > 5) ||
+	    y_mode > 3u || c_mode > 3u || dehalo_mode > 3u || rf_mtf_mode > 1u || ire0_mode > 1u)
+		return -EINVAL;
+	req = (ire0_mode << 14) | (rf_mtf_mode << 12) | (dehalo_mode << 8) | (c_mode << 2) | y_mode;
+	mutex_lock(&d->lock);
+	if (!d->online || !ar_dnr_csr_present(d)) {
+		ret = -ENODEV;
+	} else {
+		writel(VIDEO_DNR_KEY | req, d->regs + VIDEO_DNR_OFFSET);
+		if ((readl(d->regs + VIDEO_DNR_OFFSET) & ~0xacf0u) != (VIDEO_DNR_KEY | req))
+			ret = -EIO;
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+static DEVICE_ATTR_RW(video_dnr);
+static struct attribute *video_dnr_attrs[] = { &dev_attr_video_dnr.attr, NULL };
+static const struct attribute_group video_dnr_group = { .attrs = video_dnr_attrs };
+
+static ssize_t video_cti_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	u32 value;
+	ssize_t ret;
+
+	mutex_lock(&d->lock);
+	if (!d->online) {
+		ret = -ENODEV;
+	} else {
+		value = readl(d->regs + VIDEO_CTI_OFFSET);
+		if ((value & ~0xfu) != VIDEO_CTI_KEY)
+			ret = -ENODEV;
+		else
+			ret = sysfs_emit(buf, "%u %u\n",
+					 value & 3u, (value >> 2) & 3u);
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static ssize_t video_cti_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	unsigned int mode;
+	ssize_t ret = count;
+
+	if (kstrtouint(buf, 10, &mode) || mode > 3u)
+		return -EINVAL;
+	mutex_lock(&d->lock);
+	if (!d->online || !ar_cti_csr_present(d)) {
+		ret = -ENODEV;
+	} else {
+		writel(VIDEO_CTI_KEY | mode, d->regs + VIDEO_CTI_OFFSET);
+		if ((readl(d->regs + VIDEO_CTI_OFFSET) & ~0xcu) != (VIDEO_CTI_KEY | mode))
+			ret = -EIO;
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+static DEVICE_ATTR_RW(video_cti);
+static struct attribute *video_cti_attrs[] = { &dev_attr_video_cti.attr, NULL };
+static const struct attribute_group video_cti_group = { .attrs = video_cti_attrs };
+
+static ssize_t audio_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	u32 value;
+	ssize_t ret;
+
+	mutex_lock(&d->lock);
+	if (!d->online) {
+		ret = -ENODEV;
+	} else {
+		value = readl(d->regs + AUDIO_MODE_OFFSET);
+		if ((value & ~0x1fu) != AUDIO_MODE_KEY)
+			ret = -ENODEV;
+		else
+			ret = sysfs_emit(buf, "%u %u %u\n",
+					 value & 3u, (value >> 2) & 3u, (value >> 4) & 1u);
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static ssize_t audio_mode_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	unsigned int mode;
+	ssize_t ret = count;
+
+	if (kstrtouint(buf, 10, &mode) || mode > 3u)
+		return -EINVAL;
+	mutex_lock(&d->lock);
+	if (!d->online || !ar_audio_mode_csr_present(d)) {
+		ret = -ENODEV;
+	} else {
+		writel(AUDIO_MODE_KEY | mode, d->regs + AUDIO_MODE_OFFSET);
+		if ((readl(d->regs + AUDIO_MODE_OFFSET) & ~0x1cu) != (AUDIO_MODE_KEY | mode))
+			ret = -EIO;
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+static DEVICE_ATTR_RW(audio_mode);
+static struct attribute *audio_mode_attrs[] = { &dev_attr_audio_mode.attr, NULL };
+static const struct attribute_group audio_mode_group = { .attrs = audio_mode_attrs };
+
+static int ar_open(struct inode *inode, struct file *file)
+{
+	struct ar_device *d = container_of(file->private_data, struct ar_device, misc);
+	int ret = 0;
+
+	mutex_lock(&d->lock);
+	if (!d->online || d->opened)
+		ret = -EBUSY;
+	else {
+		d->opened = true;
+		file->private_data = d;
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static int ar_release(struct inode *inode, struct file *file)
+{
+	struct ar_device *d = file->private_data;
+	u32 status;
+
+	mutex_lock(&d->lock);
+	if (d->online) {
+		if ((readl(d->regs + RF_SOURCE_OFFSET) & 0xffff0000u) == RF_SOURCE_KEY) {
+			writel(RF_SOURCE_KEY, d->regs + RF_SOURCE_OFFSET);
+			readl(d->regs + RF_SOURCE_OFFSET);
+		}
+		status = readl(d->regs + 4);
+		if (status & 16) {
+			writel(3, d->regs);
+			readl(d->regs + 4);
+		} /* Mute, never reset another endpoint. */
+	}
+	d->opened = false;
+	mutex_unlock(&d->lock);
+	return 0;
+}
+
+static ssize_t ar_read(struct file *file, char __user *buf, size_t n, loff_t *off)
+{
+	struct ar_device *d = file->private_data;
+	u32 v;
+
+	if (n != 4 || *off < 0 || *off > 124 || (*off & 3))
+		return -EINVAL;
+	mutex_lock(&d->lock);
+	if (!d->online) {
+		mutex_unlock(&d->lock);
+		return -ENODEV;
+	}
+	v = readl(d->regs + *off);
+	mutex_unlock(&d->lock);
+	if (copy_to_user(buf, &v, 4))
+		return -EFAULT;
+	*off += 4;
+	return 4;
+}
+
+/* One bounded batch, same PCM1 register sequence as single-word writes.
+ * Exclusive open + mutex excludes commit/reset; ownership cannot change until
+ * a later COMMIT, so the fabric cannot backpressure this unowned bank. */
+static ssize_t ar_packet(struct ar_device *d, const char __user *buf, size_t n)
+{
+	u32 *words, status, mail;
+	size_t i;
+	ssize_t ret = n;
+
+	if (n < 40 || n > 2080 || (n & 7))
+		return -EINVAL;
+	words = memdup_user(buf, n);
+	if (IS_ERR(words))
+		return PTR_ERR(words);
+	if (words[5] != (n - 32) / 8 || words[6] || words[7]) {
+		ret = -EINVAL;
+		goto free_words;
+	}
+	for (i = 9; i < n / 4; i += 2) {
+		if (words[i] > 3) {
+			ret = -EINVAL;
+			goto free_words;
+		}
+	}
+	mutex_lock(&d->lock);
+	if (!d->online) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	status = readl(d->regs + 4);
+	mail = readl(d->regs + 68);
+	if ((status & 8) || (mail & 8)) {
+		ret = -EIO;
+		goto unlock;
+	}
+	if ((status & 2) || !(status & 16) || (mail & 128)) {
+		ret = -EAGAIN;
+		goto unlock;
+	}
+	if (!(mail & 16) || (mail & 256)) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+	for (i = 0; i < 8; i++)
+		writel(words[i], d->regs + 88);
+	for (i = 8; i < n / 4; i += 2) {
+		writel(words[i], d->regs + 92);
+		writel(words[i + 1], d->regs + 96);
+	}
+	readl(d->regs + 68);
+unlock:
+	mutex_unlock(&d->lock);
+free_words:
+	kfree(words);
+	return ret;
+}
+
+static ssize_t ar_write(struct file *file, const char __user *buf, size_t n, loff_t *off)
+{
+	struct ar_device *d = file->private_data;
+	u32 v, status, mail;
+	int ret = 4;
+	unsigned int w;
+
+	if (*off == 88 && n != 4)
+		return ar_packet(d, buf, n);
+	if (n != 4 || *off < 0 || *off > 124 || (*off & 3))
+		return -EINVAL;
+	if (copy_from_user(&v, buf, 4))
+		return -EFAULT;
+	w = *off / 4;
+	mutex_lock(&d->lock);
+	if (!d->online) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (w == 31 && (readl(d->regs + RF_SOURCE_OFFSET) & 0xffff0000u) == RF_SOURCE_KEY) {
+		u32 source = readl(d->regs + RF_SOURCE_OFFSET);
+
+		if ((v & 0xfffffffcu) != RF_SOURCE_KEY || (v & 3u) == 3u) {
+			ret = -EINVAL;
+			goto out;
+		}
+		if ((v & 3u) && (source & 0x2fu)) {
+			ret = -EAGAIN;
+			goto out;
+		}
+		writel(v, d->regs + RF_SOURCE_OFFSET);
+		readl(d->regs + RF_SOURCE_OFFSET);
+		*off += 4;
+		goto out;
+	}
+	status = readl(d->regs + 4);
+	if (status & 2) {
+		ret = -EAGAIN;
+		goto out;
+	}
+	if (w >= 16) {
+		if (!(status & 16)) {
+			ret = (status & 8) ? -EIO : -EAGAIN;
+			goto out;
+		}
+		mail = readl(d->regs + 17 * 4);
+		if (mail & 8) {
+			ret = -EIO;
+			goto out;
+		}
+		if (w >= 22 && w <= 24 && (mail & 128)) {
+			ret = -EAGAIN;
+			goto out;
+		}
+	}
+	writel(v, d->regs + *off);
+	readl(d->regs + 4);
+	*off += 4;
+out:
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static const struct file_operations ar_ops = {
+	.owner = THIS_MODULE,
+	.open = ar_open,
+	.release = ar_release,
+	.read = ar_read,
+	.write = ar_write,
+	.llseek = noop_llseek,
+};
+
+static int ar_probe(struct platform_device *pdev)
+{
+	int ret;
+	struct ar_device *d;
+	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+
+	if (!res || resource_size(res) != 128)
+		return -EINVAL;
+	d = kzalloc(sizeof(*d), GFP_KERNEL);
+	if (!d)
+		return -ENOMEM;
+	d->dev = &pdev->dev;
+	mutex_init(&d->lock);
+	d->region = request_mem_region(res->start, resource_size(res), "endgame-audio-return");
+	if (!d->region) {
+		ret = -EBUSY;
+		goto free_state;
+	}
+	d->regs = ioremap(res->start, 128);
+	if (!d->regs) {
+		ret = -ENOMEM;
+		goto free_region;
+	}
+	if (readl(d->regs) != 0x41435431 || readl(d->regs + 64) != 0x50434d31) {
+		ret = -ENODEV;
+		goto free_regs;
+	}
+	d->misc.minor = MISC_DYNAMIC_MINOR;
+	d->misc.name = "endgame-audio-return";
+	d->misc.fops = &ar_ops;
+	d->misc.parent = d->dev;
+	d->misc.mode = 0600;
+	d->online = true;
+	platform_set_drvdata(pdev, d);
+	ret = misc_register(&d->misc);
+	if (ret)
+		goto free_regs;
+	if (ar_optional_csr_present(d, VIDEO_RATE_OFFSET, VIDEO_RATE_KEY)) {
+		ret = sysfs_create_group(&d->dev->kobj, &video_group);
+		if (ret)
+			goto deregister_misc;
+		d->has_video_rate = true;
+	}
+	if (ar_optional_csr_present(d, RF_CORRECTION_OFFSET, RF_CORRECTION_KEY)) {
+		ret = sysfs_create_group(&d->dev->kobj, &rf_correction_group);
+		if (ret)
+			goto remove_video_group;
+		d->has_rf_correction = true;
+	}
+	if (ar_dnr_csr_present(d)) {
+		ret = sysfs_create_group(&d->dev->kobj, &video_dnr_group);
+		if (ret)
+			goto remove_rf_correction_group;
+		d->has_video_dnr = true;
+	}
+	if (ar_cti_csr_present(d)) {
+		ret = sysfs_create_group(&d->dev->kobj, &video_cti_group);
+		if (ret)
+			goto remove_video_dnr_group;
+		d->has_video_cti = true;
+	}
+	if (ar_audio_mode_csr_present(d)) {
+		ret = sysfs_create_group(&d->dev->kobj, &audio_mode_group);
+		if (ret)
+			goto remove_video_cti_group;
+		d->has_audio_mode = true;
+	}
+	if (ar_vbi_csr_present(d)) {
+		ret = sysfs_create_group(&d->dev->kobj, &vbi_group);
+		if (ret)
+			goto remove_audio_mode_group;
+		d->has_vbi = true;
+	}
+	if (ar_deint_csr_present(d)) {
+		ret = sysfs_create_group(&d->dev->kobj, &video_deint_group);
+		if (ret)
+			goto remove_vbi_group;
+		d->has_video_deint = true;
+	}
+	if (ar_optional_csr_present(d, VIDEO_OSD_OFFSET, VIDEO_OSD_KEY)) {
+		ret = sysfs_create_group(&d->dev->kobj, &video_osd_group);
+		if (ret)
+			goto remove_video_deint_group;
+		d->has_video_osd = true;
+	}
+	/* Retain struct/MMIO across detach if an open FD still references d. */
+	get_device(d->dev);
+	return 0;
+remove_video_deint_group:
+	if (d->has_video_deint)
+		sysfs_remove_group(&d->dev->kobj, &video_deint_group);
+remove_vbi_group:
+	if (d->has_vbi)
+		sysfs_remove_group(&d->dev->kobj, &vbi_group);
+remove_audio_mode_group:
+	if (d->has_audio_mode)
+		sysfs_remove_group(&d->dev->kobj, &audio_mode_group);
+remove_video_cti_group:
+	if (d->has_video_cti)
+		sysfs_remove_group(&d->dev->kobj, &video_cti_group);
+remove_video_dnr_group:
+	if (d->has_video_dnr)
+		sysfs_remove_group(&d->dev->kobj, &video_dnr_group);
+remove_rf_correction_group:
+	if (d->has_rf_correction)
+		sysfs_remove_group(&d->dev->kobj, &rf_correction_group);
+remove_video_group:
+	if (d->has_video_rate)
+		sysfs_remove_group(&d->dev->kobj, &video_group);
+deregister_misc:
+	misc_deregister(&d->misc);
+free_regs:
+	iounmap(d->regs);
+free_region:
+	release_mem_region(res->start, resource_size(res));
+free_state:
+	kfree(d);
+	return ret;
+}
+
+static void ar_detach(struct platform_device *pdev)
+{
+	struct ar_device *d = platform_get_drvdata(pdev);
+	bool busy;
+
+	if (d->has_video_osd)
+		sysfs_remove_group(&d->dev->kobj, &video_osd_group);
+	if (d->has_video_deint)
+		sysfs_remove_group(&d->dev->kobj, &video_deint_group);
+	if (d->has_vbi)
+		sysfs_remove_group(&d->dev->kobj, &vbi_group);
+	if (d->has_audio_mode)
+		sysfs_remove_group(&d->dev->kobj, &audio_mode_group);
+	if (d->has_video_cti)
+		sysfs_remove_group(&d->dev->kobj, &video_cti_group);
+	if (d->has_video_dnr)
+		sysfs_remove_group(&d->dev->kobj, &video_dnr_group);
+	if (d->has_rf_correction)
+		sysfs_remove_group(&d->dev->kobj, &rf_correction_group);
+	if (d->has_video_rate)
+		sysfs_remove_group(&d->dev->kobj, &video_group);
+	misc_deregister(&d->misc);
+	mutex_lock(&d->lock);
+	if ((readl(d->regs + RF_SOURCE_OFFSET) & 0xffff0000u) == RF_SOURCE_KEY) {
+		writel(RF_SOURCE_KEY, d->regs + RF_SOURCE_OFFSET);
+		readl(d->regs + RF_SOURCE_OFFSET);
+	}
+	if (readl(d->regs + 4) & 16) {
+		writel(3, d->regs);
+		readl(d->regs + 4);
+	}
+	d->online = false;
+	busy = d->opened;
+	mutex_unlock(&d->lock);
+	if (!busy) {
+		iounmap(d->regs);
+		release_mem_region(d->region->start, resource_size(d->region));
+		put_device(d->dev);
+		kfree(d);
+	}
+}
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
+static int ar_remove(struct platform_device *pdev) { ar_detach(pdev); return 0; }
+#else
+static void ar_remove(struct platform_device *pdev) { ar_detach(pdev); }
+#endif
+
+static const struct of_device_id ar_match[] = {
+	{ .compatible = "endgame,audio-return-1.0" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, ar_match);
+
+static struct platform_driver ar_driver = {
+	.probe = ar_probe,
+	.remove = ar_remove,
+	.driver = {
+		.name = "endgame-audio-return",
+		.of_match_table = ar_match,
+		.suppress_bind_attrs = true,
+	},
+};
+module_platform_driver(ar_driver);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Bounded ACT1/PCM1 audio return, RF source mux, and optional video/RF sysfs transport");

@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+set_global_assignment -library rf_stream_ingress_10 -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) "rf_stream_ingress_10/reset_sync.sv"]
+set_global_assignment -library rf_stream_ingress_10 -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) "rf_stream_ingress_10/video_cdc_fifo.sv"]
+set_global_assignment -library rf_stream_ingress_10 -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) "rf_stream_ingress_10/rf_stream_ingress.sv"]
+set_global_assignment -library rf_stream_ingress_10 -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) "rf_stream_ingress_10/rf_lds_unpack.sv"]
+set_global_assignment -library qsys_top_replay_loader_0 -name VERILOG_FILE [file join $::quartus(qip_path) "qsys_top_replay_loader_0/qsys_top_replay_loader_0.v"]

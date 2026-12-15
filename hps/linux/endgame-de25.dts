@@ -1,0 +1,30 @@
+// Static review/build candidate, NOT a runtime overlay or deployment approval.
+// Requires the pinned Terasic kernel's arch/arm64/boot/dts/intel include path.
+#include "socfpga_agilex5_de25_nano.dts"
+
+/ {
+    endgame_lw: bus@20000000 {
+        compatible = "simple-bus";
+        #address-cells = <1>;
+        #size-cells = <1>;
+        // CPU CSR window: 0x20000000 + bridge-relative address.
+        ranges = <0x0 0x0 0x20000000 0x20000000>;
+        // Candidate direct DMA: bus address == CPU physical address.
+        // This describes the 32-bit F2SDRAM aperture, NOT installed RAM size.
+        // Firmware must first establish the untranslated/noncoherent path.
+        dma-ranges = <0x80000000 0x0 0x80000000 0x80000000>;
+
+        endgame_dma: recorder@20000 {
+            compatible = "endgame,rf-recording-dma-1.0";
+            reg = <0x20000 0x40>;
+            interrupt-parent = <&intc>;
+            // f2h_irq1_in[0] = global FPGA interrupt 32 = GIC INTID 81.
+            // Linux DT uses SPI-relative 49, not INTID 81 or a Linux virq.
+            interrupts = <GIC_SPI 49 IRQ_TYPE_LEVEL_HIGH>;
+            // No dma-coherent: F2SDRAM bypasses CPU cache coherency.
+            // No invented iommus SID: current HPS IP disables MMU ports.
+            // See docs/de25-linux-bringup.md for unresolved reset/firmware gates.
+            status = "disabled";
+        };
+    };
+};

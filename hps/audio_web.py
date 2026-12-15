@@ -1,0 +1,1320 @@
+"""Dependency-free preference/status UI with optional replay-owner status.
+
+Run: python -m hps.audio_web --settings /path/to/audio-settings.json
+Bind defaults to loopback. An explicit LAN bind exposes this unauthenticated
+local-device UI; it is not an Internet service. RF capture is explicitly enabled
+with --rf-capture-dir and uses the installed bounded capture client.
+"""
+import argparse
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import ssl
+import subprocess
+import threading
+import time
+from urllib.parse import urlsplit
+from hps.audio_selection import SOURCES
+from hps.osd_renderer import render_osd_payload
+from hps.vbi_decoder import parse_vbi_sysfs
+
+PREFERENCES = ("auto", *SOURCES)
+RESAMPLERS = ("best", "medium", "cubic")
+AC3_OUTPUTS = ("stereo", "bitstream")
+DTS_OUTPUTS = ("stereo", "bitstream")
+ANALOG_CX_MODES = ("auto", "on", "off")
+DNR_MODES = (0, 1, 2, 3)
+RF_MTF_MODES = (0, 1)
+IRE0_MODES = (0, 1)
+ETHADC_SETTINGS = Path("/var/lib/ld-endgame/ethadc.env")
+
+
+def ethadc_enabled(path=ETHADC_SETTINGS):
+    try:
+        return "ETHADC_ENABLED=1" in path.read_text().splitlines()
+    except FileNotFoundError:
+        return False
+
+
+def audio_resampler(settings, source, enabled):
+    if enabled:
+        return "cubic"
+    return settings.resampler if source == "digital" else settings.analog_resampler
+
+
+@contextmanager
+def decoder_resampler(settings, source, runtime, ethadc_path=ETHADC_SETTINGS):
+    """Reserve a non-cubic decoder until it exits, including its shutdown."""
+    import fcntl
+    with (runtime.parent / "ethadc-audio.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        mode = audio_resampler(settings, source, ethadc_enabled(ethadc_path))
+        if mode == "cubic":
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        yield mode
+
+class Settings:
+    def __init__(self, path, runtime=None):
+        self.path = Path(path)
+        self.runtime = Path(runtime) if runtime else None
+        self.lock = threading.Lock()
+        self.preference = "digital"
+        self.analog_resampler = "best"
+        self.resampler = "best"
+        self.ac3_output = "stereo"
+        self.dts_output = "stereo"
+        self.analog_cx = "auto"
+        self.dnr_y = 0
+        self.dnr_c = 0
+        self.dehalo = 0
+        self.cti = 0
+        self.rf_mtf = 0
+        self.ire0 = 0
+        self.osd = False
+        if self.path.exists():
+            data = json.loads(self.path.read_text())
+            if not isinstance(data, dict) or data.get("version") != 1 or data.get("preference") not in PREFERENCES:
+                raise ValueError("Invalid saved audio settings")
+            self.preference = data["preference"]
+            self.resampler = data.get("resampler", "best")
+            self.analog_resampler = data.get("analog_resampler", "best")
+            self.ac3_output = data.get("ac3_output", "stereo")
+            self.dts_output = data.get("dts_output", "stereo")
+            self.analog_cx = data.get("analog_cx", "auto")
+            self.dnr_y = data.get("dnr_y", 0)
+            self.dnr_c = data.get("dnr_c", 0)
+            self.dehalo = data.get("dehalo", 0)
+            self.cti = data.get("cti", 0)
+            self.rf_mtf = data.get("rf_mtf", 0)
+            self.ire0 = data.get("ire0", 0)
+            self.osd = data.get("osd", False)
+            if self.analog_resampler not in RESAMPLERS:
+                raise ValueError("Invalid saved analog resampler")
+            if self.resampler not in RESAMPLERS:
+                raise ValueError("Invalid saved digital resampler")
+            if self.ac3_output not in AC3_OUTPUTS:
+                raise ValueError("Invalid saved AC-3 output mode")
+            if self.dts_output not in DTS_OUTPUTS:
+                raise ValueError("Invalid saved DTS output mode")
+            if self.analog_cx not in ANALOG_CX_MODES:
+                raise ValueError("Invalid saved analog CX mode")
+            if type(self.dnr_y) is not int or self.dnr_y not in DNR_MODES:
+                raise ValueError("Invalid saved luma DNR mode")
+            if type(self.dnr_c) is not int or self.dnr_c not in DNR_MODES:
+                raise ValueError("Invalid saved chroma DNR mode")
+            if type(self.dehalo) is not int or self.dehalo not in DNR_MODES:
+                raise ValueError("Invalid saved de-halo mode")
+            if type(self.cti) is not int or self.cti not in DNR_MODES:
+                raise ValueError("Invalid saved CTI mode")
+            if type(self.rf_mtf) is not int or self.rf_mtf not in RF_MTF_MODES:
+                raise ValueError("Invalid saved RF MTF mode")
+            if type(self.ire0) is not int or self.ire0 not in IRE0_MODES:
+                raise ValueError("Invalid saved black setup mode")
+            if type(self.osd) is not bool:
+                raise ValueError("Invalid saved OSD mode")
+
+    def save(self, preference=None, *, resampler=None, analog_resampler=None, ac3_output=None, dts_output=None, analog_cx=None, dnr_y=None, dnr_c=None, dehalo=None, cti=None, rf_mtf=None, ire0=None, osd=None):
+        if analog_resampler is not None and analog_resampler not in RESAMPLERS:
+            raise ValueError("Unknown analog resampler")
+        if resampler is not None and resampler not in RESAMPLERS:
+            raise ValueError("Unknown digital resampler")
+        if ac3_output is not None and ac3_output not in AC3_OUTPUTS:
+            raise ValueError("Unknown AC-3 output mode")
+        if dts_output is not None and dts_output not in DTS_OUTPUTS:
+            raise ValueError("Unknown DTS output mode")
+        if analog_cx is not None and analog_cx not in ANALOG_CX_MODES:
+            raise ValueError("Unknown analog CX mode")
+        if preference is not None and preference not in PREFERENCES:
+            raise ValueError("Unknown preference")
+        if dnr_y is not None and (type(dnr_y) is not int or dnr_y not in DNR_MODES):
+            raise ValueError("Unknown luma DNR mode")
+        if dnr_c is not None and (type(dnr_c) is not int or dnr_c not in DNR_MODES):
+            raise ValueError("Unknown chroma DNR mode")
+        if dehalo is not None and (type(dehalo) is not int or dehalo not in DNR_MODES):
+            raise ValueError("Unknown de-halo mode")
+        if cti is not None and (type(cti) is not int or cti not in DNR_MODES):
+            raise ValueError("Unknown CTI mode")
+        if rf_mtf is not None and (type(rf_mtf) is not int or rf_mtf not in RF_MTF_MODES):
+            raise ValueError("Unknown RF MTF mode")
+        if ire0 is not None and (type(ire0) is not int or ire0 not in IRE0_MODES):
+            raise ValueError("Unknown black setup mode")
+        if osd is not None and type(osd) is not bool:
+            raise ValueError("Unknown OSD mode")
+        with self.lock:
+            preference = self.preference if preference is None else preference
+            resampler = self.resampler if resampler is None else resampler
+            analog_resampler = self.analog_resampler if analog_resampler is None else analog_resampler
+            ac3_output = self.ac3_output if ac3_output is None else ac3_output
+            dts_output = self.dts_output if dts_output is None else dts_output
+            analog_cx = self.analog_cx if analog_cx is None else analog_cx
+            dnr_y = self.dnr_y if dnr_y is None else dnr_y
+            dnr_c = self.dnr_c if dnr_c is None else dnr_c
+            dehalo = self.dehalo if dehalo is None else dehalo
+            cti = self.cti if cti is None else cti
+            rf_mtf = self.rf_mtf if rf_mtf is None else rf_mtf
+            ire0 = self.ire0 if ire0 is None else ire0
+            osd = self.osd if osd is None else osd
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.path.with_name(self.path.name + ".tmp")
+            try:
+                with temporary.open("w", encoding="utf-8") as f:
+                    json.dump(dict(version=1, preference=preference, resampler=resampler,
+                                   analog_resampler=analog_resampler, ac3_output=ac3_output,
+                                   dts_output=dts_output, analog_cx=analog_cx,
+                                   dnr_y=dnr_y, dnr_c=dnr_c, dehalo=dehalo, cti=cti,
+                                   rf_mtf=rf_mtf, ire0=ire0, osd=osd), f)
+                    f.write("\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(temporary, self.path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            self.preference = preference
+            self.resampler = resampler
+            self.analog_resampler = analog_resampler
+            self.ac3_output = ac3_output
+            self.dts_output = dts_output
+            self.analog_cx = analog_cx
+            self.dnr_y = dnr_y
+            self.dnr_c = dnr_c
+            self.dehalo = dehalo
+            self.cti = cti
+            self.rf_mtf = rf_mtf
+            self.ire0 = ire0
+            self.osd = osd
+
+    def status(self):
+        with self.lock:
+            if self.runtime:
+                try:
+                    state = json.loads(self.runtime.read_text())
+                    age = time.monotonic() - state["updated"]
+                    if state.get("version") != 1 or age < 0 or (state.get("phase") in ("starting", "running") and age > 5):
+                        raise ValueError("expired")
+                    source = state["source"]
+                    if source not in SOURCES or state["phase"] not in ("starting", "running", "idle", "error"):
+                        raise ValueError("invalid runtime")
+                    active = state["phase"] in ("starting", "running")
+                    return dict(preference=self.preference, resampler=self.resampler, analog_resampler=self.analog_resampler,
+                                ac3_output=self.ac3_output, dts_output=self.dts_output, analog_cx=self.analog_cx,
+                                active_analog_resampler=state.get("analog_resampler") if active and source in ("analog", "ac3") else None,
+                                active_resampler=state.get("resampler") if active and source == "digital" else None,
+                                selected=source if active else None,
+                                switching_available=True, state=state["phase"].capitalize(),
+                                active_preference=state["preference"], session=state["session"],
+                                rf_source=state.get("rf_source"),
+                                last_source=source, fallback=active and state.get("fallback", False),
+                                automatic_fallback=state.get("automatic_fallback", False),
+                                message=(("" if state.get("rf_source") == "adc" else "Preference applies to the next playback. ") + state["message"]),
+                                sources={s:dict(available=None, reason=("Selected decoder; track availability not independently qualified" if active and s==source else "Not monitored")) for s in SOURCES})
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+            return dict(preference=self.preference, resampler=self.resampler, analog_resampler=self.analog_resampler, ac3_output=self.ac3_output, dts_output=self.dts_output, analog_cx=self.analog_cx, active_resampler=None, active_analog_resampler=None, selected=None, switching_available=False,
+                        state="Hardware control not connected",
+                        message="Preference saved for future audio switching. Current playback is unchanged.",
+                        sources={s: dict(available=None, reason="Not monitored") for s in SOURCES})
+
+PAGE = """<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ld-endgame</title><style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--bg:#111820;--panel:#1a2531;--line:#354554;--text:#edf3f6;--muted:#bbcad4;--accent:#98e2d2}
+body{background:var(--bg);color:var(--text);font:1rem/1.5 "Segoe UI",Roboto,system-ui,sans-serif;margin:0}
+main{max-width:68rem;margin:auto;padding:clamp(1rem,4vw,3rem)}
+h1{font-size:clamp(2rem,6vw,3.25rem);letter-spacing:-.045em;line-height:1.05;margin:0 0 1.5rem}
+h2{font-size:1.25rem;line-height:1.25;margin:0 0 1rem}
+.layout,.side{display:grid;gap:1rem;align-items:start}
+section{min-width:0;padding:clamp(1rem,2.5vw,1.5rem);background:var(--panel);border:1px solid var(--line);border-radius:12px}
+#playback{border-top:3px solid var(--accent)}
+dl,p{margin:0}dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:.4rem 1rem}
+dt,.hint,summary{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}#state{font-weight:650}
+details,.setting{border-top:1px solid var(--line);margin-top:1rem;padding-top:1rem}
+summary{cursor:pointer;padding:.45rem 0}details dl{margin-top:.5rem}
+label{display:block;font-weight:600;margin-bottom:.4rem}
+.control{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}
+.inline-row{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem}
+#bwdif-fallbacks{font-variant-numeric:tabular-nums}
+button,select,input[type=text]{font:inherit;min-height:44px;max-width:100%;padding:.5rem .75rem;border:1px solid #627687;border-radius:6px}
+select,input[type=text]{background:#101a24;color:var(--text);min-width:0}
+button{background:var(--accent);color:#122721;font-weight:650;border-color:transparent;cursor:pointer}
+.btn-compact{min-height:30px;padding:.15rem .65rem;font-size:.875rem;background:#243444;color:var(--text);border-color:#627687}
+button:disabled,select:disabled{opacity:.62;cursor:default}
+:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+.check{display:flex;align-items:center;gap:.6rem;min-height:44px;cursor:pointer}
+input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
+.hint,.feedback,#notice{font-size:.9rem;margin-top:.55rem;overflow-wrap:anywhere}
+.feedback{color:var(--accent)}.feedback:empty{display:none}
+#cpu-grid{display:grid;gap:.6rem}.cpu-row{display:grid;grid-template-columns:3.4rem minmax(0,1fr) 3rem;align-items:center;gap:.6rem}
+.cpu-row meter{width:100%;height:1rem}.cpu-row output{text-align:right;font-variant-numeric:tabular-nums}
+@media(min-width:48rem){.layout{grid-template-columns:minmax(0,1.25fr) minmax(0,1fr)}}
+@media(max-width:30rem){.control select,.control input[type=text]{flex:1 1 10rem}.setting select{width:100%}}
+</style><main><h1>ld-endgame</h1><div class="layout">
+<section id="playback"><h2>Playback status</h2>
+<dl><dt>Playback</dt><dd id="state">Connecting…</dd>
+<dt>RF input</dt><dd id="rf-source">Unknown</dd>
+<dt>Selected audio</dt><dd id="selected">Unknown</dd>
+<dt>Disc VBI</dt><dd id="vbi">Unknown</dd>
+<dt>Deinterlacer</dt><dd id="deint">Unknown</dd>
+<dt>BWDIF fallbacks</dt><dd class="inline-row"><span id="bwdif-fallbacks">—</span><button id="reset-bwdif" type="button" class="btn-compact" disabled>Reset</button></dd></dl>
+<p id="notice"></p><details><summary>Decoder details</summary><dl><dt>Digital audio</dt><dd id="digital">Unknown</dd>
+<dt>Analog audio</dt><dd id="analog">Unknown</dd>
+<dt>AC-3 audio</dt><dd id="ac3">Unknown</dd>
+<dt>DTS audio</dt><dd id="dts">Unknown</dd></dl></details></section>
+<section><h2>HPS CPU usage</h2><div id="cpu-grid">Waiting for a reading</div></section>
+<section><h2>Audio settings</h2><form id="form"><label for="preference">Preferred audio source</label>
+<div class="control"><select id="preference" disabled><option value="auto">Auto (AC-3 / DTS / Digital / Analog)</option><option value="digital">Digital (auto DTS/Analog)</option><option value="analog">Analog</option><option value="ac3">AC-3 (Dolby Digital)</option><option value="dts">DTS (5.1 Digital)</option></select>
+<button id="save" disabled>Save source</button></div>
+<p class="hint">Applies during live ADC playback or when the next RF replay starts.</p>
+<p id="source-feedback" class="feedback" role="status"></p></form>
+<div class="setting"><label for="ac3-output">AC-3 HDMI output</label>
+<select id="ac3-output" disabled><option value="stereo">2.0 Stereo PCM (44.1 kHz, TV-safe)</option>
+<option value="bitstream">5.1 Bitstream (48 kHz IEC 61937, AVR)</option></select>
+<p id="ac3-output-status" class="feedback" role="status"></p></div>
+<div class="setting"><label for="dts-output">DTS HDMI output</label>
+<select id="dts-output" disabled><option value="stereo">2.0 Stereo PCM (44.1 kHz, TV-safe)</option>
+<option value="bitstream">5.1 Bitstream (44.1 kHz IEC 61937, AVR)</option></select>
+<p id="dts-output-status" class="feedback" role="status"></p></div>
+<div class="setting"><label for="analog-cx">Analog CX noise reduction</label>
+<select id="analog-cx" disabled><option value="auto">Auto (VBI flag, default)</option>
+<option value="on">On (14 dB CX expander)</option><option value="off">Off</option></select>
+<p id="analog-cx-status" class="feedback" role="status"></p></div>
+<div class="setting"><label for="resampler">Digital audio resampler</label>
+<select id="resampler" disabled><option value="best">Best sinc (default)</option>
+<option value="medium">Medium sinc</option><option value="cubic">Cubic</option></select>
+<p id="resampler-status" class="feedback" role="status"></p></div>
+<div class="setting"><label for="analog-resampler">Analog audio resampler</label>
+<select id="analog-resampler" disabled><option value="best">Best sinc (64 taps, default)</option>
+<option value="medium">Medium sinc (32 taps)</option><option value="cubic">Cubic</option></select>
+<p id="analog-resampler-status" class="feedback" role="status"></p></div>
+<p class="hint">Resamplers save automatically. Changing the active live ADC resampler restarts that decoder.</p></section>
+<div class="side"><section id="ethadc-section" hidden><h2>ETHADC stream</h2>
+<form id="ethadc-form"><label class="check"><input type="checkbox" id="ethadc-enable">Enable live RF streaming</label>
+<label for="ethadc-ip">Receiver IPv4 address</label>
+<div class="control"><input id="ethadc-ip" type="text" spellcheck="false" autocomplete="off" placeholder="192.168.1.100">
+<button id="ethadc-save" disabled>Apply</button></div></form>
+<p id="ethadc-status" class="feedback" role="status"></p><p class="hint">Live ADC RF uses UDP port 5000.</p></section>
+<section id="osd-section" hidden><h2>On-screen display</h2>
+<label class="check"><input type="checkbox" id="video-osd" disabled>Show HDMI status overlay</label>
+<p id="osd-status" class="feedback" role="status"></p></section>
+<section id="correction-section" hidden><h2>RF picture correction</h2>
+<label class="check"><input type="checkbox" id="rf-correction" disabled>Reduce edge halos</label>
+<p id="correction-status" class="feedback" role="status"></p></section>
+<section id="dnr-section" hidden><h2>Picture cleanup</h2>
+<div class="setting"><label for="dnr-y">Shadow bilateral (Y)</label>
+<select id="dnr-y" disabled><option value="0">Off</option><option value="1">Low</option>
+<option value="2">Medium</option><option value="3">High</option></select></div>
+<div class="setting"><label for="dnr-c">Chroma NR (C-NR)</label>
+<select id="dnr-c" disabled><option value="0">Off</option><option value="1">Low</option>
+<option value="2">Medium</option><option value="3">High</option></select></div>
+<div class="setting" id="cti-setting" hidden><label for="dnr-cti">Chroma Edge (CTI)</label>
+<select id="dnr-cti" disabled><option value="0">Off</option><option value="1">Low</option>
+<option value="2">Medium</option><option value="3">High</option></select>
+<p id="cti-status" class="feedback" role="status"></p></div>
+<div class="setting"><label for="dnr-dehalo">De-Halo (edge ringing)</label>
+<select id="dnr-dehalo" disabled><option value="0">Off</option><option value="1">Low</option>
+<option value="2">Medium</option><option value="3">High</option></select></div>
+<div class="setting"><label for="dnr-rf-mtf">RF MTF profile</label>
+<select id="dnr-rf-mtf" disabled><option value="0">Balanced (Default)</option><option value="1">Outer CLV</option></select></div>
+<div class="setting"><label for="dnr-ire0">Black level (NTSC setup)</label>
+<select id="dnr-ire0" disabled><option value="0">7.5 IRE (US NTSC, Default)</option><option value="1">0 IRE (Japan NTSC-J)</option></select></div>
+<p id="dnr-status" class="feedback" role="status"></p></section>
+<section id="video-section" hidden><h2>HDMI output</h2>
+<label for="video-rate">Frame rate</label><select id="video-rate">
+<option value="0">23.976p · Film IVTC</option><option value="1">59.94p · Field rate</option></select>
+<p id="video-status" class="feedback" role="status"></p></section></div></div></main>
+<script src="/app.js"></script></html>"""
+JS = """let token, sourceDirty=false, savingSource=false, refreshVersion=0;
+const el=id=>document.getElementById(id);
+let ethadcDirty=false, ethadcBusy=false, ethadcVersion=0, ethadcError='';
+const streamState={running:'Sending RF',start:'Starting', 'auto-restart':'Retrying',failed:'Sender failed',dead:'Stopped'};
+function displayStream(s){
+  el('ethadc-section').hidden=false;
+  if(!ethadcDirty){el('ethadc-enable').checked=s.enabled;el('ethadc-ip').value=s.receiver;}
+  el('ethadc-save').disabled=ethadcBusy||!token;
+  const state=streamState[s.state]||s.state;
+  el('ethadc-status').textContent=ethadcError||(s.enabled?state+' to '+s.receiver+':5000':(s.state==='dead'?'Off':state));
+}
+el('ethadc-form').addEventListener('input',()=>{ethadcDirty=true;ethadcError='';});
+async function pollStream(){
+  const version=ethadcVersion;
+  try{if(!ethadcBusy){const r=await fetch('/api/ethadc',{cache:'no-store'});
+    if(r.status===404)return;
+    if(!r.ok)throw Error();
+    const s=await r.json();if(version===ethadcVersion&&!ethadcBusy)displayStream(s);}}
+  catch(e){if(version===ethadcVersion)el('ethadc-status').textContent='Sender status unavailable';}
+  setTimeout(pollStream,2500);
+}
+el('ethadc-form').addEventListener('submit',async e=>{
+  e.preventDefault();ethadcBusy=true;ethadcVersion++;ethadcError='';
+  const fields=[el('ethadc-enable'),el('ethadc-ip'),el('ethadc-save')];
+  fields.forEach(f=>f.disabled=true);
+  try{const r=await fetch('/api/ethadc',{method:'POST',headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+    body:JSON.stringify({enabled:el('ethadc-enable').checked,receiver:el('ethadc-ip').value.trim()})});
+    const s=await r.json();if(!r.ok)throw Error(s.error||'Could not apply stream settings');
+    ethadcDirty=false;displayStream(s);}
+  catch(e){ethadcError=e.message;el('ethadc-status').textContent=ethadcError;}
+  finally{ethadcBusy=false;fields.forEach(f=>f.disabled=false);el('ethadc-save').disabled=!token;}
+});
+let correctionBusy=false, correctionRevision=0;
+function showCorrection(state){
+  el('correction-section').hidden=!state;
+  const box=el('rf-correction');
+  box.disabled=!state||!token||correctionBusy;
+  if(!state)return;
+  box.checked=Boolean(state.requested);
+  el('correction-status').textContent=state.requested!==state.applied?'Switching at the next field boundary…':state.applied?'On':'Off';
+}
+el('rf-correction').addEventListener('change',async()=>{
+  const box=el('rf-correction');
+  correctionRevision++;correctionBusy=true;box.disabled=true;
+  try{
+    const r=await fetch('/api/rf-correction',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({enabled:box.checked})});
+    if(!r.ok)throw Error();
+    showCorrection(await r.json());
+  }catch(e){box.checked=!box.checked;el('correction-status').textContent='Could not apply RF correction.';}
+  finally{correctionRevision++;correctionBusy=false;box.disabled=!token;}
+});
+let dnrBusy=false, dnrRevision=0;
+function showDnr(state){
+  el('dnr-section').hidden=!state;
+  const sy=el('dnr-y'), sc=el('dnr-c'), sd=el('dnr-dehalo'), sm=el('dnr-rf-mtf'), si=el('dnr-ire0');
+  sy.disabled=!state||!token||dnrBusy;
+  sc.disabled=!state||!token||dnrBusy;
+  sd.disabled=!state||!token||dnrBusy;
+  sm.disabled=!state||!token||dnrBusy;
+  si.disabled=!state||!token||dnrBusy;
+  if(!state)return;
+  sy.value=String(state.y_requested);
+  sc.value=String(state.c_requested);
+  sd.value=String(state.dehalo_requested||0);
+  sm.value=String(state.rf_mtf_requested||0);
+  si.value=String(state.ire0_requested||0);
+  const dhReq=state.dehalo_requested||0, dhApp=state.dehalo_applied||0;
+  const mtfReq=state.rf_mtf_requested||0, mtfApp=state.rf_mtf_applied||0;
+  const ireReq=state.ire0_requested||0, ireApp=state.ire0_applied||0;
+  const pending=state.y_requested!==state.y_applied||state.c_requested!==state.c_applied||dhReq!==dhApp||mtfReq!==mtfApp||ireReq!==ireApp;
+  const active=state.y_applied!==0||state.c_applied!==0||dhApp!==0||mtfApp!==0||ireApp!==0;
+  el('dnr-status').textContent=pending?'Switching at the next field boundary…':active?'Active':'Off';
+}
+async function applyDnr(){
+  const sy=el('dnr-y'), sc=el('dnr-c'), sd=el('dnr-dehalo'), sm=el('dnr-rf-mtf'), si=el('dnr-ire0');
+  dnrRevision++;dnrBusy=true;sy.disabled=true;sc.disabled=true;sd.disabled=true;sm.disabled=true;si.disabled=true;
+  try{
+    const r=await fetch('/api/video-dnr',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({y_mode:Number(sy.value),c_mode:Number(sc.value),dehalo_mode:Number(sd.value),rf_mtf_mode:Number(sm.value),ire0_mode:Number(si.value)})});
+    if(!r.ok)throw Error();
+    showDnr(await r.json());
+  }catch(e){el('dnr-status').textContent='Could not apply picture cleanup.';}
+  finally{dnrRevision++;dnrBusy=false;sy.disabled=!token;sc.disabled=!token;sd.disabled=!token;sm.disabled=!token;si.disabled=!token;}
+}
+el('dnr-y').addEventListener('change',applyDnr);
+el('dnr-c').addEventListener('change',applyDnr);
+el('dnr-dehalo').addEventListener('change',applyDnr);
+el('dnr-rf-mtf').addEventListener('change',applyDnr);
+el('dnr-ire0').addEventListener('change',applyDnr);
+let ctiBusy=false, ctiRevision=0;
+function showCti(state){
+  el('cti-setting').hidden=!state;
+  const sel=el('dnr-cti');
+  sel.disabled=!state||!token||ctiBusy;
+  if(!state)return;
+  sel.value=String(state.requested);
+  el('cti-status').textContent=state.requested!==state.applied?'Switching at the next field boundary…':state.applied!==0?'Active':'Off';
+}
+el('dnr-cti').addEventListener('change',async()=>{
+  const sel=el('dnr-cti');
+  ctiRevision++;ctiBusy=true;sel.disabled=true;
+  try{
+    const r=await fetch('/api/video-cti',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({cti_mode:Number(sel.value)})});
+    if(!r.ok)throw Error();
+    showCti(await r.json());
+  }catch(e){el('cti-status').textContent='Could not apply chroma edge setting.';}
+  finally{ctiRevision++;ctiBusy=false;sel.disabled=!token;}
+});
+let changingRate=false;
+function showVideo(rate){el('video-section').hidden=!rate;if(!rate)return;el('video-rate').disabled=changingRate||!token;
+el('video-rate').value=String(rate.requested);
+el('video-status').textContent=rate.requested===rate.applied?'Active':'Waiting for the RF source to stop.';}
+el('video-rate').addEventListener('change',async()=>{
+changingRate=true;el('video-rate').disabled=true;
+try{const r=await fetch('/api/video-rate',{method:'POST',headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+body:JSON.stringify({field_rate:Number(el('video-rate').value)})});if(!r.ok)throw Error();showVideo(await r.json());}
+catch(e){el('video-status').textContent='Could not set the HDMI frame rate.';}
+finally{changingRate=false;el('video-rate').disabled=!token;}});
+function showCpu(values){
+  const grid=el('cpu-grid');
+  const rows=Object.entries(values||{}).map(([core,percent])=>{
+    const row=document.createElement('div');row.className='cpu-row';
+    const label=document.createElement('span');label.textContent='CPU '+core;
+    const bar=document.createElement('meter');bar.max=100;bar.value=percent??0;
+    bar.setAttribute('aria-label',label.textContent);bar.style.visibility=percent===null?'hidden':'visible';
+    const value=document.createElement('output');value.textContent=percent===null?'—':percent+'%';
+    row.append(label,bar,value);return row;
+  });
+  grid.replaceChildren(...(rows.length?rows:['CPU readings unavailable']));
+}
+const resamplerNames={best:'Best sinc',medium:'Medium sinc',cubic:'Cubic'};
+function resamplerControl(id,setting,activeSetting,source){
+  const select=el(id),status=el(id+'-status');
+  let revision=0,busy=false,error='';
+  select.addEventListener('change',async()=>{
+    ++revision;busy=true;error='';select.disabled=true;
+    try{
+      const r=await fetch('/api/resampler',{method:'POST',headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+        body:JSON.stringify({[setting]:select.value})});
+      if(!r.ok)throw Error();
+    }catch(e){error='Could not save the '+source+' resampler.';}
+    finally{busy=false;select.disabled=false;}
+    await refresh();
+  });
+  return {revision:()=>revision,show(s,version){
+    if(busy || revision!==version)return;
+    select.disabled=Boolean(s.ethadc_cubic);select.value=s.ethadc_cubic?'cubic':s[setting];
+    const active=s[activeSetting];
+    const saved=resamplerNames[s[setting]];
+    if(s.ethadc_cubic){
+      status.textContent=(active&&active!=='cubic'?resamplerNames[active]+' is still active. ':'')+
+        'ETHADC selects Cubic. Your saved choice is '+saved+'.';
+      return;
+    }
+    status.textContent=error || (active===s[setting]?saved+' is active.':
+      (active?resamplerNames[active]+' is active. ':'')+saved+' saved for the next '+
+      (source==='analog'?'live ADC analog':'digital')+' decoder start.');
+  }};
+}
+const controls=[resamplerControl('resampler','resampler','active_resampler','digital'),
+                resamplerControl('analog-resampler','analog_resampler','active_analog_resampler','analog')];
+let ac3OutBusy=false, ac3OutRevision=0, ac3OutError='';
+el('ac3-output').addEventListener('change',async()=>{
+  const sel=el('ac3-output');
+  ac3OutRevision++;ac3OutBusy=true;ac3OutError='';sel.disabled=true;
+  try{
+    const r=await fetch('/api/ac3-output',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({ac3_output:sel.value})});
+    if(!r.ok)throw Error();
+  }catch(e){ac3OutError='Could not save AC-3 output mode.';}
+  finally{ac3OutBusy=false;sel.disabled=!token;}
+  await refresh();
+});
+function showAc3Output(s,rev){
+  if(ac3OutBusy||rev!==ac3OutRevision)return;
+  const sel=el('ac3-output'), st=el('ac3-output-status');
+  const hw=s.audio_mode;
+  sel.disabled=!token;
+  sel.options[1].disabled=!hw;
+  sel.value=s.ac3_output||'stereo';
+  if(ac3OutError){st.textContent=ac3OutError;return;}
+  if(!hw){st.textContent='2.0 Stereo PCM (5.1 bitstream requires 48 kHz HDMI fabric).';return;}
+  const modeStr=hw.applied===3?'48 kHz IEC 61937 AC-3 active':hw.applied===2?'44.1 kHz IEC 61937 DTS active':hw.busy?'Switching HDMI audio mode…':'44.1 kHz LPCM active';
+  st.textContent=(s.ac3_output==='bitstream'?'5.1 Bitstream selected':'2.0 Stereo PCM selected')+' · '+modeStr+'.';
+}
+let dtsOutBusy=false, dtsOutRevision=0, dtsOutError='';
+el('dts-output').addEventListener('change',async()=>{
+  const sel=el('dts-output');
+  dtsOutRevision++;dtsOutBusy=true;dtsOutError='';sel.disabled=true;
+  try{
+    const r=await fetch('/api/dts-output',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({dts_output:sel.value})});
+    if(!r.ok)throw Error();
+  }catch(e){dtsOutError='Could not save DTS output mode.';}
+  finally{dtsOutBusy=false;sel.disabled=!token;}
+  await refresh();
+});
+function showDtsOutput(s,rev){
+  if(dtsOutBusy||rev!==dtsOutRevision)return;
+  const sel=el('dts-output'), st=el('dts-output-status');
+  const hw=s.audio_mode;
+  sel.disabled=!token;
+  sel.options[1].disabled=!hw;
+  sel.value=s.dts_output||'stereo';
+  if(dtsOutError){st.textContent=dtsOutError;return;}
+  if(!hw){st.textContent='2.0 Stereo PCM (5.1 bitstream requires IEC 61937 HDMI fabric).';return;}
+  const modeStr=hw.applied===2?'44.1 kHz IEC 61937 DTS active':hw.applied===3?'48 kHz IEC 61937 AC-3 active':hw.busy?'Switching HDMI audio mode…':'44.1 kHz LPCM active';
+  st.textContent=(s.dts_output==='bitstream'?'5.1 Bitstream selected':'2.0 Stereo PCM selected')+' · '+modeStr+'.';
+}
+let cxBusy=false, cxRevision=0, cxError='';
+el('analog-cx').addEventListener('change',async()=>{
+  const sel=el('analog-cx');
+  cxRevision++;cxBusy=true;cxError='';sel.disabled=true;
+  try{
+    const r=await fetch('/api/analog-cx',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({analog_cx:sel.value})});
+    if(!r.ok)throw Error();
+  }catch(e){cxError='Could not save Analog CX setting.';}
+  finally{cxBusy=false;sel.disabled=!token;}
+  await refresh();
+});
+function showAnalogCx(s,rev){
+  if(cxBusy||rev!==cxRevision)return;
+  const sel=el('analog-cx'), st=el('analog-cx-status');
+  sel.disabled=!token;
+  sel.value=s.analog_cx||'auto';
+  if(cxError){st.textContent=cxError;return;}
+  const vbiCx=s.vbi&&s.vbi.cx!==null?(s.vbi.cx?'VBI CX On':'VBI CX Off'):'No VBI CX flag';
+  st.textContent=sel.value==='auto'?'Auto · '+vbiCx+'.':sel.value==='on'?'Forced On (14 dB CX expander).':'Off.';
+}
+let deintBusy=false, deintRevision=0;
+let osdBusy=false, osdRevision=0, osdError='';
+function showOsd(state){
+  const sec=el('osd-section'), box=el('video-osd'), st=el('osd-status');
+  if(!state){sec.hidden=true;return;}
+  sec.hidden=false;box.disabled=!token||osdBusy;box.checked=Boolean(state.requested);
+  if(osdError){st.textContent=osdError;return;}
+  st.textContent=state.requested===state.applied?(state.applied?'On (CLV/CAV, IVTC/BWDIF, audio & DNR on HDMI).':'Off.'):'Applying at next frame…';
+}
+el('video-osd').addEventListener('change',async()=>{
+  const box=el('video-osd'), want=box.checked;
+  osdRevision++;osdBusy=true;osdError='';box.disabled=true;
+  el('osd-status').textContent=want?'Enabling OSD…':'Disabling OSD…';
+  try{
+    const r=await fetch('/api/video-osd',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({enabled:want})});
+    if(!r.ok)throw Error();
+    showOsd(await r.json());
+  }catch(e){osdError='Could not change on-screen display.';}
+  finally{osdRevision++;osdBusy=false;box.disabled=!token;}
+  await refresh();
+});
+function showDeint(state){
+  const modeEl=el('deint'), cntEl=el('bwdif-fallbacks'), btn=el('reset-bwdif');
+  btn.disabled=!state||!token||deintBusy;
+  if(!state){modeEl.textContent='Unavailable';cntEl.textContent='—';return;}
+  if(!state.active){modeEl.textContent='Idle';}
+  else if(state.mode==='ivtc'){modeEl.textContent='IVTC (2:3 film)';}
+  else{modeEl.textContent=state.cadence_locked?'BWDIF (combing guard)':'BWDIF';}
+  cntEl.textContent=String(state.bwdif_fallbacks)+(state.bwdif_fallbacks>=65535?' (max)':'');
+}
+el('reset-bwdif').addEventListener('click',async()=>{
+  const btn=el('reset-bwdif');
+  deintRevision++;deintBusy=true;btn.disabled=true;
+  try{
+    const r=await fetch('/api/video-deint/reset',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:'{}'});
+    if(!r.ok)throw Error();
+    showDeint(await r.json());
+  }catch(e){el('notice').textContent='Could not reset BWDIF fallback counter.';}
+  finally{deintRevision++;deintBusy=false;btn.disabled=!token;}
+});
+async function refresh(){const request=++refreshVersion,versions=controls.map(c=>c.revision()),revision=correctionRevision,dnrRev=dnrRevision,ctiRev=ctiRevision,ac3Rev=ac3OutRevision,dtsRev=dtsOutRevision,cxRev=cxRevision,deintRev=deintRevision,osdRev=osdRevision;try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error();
+const s=await r.json();if(request!==refreshVersion)return;token=s.token;showCpu(s.cpu_percent);
+controls.forEach((c,i)=>c.show(s,versions[i]));
+showAc3Output(s,ac3Rev);
+showDtsOutput(s,dtsRev);
+showAnalogCx(s,cxRev);
+if(!changingRate)showVideo(s.video_rate);
+if(!correctionBusy&&revision===correctionRevision)showCorrection(s.rf_correction);
+if(!dnrBusy&&dnrRev===dnrRevision)showDnr(s.video_dnr);
+if(!ctiBusy&&ctiRev===ctiRevision)showCti(s.video_cti);
+if(!deintBusy&&deintRev===deintRevision)showDeint(s.video_deint);
+if(!osdBusy&&osdRev===osdRevision)showOsd(s.video_osd);
+if(!sourceDirty)el('preference').value=s.preference;
+el('preference').disabled=savingSource;el('save').disabled=savingSource||!sourceDirty;
+el('rf-source').textContent=s.rf_source==='adc'?'Live ADC':s.selected?'PC replay':'Unknown';
+el('selected').textContent=s.selected?(s.selected==='digital'?'Digital':s.selected==='ac3'?'AC-3':s.selected==='dts'?'DTS':'Analog')+(s.fallback?' (auto)':''):(s.state==='Idle'?'None':'Unknown');
+el('vbi').textContent=s.vbi?s.vbi.summary:'Unavailable';
+el('state').textContent=s.state;for(const k of ['analog','digital','ac3','dts'])el(k).textContent=(s.sources[k]&&s.sources[k].reason)||'Unknown';
+el('notice').textContent=s.switching_available?s.message:'Playback status is unavailable. Audio preferences can still be saved.';}catch(e){if(request!==refreshVersion)return;token=null;showCpu({});
+for(const id of ['preference','save','ac3-output','dts-output','analog-cx','resampler','analog-resampler','ethadc-save','video-rate','rf-correction','dnr-y','dnr-c','dnr-cti','dnr-dehalo','dnr-rf-mtf','dnr-ire0','reset-bwdif','video-osd'])el(id).disabled=true;
+for(const id of ['ac3-output-status','dts-output-status','analog-cx-status','resampler-status','analog-resampler-status','video-status','ethadc-status','correction-status','dnr-status','cti-status','osd-status'])el(id).textContent='Status unavailable.';
+el('state').textContent='Disconnected';el('rf-source').textContent='Unknown';el('selected').textContent='Unknown';el('vbi').textContent='Unknown';el('deint').textContent='Unknown';el('bwdif-fallbacks').textContent='—';for(const k of ['analog','digital','ac3','dts'])el(k).textContent='Unknown';
+el('notice').textContent='Cannot reach the device. Status is unavailable.';}}
+el('preference').addEventListener('change',()=>{sourceDirty=true;el('save').disabled=!token;el('source-feedback').textContent='Unsaved change.';});
+el('form').addEventListener('submit',async e=>{e.preventDefault();savingSource=true;el('save').disabled=true;el('preference').disabled=true;
+try{const r=await fetch('/api/preference',{method:'POST',headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+body:JSON.stringify({preference:el('preference').value})});if(!r.ok)throw Error();sourceDirty=false;
+el('source-feedback').textContent='Audio source preference saved.';}
+catch(e){el('source-feedback').textContent='Could not save the audio source. Try again.';}
+finally{savingSource=false;await refresh();}});
+refresh();pollStream();setInterval(refresh,2000);"""
+
+class CpuMeters:
+    def __init__(self, path=Path("/proc/stat"), clock=time.monotonic):
+        self.path, self.clock = path, clock
+        self.lock = threading.Lock()
+        self.previous = {}
+        self.updated = float("-inf")
+        self.values = {}
+        self.sample()
+
+    def sample(self):
+        with self.lock:
+            now = self.clock()
+            if now - self.updated < 1:
+                return self.values
+            current = {}
+            try:
+                for line in self.path.read_text().splitlines():
+                    fields = line.split()
+                    if not fields or not fields[0].startswith("cpu") or not fields[0][3:].isdigit():
+                        continue
+                    # guest and guest_nice already count toward user and nice.
+                    ticks = [int(n) for n in fields[1:9]]
+                    idle = sum(ticks[3:5])
+                    current[fields[0][3:]] = (sum(ticks), idle)
+            except (OSError, ValueError):
+                current.clear()
+            values = {}
+            for core, (total, idle) in current.items():
+                last_total, last_idle = self.previous.get(core, (total, idle))
+                elapsed = total - last_total
+                values[core] = (round(100 * (1 - (idle-last_idle)/elapsed))
+                                if elapsed > 0 and 0 <= idle-last_idle <= elapsed else None)
+            self.previous, self.updated, self.values = current, now, values
+            return values
+
+def detect_local_ipv4():
+    """Return the primary non-loopback IPv4 address of this host, or None if unavailable."""
+    if os.name == "posix":
+        try:
+            proc = subprocess.run(
+                ["ip", "-4", "-o", "addr", "show", "scope", "global", "up"],
+                capture_output=True, text=True, timeout=1.0, check=False,
+            )
+            if proc.returncode == 0:
+                fallback = None
+                for line in proc.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 4 and parts[2] == "inet":
+                        iface = parts[1]
+                        ip = parts[3].split("/", 1)[0]
+                        if ip.startswith("127.") or ip == "0.0.0.0":
+                            continue
+                        if iface == "eth0":
+                            return ip
+                        if fallback is None:
+                            fallback = ip
+                if fallback is not None:
+                    return fallback
+        except OSError:
+            pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127.") and ip != "0.0.0.0":
+                return ip
+    except OSError:
+        pass
+    return None
+
+
+def format_web_address(ip, port):
+    if not ip:
+        return None
+    if port and port != 80:
+        return f"{ip}:{port}"
+    return ip
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    tls_context = None
+    tls_names = ()
+    def __init__(self, address, settings, capture=None,
+                 video_rate_path=Path('/sys/class/misc/endgame-audio-return/device/video_rate'),
+                 rf_correction_path=Path('/sys/class/misc/endgame-audio-return/device/rf_correction'),
+                 video_dnr_path=Path('/sys/class/misc/endgame-audio-return/device/video_dnr'),
+                 video_cti_path=Path('/sys/class/misc/endgame-audio-return/device/video_cti'),
+                 audio_mode_path=Path('/sys/class/misc/endgame-audio-return/device/audio_mode'),
+                 vbi_path=Path('/sys/class/misc/endgame-audio-return/device/vbi'),
+                 video_deint_path=Path('/sys/class/misc/endgame-audio-return/device/video_deint'),
+                 video_osd_path=Path('/sys/class/misc/endgame-audio-return/device/video_osd'),
+                 video_osd_cells_path=Path('/sys/class/misc/endgame-audio-return/device/video_osd_cells'),
+                 web_address_fn=None):
+        self.cpu_meters = CpuMeters()
+        self.settings = settings
+        self.ethadc = None
+        self.capture = capture
+        self.video_rate_path = video_rate_path
+        self.video_rate_lock = threading.Lock()
+        self.rf_correction_path = rf_correction_path
+        self.rf_correction_lock = threading.Lock()
+        self.video_dnr_path = video_dnr_path
+        self.video_dnr_lock = threading.Lock()
+        self.video_cti_path = video_cti_path
+        self.video_cti_lock = threading.Lock()
+        self.audio_mode_path = audio_mode_path
+        self.vbi_path = vbi_path
+        self.video_deint_path = video_deint_path
+        self.video_deint_lock = threading.Lock()
+        self.video_osd_path = video_osd_path
+        self.video_osd_cells_path = video_osd_cells_path
+        self.video_osd_lock = threading.Lock()
+        self.web_address_fn = web_address_fn
+        self._osd_last_payload = None
+        self._osd_stop = threading.Event()
+        self._osd_thread = None
+        self.token = secrets.token_urlsafe(32)
+        super().__init__(address, Handler)
+        self.restore_video_dnr()
+        self.restore_video_cti()
+        self.restore_video_osd()
+
+    def current_web_address(self):
+        if self.web_address_fn is not None:
+            return self.web_address_fn()
+        return format_web_address(detect_local_ipv4(), self.server_port)
+
+    def ensure_osd_thread(self):
+        if self._osd_thread is None or not self._osd_thread.is_alive():
+            self._osd_stop.clear()
+            self._osd_thread = threading.Thread(target=self._osd_loop, name="osd-refresh", daemon=True)
+            self._osd_thread.start()
+
+    def server_close(self):
+        self._osd_stop.set()
+        if self._osd_thread is not None and self._osd_thread.is_alive():
+            self._osd_thread.join(timeout=1.0)
+        super().server_close()
+
+    def push_osd_cells(self, force=False):
+        payload = render_osd_payload(
+            self.vbi(), self.video_deint(), self.settings.status(),
+            self.video_dnr(), self.video_cti(),
+            web_address=self.current_web_address(),
+        )
+        if not force and payload == self._osd_last_payload:
+            return
+        try:
+            self.video_osd_cells_path.write_text(payload)
+            self._osd_last_payload = payload
+        except OSError:
+            pass
+
+    def restore_video_osd(self):
+        with self.video_osd_lock:
+            state = self.switch_state(self.video_osd_path)
+            if state is None:
+                return
+            want = 1 if self.settings.osd else 0
+            # Always populate char RAM (including Row 3 idle IP subtitle) so FPGA transitions
+            # from "Booting..." to the live web-UI address even when status OSD is disabled.
+            self.push_osd_cells(force=True)
+            self.ensure_osd_thread()
+            if state["requested"] == want:
+                return
+            try:
+                self.video_osd_path.write_text(f"{want}\n")
+            except OSError:
+                pass
+
+    def _osd_loop(self):
+        idle_ticks = 0
+        while not self._osd_stop.wait(0.25):
+            if not self.settings.osd:
+                idle_ticks += 1
+                if idle_ticks < 8:
+                    continue
+                idle_ticks = 0
+                with self.video_osd_lock:
+                    if self.switch_state(self.video_osd_path) is not None:
+                        self.push_osd_cells(force=False)
+                continue
+            idle_ticks = 0
+            with self.video_osd_lock:
+                state = self.switch_state(self.video_osd_path)
+                if state is not None and state["requested"]:
+                    self.push_osd_cells(force=False)
+
+    def restore_video_cti(self):
+        with self.video_cti_lock:
+            state = self.cti_state(self.video_cti_path)
+            if state is None or state["requested"] == self.settings.cti:
+                return
+            try:
+                self.video_cti_path.write_text(f"{self.settings.cti}\n")
+            except OSError:
+                pass
+
+    def restore_video_dnr(self):
+        with self.video_dnr_lock:
+            state = self.dnr_state(self.video_dnr_path)
+            if state is None:
+                return
+            if (state["y_requested"] == self.settings.dnr_y and
+                    state["c_requested"] == self.settings.dnr_c and
+                    state["dehalo_requested"] == self.settings.dehalo and
+                    state["rf_mtf_requested"] == self.settings.rf_mtf and
+                    state["ire0_requested"] == self.settings.ire0):
+                return
+            try:
+                self.video_dnr_path.write_text(
+                    f"{self.settings.dnr_y} {self.settings.dnr_c} {self.settings.dehalo} {self.settings.rf_mtf} {self.settings.ire0}\n"
+                )
+            except OSError:
+                pass
+
+    def video_rate(self):
+        return self.switch_state(self.video_rate_path)
+
+    def video_dnr(self):
+        return self.dnr_state(self.video_dnr_path)
+
+    def video_cti(self):
+        return self.cti_state(self.video_cti_path)
+
+    def audio_mode(self):
+        return self.audio_mode_state(self.audio_mode_path)
+
+    def vbi(self):
+        try:
+            return parse_vbi_sysfs(self.vbi_path.read_text())
+        except OSError:
+            return None
+
+    def video_deint(self):
+        return self.deint_state(self.video_deint_path)
+
+    def video_osd(self):
+        return self.switch_state(self.video_osd_path)
+
+    @staticmethod
+    def deint_state(path):
+        try:
+            parts = list(map(int, path.read_text().split()))
+            if (len(parts) == 5 and all(v in (0, 1) for v in parts[:4]) and
+                    0 <= parts[4] <= 65535):
+                active, mode_ivtc, locked, film_req, fallbacks = parts
+                mode = ("ivtc" if mode_ivtc else "bwdif") if active else "idle"
+                return dict(active=bool(active), mode=mode,
+                            cadence_locked=bool(locked), film_request=bool(film_req),
+                            bwdif_fallbacks=fallbacks)
+        except (OSError, ValueError):
+            pass
+        return None
+
+    @staticmethod
+    def audio_mode_state(path):
+        try:
+            parts = list(map(int, path.read_text().split()))
+            if len(parts) == 3 and parts[0] in (0, 1, 2, 3) and parts[1] in (0, 1, 2, 3) and parts[2] in (0, 1):
+                return dict(requested=parts[0], applied=parts[1], busy=bool(parts[2]))
+        except (OSError, ValueError):
+            pass
+        return None
+
+    @staticmethod
+    def dnr_state(path):
+        try:
+            parts = list(map(int, path.read_text().split()))
+            if len(parts) == 4 and all(v in (0, 1, 2, 3) for v in parts):
+                y_req, c_req, y_app, c_app = parts
+                return dict(y_requested=y_req, c_requested=c_req, y_applied=y_app, c_applied=c_app,
+                            dehalo_requested=0, dehalo_applied=0, rf_mtf_requested=0, rf_mtf_applied=0,
+                            ire0_requested=0, ire0_applied=0)
+            if len(parts) == 6 and all(v in (0, 1, 2, 3) for v in parts):
+                y_req, c_req, y_app, c_app, dh_req, dh_app = parts
+                return dict(y_requested=y_req, c_requested=c_req, y_applied=y_app, c_applied=c_app,
+                            dehalo_requested=dh_req, dehalo_applied=dh_app, rf_mtf_requested=0, rf_mtf_applied=0,
+                            ire0_requested=0, ire0_applied=0)
+            if (len(parts) == 8 and all(v in (0, 1, 2, 3) for v in parts[:6]) and
+                    all(v in (0, 1) for v in parts[6:])):
+                y_req, c_req, y_app, c_app, dh_req, dh_app, mtf_req, mtf_app = parts
+                return dict(y_requested=y_req, c_requested=c_req, y_applied=y_app, c_applied=c_app,
+                            dehalo_requested=dh_req, dehalo_applied=dh_app,
+                            rf_mtf_requested=mtf_req, rf_mtf_applied=mtf_app,
+                            ire0_requested=0, ire0_applied=0)
+            if (len(parts) == 10 and all(v in (0, 1, 2, 3) for v in parts[:6]) and
+                    all(v in (0, 1) for v in parts[6:])):
+                y_req, c_req, y_app, c_app, dh_req, dh_app, mtf_req, mtf_app, ire0_req, ire0_app = parts
+                return dict(y_requested=y_req, c_requested=c_req, y_applied=y_app, c_applied=c_app,
+                            dehalo_requested=dh_req, dehalo_applied=dh_app,
+                            rf_mtf_requested=mtf_req, rf_mtf_applied=mtf_app,
+                            ire0_requested=ire0_req, ire0_applied=ire0_app)
+        except (OSError, ValueError):
+            pass
+        return None
+
+    @staticmethod
+    def cti_state(path):
+        try:
+            parts = list(map(int, path.read_text().split()))
+            if len(parts) == 2 and all(v in DNR_MODES for v in parts):
+                return dict(requested=parts[0], applied=parts[1])
+        except (OSError, ValueError):
+            pass
+        return None
+
+    @staticmethod
+    def switch_state(path):
+        try:
+            requested, applied = map(int, path.read_text().split())
+            if requested in (0, 1) and applied in (0, 1):
+                return dict(requested=requested, applied=applied)
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def capture_status(self):
+        if self.capture is None:
+            return dict(phase='unavailable', can_capture=False, message='RF capture is not enabled on this dashboard.')
+        state = self.capture.status()
+        live = self.settings.status()
+        adc = live.get('rf_source') == 'adc' and live.get('state') == 'Running'
+        state['can_capture'] = state['supported'] and state['phase'] == 'idle' and adc
+        if state['phase'] == 'idle':
+            state['message'] = ('Ready. Press Capture RF when the scene appears.' if state['can_capture'] else
+                                'Live ADC playback is required.' if state['supported'] else 'RF recorder is not available on this image.')
+        return state
+
+class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        self.request.settimeout(5)
+        if self.server.tls_context and self.request.recv(1, socket.MSG_PEEK) == b"\x16":
+            self.request = self.server.tls_context.wrap_socket(self.request, server_side=True)
+        super().setup()
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            if isinstance(self.connection, ssl.SSLSocket):
+                self.connection.close()
+
+    def reply(self, status, data, content_type="application/json"):
+        body = json.dumps(data).encode() if content_type == "application/json" else data.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", content_type + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def valid_host(self):
+        raw = self.headers.get("Host", "").strip()
+        if not raw or any(c.isspace() for c in raw):
+            return False
+        try:
+            parsed = urlsplit("http://" + raw)
+            host = parsed.hostname
+        except ValueError:
+            return False
+        if not host or parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password:
+            return False
+        bind = self.server.server_address[0]
+        allowed = {bind}
+        if bind in ("0.0.0.0", ""):
+            try:
+                allowed.add(self.connection.getsockname()[0])
+            except OSError:
+                pass
+            allowed.add("127.0.0.1")
+        if isinstance(self.connection, ssl.SSLSocket):
+            allowed.update(self.server.tls_names)
+        if "127.0.0.1" in allowed:
+            allowed.add("localhost")
+        return host in allowed
+
+    def do_GET(self):
+        if not self.valid_host():
+            return self.reply(403, {"error": "Use the device address"})
+        if self.path == "/":
+            return self.reply(200, PAGE, "text/html")
+        if self.path == "/app.js":
+            return self.reply(200, JS, "text/javascript")
+        if self.path == "/api/status":
+            return self.reply(200, dict(self.server.settings.status(), token=self.server.token, cpu_percent=self.server.cpu_meters.sample(),
+                                        ethadc_cubic=bool(self.server.ethadc and ethadc_enabled(self.server.ethadc.path)),
+                                        video_rate=self.server.video_rate(),
+                                        rf_correction=self.server.switch_state(self.server.rf_correction_path),
+                                        video_dnr=self.server.video_dnr(),
+                                        video_cti=self.server.video_cti(),
+                                        audio_mode=self.server.audio_mode(),
+                                        vbi=self.server.vbi(),
+                                        video_deint=self.server.video_deint(),
+                                        video_osd=self.server.video_osd()))
+        if self.path == '/api/ethadc' and self.server.ethadc is not None:
+            try:
+                return self.reply(200, self.server.ethadc.status())
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+                return self.reply(503, {"error": "Could not read ETHADC status."})
+        if self.path == '/api/rf/status':
+            return self.reply(200, self.server.capture_status())
+        if self.path.startswith('/api/rf/') and self.server.capture is not None:
+            parts = self.path.split('/')
+            if len(parts) != 5:
+                return self.reply(404, {'error': 'Not found'})
+            try:
+                data, lock = self.server.capture.download(parts[3], parts[4])
+            except (ValueError, OSError):
+                return self.reply(409, {'error': 'Recording is not ready for download'})
+            with data, lock:
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('Content-Length', str(os.fstat(data.fileno()).st_size))
+                suffix = '.lds' if parts[4] == 'capture.lds' else '.json'
+                self.send_header('Content-Disposition', f'attachment; filename="ld-endgame-{parts[3]}{suffix}"')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.end_headers()
+                try:
+                    shutil.copyfileobj(data, self.wfile, length=65536)
+                except (OSError, TimeoutError):
+                    pass  # Retain the recording for a download retry.
+            return
+        self.reply(404, {"error": "Not found"})
+
+    def do_POST(self):
+        if not self.valid_host():
+            return self.reply(403, {"error": "Use the device address"})
+        if self.path not in ("/api/preference", "/api/resampler", "/api/ac3-output", "/api/dts-output", "/api/analog-cx", '/api/rf/capture', '/api/rf/discard', '/api/video-rate', '/api/rf-correction', '/api/video-dnr', '/api/video-cti', '/api/video-deint/reset', '/api/video-osd', '/api/ethadc'):
+            return self.reply(404, {"error": "Not found"})
+        if not secrets.compare_digest(self.headers.get("X-Endgame-Token", ""), self.server.token):
+            return self.reply(403, {"error": "Reload this device page"})
+        origin = self.headers.get("Origin")
+        if origin and urlsplit(origin).netloc.lower() != self.headers.get("Host", "").strip().lower():
+            return self.reply(403, {"error": "Wrong origin"})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if not 0 < length <= 256 or content_type != "application/json":
+                raise ValueError()
+            data = json.loads(self.rfile.read(length))
+            if self.path == '/api/video-osd':
+                if not isinstance(data, dict) or set(data) != {'enabled'} or type(data['enabled']) is not bool:
+                    return self.reply(400, {'error': 'Expected a boolean enabled value'})
+                want = data['enabled']
+                path = self.server.video_osd_path
+                with self.server.video_osd_lock:
+                    if self.server.switch_state(path) is None:
+                        return self.reply(409, {'error': 'On-screen display is unavailable'})
+                    if want:
+                        self.server.push_osd_cells(force=True)
+                        self.server.ensure_osd_thread()
+                    try:
+                        path.write_text('1\n' if want else '0\n')
+                    except OSError:
+                        return self.reply(503, {'error': 'On-screen display write failed'})
+                    state = self.server.switch_state(path)
+                if state is None or state['requested'] != (1 if want else 0):
+                    return self.reply(503, {'error': 'On-screen display readback failed'})
+                try:
+                    self.server.settings.save(osd=want)
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist on-screen display setting'})
+                return self.reply(200, state)
+            if self.path == '/api/video-deint/reset':
+                if not isinstance(data, dict) or data:
+                    return self.reply(400, {'error': 'Expected empty JSON object'})
+                path = self.server.video_deint_path
+                with self.server.video_deint_lock:
+                    if self.server.deint_state(path) is None:
+                        return self.reply(409, {'error': 'Deinterlacer telemetry is unavailable'})
+                    try:
+                        path.write_text('0\n')
+                    except OSError:
+                        return self.reply(503, {'error': 'Deinterlacer counter reset failed'})
+                    state = self.server.deint_state(path)
+                if state is None:
+                    return self.reply(503, {'error': 'Deinterlacer status readback failed'})
+                return self.reply(200, state)
+            if self.path == '/api/video-dnr':
+                keys = set(data) if isinstance(data, dict) else set()
+                allowed_keys = {'y_mode', 'c_mode', 'dehalo_mode', 'rf_mtf_mode', 'ire0_mode'}
+                if (not isinstance(data, dict) or not {'y_mode', 'c_mode'}.issubset(keys) or not keys.issubset(allowed_keys) or
+                        type(data['y_mode']) is not int or type(data['c_mode']) is not int or
+                        data['y_mode'] not in (0, 1, 2, 3) or data['c_mode'] not in (0, 1, 2, 3) or
+                        ('dehalo_mode' in data and (type(data['dehalo_mode']) is not int or data['dehalo_mode'] not in (0, 1, 2, 3))) or
+                        ('rf_mtf_mode' in data and (type(data['rf_mtf_mode']) is not int or data['rf_mtf_mode'] not in (0, 1))) or
+                        ('ire0_mode' in data and (type(data['ire0_mode']) is not int or data['ire0_mode'] not in (0, 1)))):
+                    return self.reply(400, {'error': 'Expected y_mode, c_mode (0..3), optional dehalo_mode (0..3), rf_mtf_mode (0..1), ire0_mode (0..1)'})
+                dh_mode = data.get('dehalo_mode', 0)
+                mtf_mode = data.get('rf_mtf_mode', 0)
+                ire0_mode = data.get('ire0_mode', 0)
+                path = self.server.video_dnr_path
+                with self.server.video_dnr_lock:
+                    if self.server.dnr_state(path) is None:
+                        return self.reply(409, {'error': 'Noise reduction control is unavailable'})
+                    try:
+                        path.write_text(f"{data['y_mode']} {data['c_mode']} {dh_mode} {mtf_mode} {ire0_mode}\n")
+                    except OSError:
+                        return self.reply(503, {'error': 'Noise reduction write failed'})
+                    state = self.server.dnr_state(path)
+                if (state is None or state['y_requested'] != data['y_mode'] or
+                        state['c_requested'] != data['c_mode'] or
+                        state['dehalo_requested'] != dh_mode or
+                        state['rf_mtf_requested'] != mtf_mode or
+                        state['ire0_requested'] != ire0_mode):
+                    return self.reply(503, {'error': 'Noise reduction readback failed'})
+                try:
+                    self.server.settings.save(dnr_y=data['y_mode'], dnr_c=data['c_mode'],
+                                              dehalo=dh_mode, rf_mtf=mtf_mode, ire0=ire0_mode)
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist noise reduction'})
+                return self.reply(200, state)
+            if self.path == '/api/video-cti':
+                if (not isinstance(data, dict) or set(data) != {'cti_mode'} or
+                        type(data['cti_mode']) is not int or data['cti_mode'] not in DNR_MODES):
+                    return self.reply(400, {'error': 'Expected cti_mode 0..3'})
+                cti_m = data['cti_mode']
+                path = self.server.video_cti_path
+                with self.server.video_cti_lock:
+                    if self.server.cti_state(path) is None:
+                        return self.reply(409, {'error': 'Chroma edge control is unavailable'})
+                    try:
+                        path.write_text(f"{cti_m}\n")
+                    except OSError:
+                        return self.reply(503, {'error': 'Chroma edge write failed'})
+                    state = self.server.cti_state(path)
+                if state is None or state['requested'] != cti_m:
+                    return self.reply(503, {'error': 'Chroma edge readback failed'})
+                try:
+                    self.server.settings.save(cti=cti_m)
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist chroma edge setting'})
+                return self.reply(200, state)
+            if self.path == '/api/rf-correction':
+                if not isinstance(data, dict) or set(data) != {'enabled'} or type(data['enabled']) is not bool:
+                    return self.reply(400, {'error': 'Expected a boolean enabled value'})
+                path = self.server.rf_correction_path
+                with self.server.rf_correction_lock:
+                    if self.server.switch_state(path) is None:
+                        return self.reply(409, {'error': 'RF picture correction is unavailable'})
+                    try:
+                        path.write_text('1\n' if data['enabled'] else '0\n')
+                    except OSError:
+                        return self.reply(503, {'error': 'RF correction write failed'})
+                    state = self.server.switch_state(path)
+                if state is None or state['requested'] != data['enabled']:
+                    return self.reply(503, {'error': 'RF correction readback failed'})
+                return self.reply(200, state)
+            if self.path == '/api/ethadc':
+                if self.server.ethadc is None:
+                    return self.reply(404, {"error": "ETHADC control unavailable."})
+                try:
+                    result = self.server.ethadc.apply(data)
+                except ValueError as error:
+                    return self.reply(400, {"error": str(error)})
+                except (OSError, subprocess.SubprocessError, KeyError):
+                    return self.reply(503, {"error": "Could not apply ETHADC settings. Check the sender service."})
+                return self.reply(200, result)
+            if self.path == '/api/ac3-output':
+                if not isinstance(data, dict) or set(data) != {'ac3_output'} or data['ac3_output'] not in AC3_OUTPUTS:
+                    return self.reply(400, {'error': 'Expected stereo or bitstream'})
+                try:
+                    self.server.settings.save(ac3_output=data['ac3_output'])
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist AC-3 output mode'})
+                return self.reply(200, self.server.settings.status())
+            if self.path == '/api/dts-output':
+                if not isinstance(data, dict) or set(data) != {'dts_output'} or data['dts_output'] not in DTS_OUTPUTS:
+                    return self.reply(400, {'error': 'Expected stereo or bitstream'})
+                try:
+                    self.server.settings.save(dts_output=data['dts_output'])
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist DTS output mode'})
+                return self.reply(200, self.server.settings.status())
+            if self.path == '/api/analog-cx':
+                if not isinstance(data, dict) or set(data) != {'analog_cx'} or data['analog_cx'] not in ANALOG_CX_MODES:
+                    return self.reply(400, {'error': 'Expected auto, on, or off'})
+                try:
+                    self.server.settings.save(analog_cx=data['analog_cx'])
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist analog CX mode'})
+                return self.reply(200, self.server.settings.status())
+            if self.path == '/api/resampler':
+                if not isinstance(data, dict) or set(data) not in ({'resampler'}, {'analog_resampler'}) or next(iter(data.values())) not in RESAMPLERS:
+                    return self.reply(400, {'error': 'Expected best, medium or cubic'})
+                try:
+                    self.server.settings.save(**data)
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist resampler'})
+                return self.reply(200, self.server.settings.status())
+            if self.path == '/api/video-rate':
+                if not isinstance(data, dict) or set(data) != {'field_rate'} or type(data['field_rate']) is not int or data['field_rate'] not in (0, 1):
+                    return self.reply(400, {'error': 'Expected field_rate 0 or 1'})
+                with self.server.video_rate_lock:
+                    if self.server.video_rate() is None:
+                        return self.reply(409, {'error': 'HDMI rate selection is unavailable'})
+                    try:
+                        self.server.video_rate_path.write_text(str(data['field_rate']) + '\n')
+                    except OSError:
+                        return self.reply(503, {'error': 'HDMI rate write failed'})
+                    state = self.server.video_rate()
+                if state is None or state['requested'] != data['field_rate']:
+                    return self.reply(503, {'error': 'HDMI rate readback failed'})
+                return self.reply(200, state)
+            if self.path.startswith('/api/rf/'):
+                expected = {'id'} if self.path.endswith('/discard') else set()
+                if not isinstance(data, dict) or set(data) != expected:
+                    raise ValueError()
+                if self.server.capture is None:
+                    return self.reply(503, {'error': 'RF capture is not enabled'})
+                try:
+                    if expected:
+                        self.server.capture.discard(data['id'])
+                    else:
+                        if not self.server.capture_status()['can_capture']:
+                            return self.reply(409, {'error': 'Recorder is busy or live ADC is not active'})
+                        self.server.capture.start()
+                    return self.reply(202, self.server.capture_status())
+                except (ValueError, OSError) as error:
+                    return self.reply(409, {'error': str(error)})
+            if not isinstance(data, dict) or set(data) != {"preference"} or data["preference"] not in PREFERENCES:
+                return self.reply(400, {"error": "Expected auto, digital, analog, ac3, or dts preference"})
+        except (ValueError, TypeError, UnicodeError):
+            return self.reply(400, {"error": "Invalid JSON request"})
+        try:
+            self.server.settings.save(data["preference"])
+        except OSError:
+            return self.reply(503, {"error": "Could not persist settings"})
+        self.reply(200, self.server.settings.status())
+
+    def log_message(self, fmt, *args):
+        pass
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bind", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--settings", type=Path, required=True)
+    parser.add_argument("--runtime", type=Path, help="Playback owner status file")
+    parser.add_argument('--rf-capture-dir', type=Path, help='Enable one retained RF recording in this directory')
+    parser.add_argument('--rf-capture-client', type=Path, default=Path('/run/endgame-efm/snapshot-capture'))
+    parser.add_argument("--tls-cert", type=Path)
+    parser.add_argument("--tls-key", type=Path)
+    parser.add_argument("--tls-name", action="append", default=[], help="Additional dashboard hostname accepted over HTTPS")
+    parser.add_argument("--ethadc-settings", type=Path, help="Persistent ETHADC service configuration")
+    args = parser.parse_args()
+    if bool(args.tls_cert) != bool(args.tls_key) or (args.tls_name and not args.tls_cert):
+        parser.error("HTTPS requires both --tls-cert and --tls-key")
+    capture = None
+    if args.rf_capture_dir:
+        from hps.rf_snapshot import Capture
+        capture = Capture(args.rf_capture_dir, args.rf_capture_client)
+    with Server((args.bind, args.port), Settings(args.settings, args.runtime), capture) as server:
+        if args.ethadc_settings:
+            from hps.ethadc_control import EthadcControl
+            server.ethadc = EthadcControl(args.ethadc_settings)
+        if args.tls_cert:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(args.tls_cert, args.tls_key)
+            server.tls_context = context
+            server.tls_names = {name.lower() for name in args.tls_name}
+        scheme = "https" if args.tls_cert else "http"
+        print(f"Audio settings: {scheme}://{args.bind}:{server.server_port} (playback status enabled if configured)", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+if __name__ == "__main__":
+    main()

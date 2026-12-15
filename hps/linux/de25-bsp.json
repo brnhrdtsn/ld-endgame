@@ -1,0 +1,16 @@
+{
+  "repository": "https://github.com/terasic/linux-socfpga",
+  "branch": "de25-nano-6.12.11-lts",
+  "commit": "d7d192a9ddd955fe206aa350afed8f82e368a74c",
+  "kernel_version": "6.12.11",
+  "config": "de25-nano.config",
+  "config_sha256": "3ec2812cffb3c37bf677941283c9b65c3f5620b519cb58a4ded5f230cadbcdf7",
+  "source_archive_url": "https://codeload.github.com/terasic/linux-socfpga/tar.gz/d7d192a9ddd955fe206aa350afed8f82e368a74c",
+  "source_archive_sha256": "147855d013059c22e404876216251bb436269bd3bfae4ea9963a444b3113fef6",
+  "toolchain_url": "https://developer.arm.com/-/media/Files/downloads/gnu/11.2-2022.02/binrel/gcc-arm-11.2-2022.02-x86_64-aarch64-none-linux-gnu.tar.xz",
+  "toolchain_sha256": "52dbac3eb71dbe0916f60a8c5ab9b7dc9b66b3ce513047baa09fae56234e53f3",
+  "cross_compile": "aarch64-none-linux-gnu-",
+  "board_dtb": "intel/socfpga_agilex5_de25_nano.dtb",
+  "resource_page": "https://www.terasic.com.tw/cgi-bin/page/archive.pl?Language=English&No=1384&PartNo=4",
+  "scope": "Pinned reference build for listed Rev A/B BSP; not proof of the future board's shipped image or runtime compatibility"
+}

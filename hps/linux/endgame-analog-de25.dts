@@ -1,0 +1,26 @@
+// Static review/build candidate, NOT a runtime overlay or deployment approval.
+// Requires the pinned Terasic kernel's arch/arm64/boot/dts/intel include path.
+#include "socfpga_agilex5_de25_nano.dts"
+
+/ {
+    analog_lw: bus@20000000 {
+        compatible = "simple-bus";
+        #address-cells = <1>;
+        #size-cells = <1>;
+        // CPU CSR window: 0x20000000 + bridge-relative address.
+        ranges = <0x0 0x0 0x20000000 0x20000000>;
+        // Candidate direct DMA: bus address == CPU physical address.
+        // This describes the 32-bit F2SDRAM aperture, NOT installed RAM size.
+        // Firmware must first establish the untranslated/noncoherent path.
+        dma-ranges = <0x80000000 0x0 0x80000000 0x80000000>;
+
+        analog_dma: analog@21000 {
+            compatible = "endgame,analog-rf-dma-1.0";
+            reg = <0x21000 0x100>;
+            // No dma-coherent: F2SDRAM bypasses CPU cache coherency.
+            // No invented iommus SID: current HPS IP disables MMU ports.
+            // See docs/analog-hps-integration.md for unresolved reset/firmware gates.
+            status = "disabled";
+        };
+    };
+};

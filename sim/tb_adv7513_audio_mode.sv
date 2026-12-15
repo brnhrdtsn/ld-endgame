@@ -1,0 +1,168 @@
+`timescale 1ns/1ps
+// Self-checking testbench for audio_mode_csr (0x414D) + adv7513_control runtime
+// switching between 44.1 kHz LPCM, 48 kHz IEC 61937 Non-PCM (AC-3 5.1),
+// 44.1 kHz IEC 61937 Non-PCM (DTS-LD 5.1), and 48 kHz LPCM without video blanking.
+module tb_adv7513_audio_mode;
+ reg bus_clk = 0, ctrl_clk = 0;
+ reg bus_reset = 1, ctrl_reset = 1;
+ always #5 bus_clk = ~bus_clk;    // 100 MHz HPS bus
+ always #10 ctrl_clk = ~ctrl_clk; // 50 MHz ADV7513 I2C control
+
+ reg csr_read = 0, csr_write = 0;
+ reg [31:0] csr_wdata = 0;
+ reg [3:0] csr_be = 4'hF;
+ wire [31:0] csr_rdata;
+ wire [1:0] mode_ctrl, mode_applied;
+ wire mode_busy;
+
+ audio_mode_csr csr(
+  .bus_clk, .bus_reset, .ctrl_clk, .ctrl_reset,
+  .read(csr_read), .write(csr_write),
+  .writedata(csr_wdata), .byteenable(csr_be), .readdata(csr_rdata),
+  .mode_ctrl, .mode_applied, .mode_busy
+ );
+
+ tri1 scl, sda;
+ wire irq_n, scl_low, sda_low, busy, done, start, read_cmd, ready, fault;
+ wire [6:0] address;
+ wire [7:0] reg_address, write_data, read_data;
+ wire [1:0] bus_error;
+ wire [3:0] fault_code;
+ assign scl = scl_low ? 1'b0 : 1'bz;
+ assign sda = sda_low ? 1'b0 : 1'bz;
+
+ i2c_register_master #(.QUARTER(4), .TIMEOUT_CYCLES(2000)) bus(
+  .clk(ctrl_clk), .reset(ctrl_reset), .start, .read_cmd, .address,
+  .reg_address, .write_data, .scl_in(scl), .sda_in(sda),
+  .scl_low, .sda_low, .busy, .done, .error(bus_error), .read_data,
+  .recovery_failed(), .recovery_attempted(), .bus_levels()
+ );
+
+ adv7513_control #(
+  .POLL_CYCLES(100), .RETRY_CYCLES(200), .EDID_POLLS(4),
+  .AUDIO_ENABLE(1), .AUDIO_RATE_HZ(44100), .REQUIRE_MONITOR_SENSE(0)
+ ) dut(
+  .clk(ctrl_clk), .reset(ctrl_reset), .irq_n,
+  .start, .read_cmd, .address, .reg_address, .write_data,
+  .done, .bus_error, .read_data, .ready, .fault, .fault_code,
+  .audio_mode(mode_ctrl), .audio_mode_applied(mode_applied), .audio_mode_busy(mode_busy)
+ );
+
+ adv7513_model sink(.scl, .sda, .irq_n);
+
+ task automatic write_csr(input [31:0] val);
+  @(posedge bus_clk);
+  csr_write <= 1; csr_wdata <= val; csr_be <= 4'hF;
+  @(posedge bus_clk);
+  csr_write <= 0;
+ endtask
+
+ task automatic wait_applied(input [1:0] expected);
+  integer guard;
+  begin
+   guard = 0;
+   while (!(csr_rdata[3:2] === expected && csr_rdata[4] === 1'b0)) begin
+    @(posedge bus_clk);
+    if (!ready) $fatal(1, "Video ready dropped during runtime audio mode switch!");
+    guard = guard + 1;
+    if (guard > 600000) $fatal(1, "Timeout waiting for audio mode %b (rdata=%h state=%d)", expected, csr_rdata, dut.state);
+   end
+  end
+ endtask
+
+ // Monitor that 0x44=0x11 mute precedes any 0x12/0x15/0x03 change during runtime switch
+ reg saw_mute_on_switch = 0;
+ always @(posedge ctrl_clk) begin
+  if (dut.state == dut.AUDIO_MUTE_CHECK && read_data == 8'h11) saw_mute_on_switch <= 1;
+ end
+
+ initial begin
+  // Populate a minimal valid 720p60 (VIC4) + HDMI VSDB + Basic Audio EDID
+  // directly in sink.edid (independent of external edid.hex working dir).
+  begin : init_edid
+   integer i;
+   reg [7:0] sum0, sum1;
+   for (i = 0; i < 256; i = i + 1) sink.edid[i] = 8'h00;
+   // Base block header + version 1.3 + digital input + 1 CTA extension
+   sink.edid[0] = 8'h00; sink.edid[1] = 8'hFF; sink.edid[2] = 8'hFF; sink.edid[3] = 8'hFF;
+   sink.edid[4] = 8'hFF; sink.edid[5] = 8'hFF; sink.edid[6] = 8'hFF; sink.edid[7] = 8'h00;
+   sink.edid[18] = 8'h01; sink.edid[19] = 8'h03; sink.edid[20] = 8'h80; sink.edid[126] = 8'h01;
+   sum0 = 8'h00;
+   for (i = 0; i < 127; i = i + 1) sum0 = sum0 + sink.edid[i];
+   sink.edid[127] = 8'h00 - sum0;
+   // CTA v3 extension: Basic Audio (bit 6), Video Data Block (VIC 4), HDMI VSDB (03 0C 00)
+   sink.edid[128] = 8'h02; sink.edid[129] = 8'h03; sink.edid[130] = 8'd12; sink.edid[131] = 8'h40;
+   sink.edid[132] = 8'h41; sink.edid[133] = 8'd4; // Tag=2 (Video), len=1, VIC 4 (720p60)
+   sink.edid[134] = 8'h65; // Tag=3 (VSDB), len=5
+   sink.edid[135] = 8'h03; sink.edid[136] = 8'h0C; sink.edid[137] = 8'h00;
+   sink.edid[138] = 8'h10; sink.edid[139] = 8'h00;
+   sum1 = 8'h00;
+   for (i = 128; i < 255; i = i + 1) sum1 = sum1 + sink.edid[i];
+   sink.edid[255] = 8'h00 - sum1;
+  end
+  repeat(6) @(negedge ctrl_clk);
+  bus_reset = 0;
+  ctrl_reset = 0;
+  sink.hpd = 1;
+
+  // Wait for initial boot ready (default mode 0 = 44.1 kHz LPCM)
+  begin : wait_init
+   integer g;
+   g = 0;
+   while (!ready) begin
+    @(posedge ctrl_clk);
+    g = g + 1;
+    if (g > 400000) $fatal(1, "Initial ready timeout state=%d code=%d", dut.state, fault_code);
+   end
+  end
+  repeat(20) @(posedge bus_clk);
+  if (csr_rdata[31:16] !== 16'h414D || csr_rdata[3:0] !== 4'b0000)
+   $fatal(1, "Unexpected initial audio_mode_csr: %h", csr_rdata);
+  if (sink.registers[8'h03] !== 8'h80 || sink.registers[8'h12] !== 8'h00 ||
+      sink.registers[8'h15] !== 8'h00 || sink.registers[8'h73] !== 8'h01 ||
+      sink.registers[8'h44] !== 8'h79)
+   $fatal(1, "Initial 44.1 kHz LPCM register mismatch");
+
+  // Bad signature write must be ignored
+  write_csr(32'hDEAD0003);
+  repeat(20) @(posedge bus_clk);
+  if (csr_rdata[1:0] !== 2'b00) $fatal(1, "Bad signature mutated audio_mode_csr");
+
+  // Switch to Mode 3: 48 kHz IEC 61937 Non-PCM (AC-3 5.1 bitstream passthrough)
+  saw_mute_on_switch = 0;
+  write_csr(32'h414D0003);
+  wait_applied(2'b11);
+  if (!saw_mute_on_switch) $fatal(1, "Missing 0x44=0x11 audio mute before mode 3 switch");
+  if (sink.registers[8'h03] !== 8'h00 || sink.registers[8'h12] !== 8'h80 ||
+      sink.registers[8'h15] !== 8'h20 || sink.registers[8'h73] !== 8'h00 ||
+      sink.registers[8'h0c] !== 8'h84 || sink.registers[8'h44] !== 8'h79)
+   $fatal(1, "Mode 3 (48k AC-3 Non-PCM) register mismatch: 03=%h 12=%h 15=%h 73=%h 44=%h",
+          sink.registers[8'h03], sink.registers[8'h12], sink.registers[8'h15],
+          sink.registers[8'h73], sink.registers[8'h44]);
+
+  // Switch to Mode 2: 44.1 kHz IEC 61937 Non-PCM (future DTS-LD 5.1)
+  saw_mute_on_switch = 0;
+  write_csr(32'h414D0002);
+  wait_applied(2'b10);
+  if (!saw_mute_on_switch) $fatal(1, "Missing 0x44=0x11 audio mute before mode 2 switch");
+  if (sink.registers[8'h03] !== 8'h80 || sink.registers[8'h12] !== 8'h80 ||
+      sink.registers[8'h15] !== 8'h00 || sink.registers[8'h73] !== 8'h00 ||
+      sink.registers[8'h44] !== 8'h79)
+   $fatal(1, "Mode 2 (44.1k Non-PCM) register mismatch");
+
+  // Switch back to Mode 0: 44.1 kHz LPCM
+  saw_mute_on_switch = 0;
+  write_csr(32'h414D0000);
+  wait_applied(2'b00);
+  if (!saw_mute_on_switch) $fatal(1, "Missing 0x44=0x11 audio mute before mode 0 switch");
+  if (sink.registers[8'h03] !== 8'h80 || sink.registers[8'h12] !== 8'h00 ||
+      sink.registers[8'h15] !== 8'h00 || sink.registers[8'h73] !== 8'h01 ||
+      sink.registers[8'h44] !== 8'h79)
+   $fatal(1, "Mode 0 (44.1k LPCM) return register mismatch");
+
+  if (fault) $fatal(1, "Unexpected fault during audio mode switches");
+  $display("PASS: ADV7513 runtime audio_mode_csr (44.1k LPCM <-> 48k IEC 61937 AC-3 <-> 44.1k Non-PCM) with zero video interruption");
+  $finish;
+ end
+ initial begin #150000000; $fatal(1, "global timeout"); end
+endmodule

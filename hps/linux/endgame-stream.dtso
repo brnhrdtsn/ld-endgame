@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0
+// Opt-in runtime overlay ONLY for the verified combined HPS/RFS1 image.
+/dts-v1/;
+/plugin/;
+/ {
+    fragment@0 {
+        target-path = "/";
+        __overlay__ {
+            #address-cells = <2>;
+            #size-cells = <2>;
+            endgame-stream@20020000 {
+                compatible = "endgame,rf-stream-1.0";
+                reg = <0 0x20020000 0 0x40>, <0 0x40040000 0 0x1000>;
+                status = "okay";
+            };
+        };
+    };
+};

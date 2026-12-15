@@ -1,0 +1,343 @@
+// Zero-DDR-roundtrip strided exact LP7 ingest scene-cut gate (4 M20Ks, 0 DSPs).
+// Captures a 30x32 (960 pt/field) grid of exact 7-tap [1,2,3,4,3,2,1]/16 horizontal
+// lowpass samples in 9-bit Q1 IRE + 1 valid bit for all 8 comb3d history banks.
+// Intercepts owner job_valid for <=5,760 cycles (72 us) before worker starts to
+// evaluate the exact 9-level (0..8) 2.0..3.0 IRE scene ramp for even & odd fields,
+// excluding 2-sided local foreground motion (min(dp,dn) > 8.0 IRE) when >=50% static.
+module comb3d_ingest_scene_gate (
+ input  logic        clk,
+ input  logic        reset,
+ input  logic        source_restart,
+ // Streaming capture tap from comb3d_board_ingest
+ input  logic        cap_new_field,
+ input  logic        cap_valid,
+ input  logic [2:0]  cap_bank,
+ input  logic [8:0]  cap_slot,
+ input  logic [9:0]  cap_pixel,
+ input  logic signed [23:0] cap_sample,
+ input  logic        cap_good,
+ // Job handshake intercept between comb3d_board_owner and comb3d_board_worker
+ input  logic        in_job_valid,
+ output wire         in_job_ready,
+ input  wire [2:0]   in_job_bank [0:5],
+ input  logic [5:0]  in_job_reference_valid,
+ input  logic        job_cancel,
+ output wire         out_job_valid,
+ input  logic        out_job_ready,
+ output logic [1:0]  out_scene_pair_good,
+ output logic [3:0]  out_scene_gain_even,
+ output logic [3:0]  out_scene_gain_odd,
+ output wire         idle
+);
+ // 8 banks x 1024 slots x 10 bits = 81,920 bits -> exactly 4 M20Ks (SDP).
+ // Address = {bank[2:0], row_idx[4:0], col_idx[4:0]} with row_idx 0..29, col_idx 0..31.
+ (* ramstyle = "M20K, no_rw_check" *) logic [9:0] lp_ram [0:8191];
+
+ // Track which of the 30 sampled rows were completed for each bank (guards dropped lines).
+ logic [29:0] row_written [0:7];
+
+ // ---------------------------------------------------------------------------
+ // 1. Ingest-side zero-DSP shift-add LP7 sampler (30 rows x 32 cols = 960 pts)
+ //    Rows: slots 21, 29, 37, ..., 253 (stride 8, row_idx = (slot-21)>>3)
+ //    Cols: centers 138, 162, ..., 882 (stride 24, 7th tap arrives at center+3 = 141..885)
+ // ---------------------------------------------------------------------------
+ wire [8:0] row_off    = cap_slot - 9'd21;
+ wire       row_active = (cap_slot >= 9'd21) && (cap_slot <= 9'd253) && (row_off[2:0] == 3'd0);
+ wire [4:0] row_idx    = row_off[7:3];
+
+ logic signed [13:0] sr [0:5];
+ logic [5:0]         sg;
+ logic [4:0]         col_idx;
+ logic [9:0]         next_col_x;
+
+ wire signed [13:0] s_q2 = cap_sample[23:10]; // Q12 -> Q2 IRE (0.25 IRE)
+ wire signed [14:0] p1 = 15'(sr[5]) + 15'(s_q2);
+ wire signed [14:0] p2 = 15'(sr[4]) + 15'(sr[0]);
+ wire signed [14:0] p3 = 15'(sr[3]) + 15'(sr[1]);
+ wire signed [17:0] sum_q6 = 18'(p1) + (18'(p2) <<< 1) + (18'(p3) <<< 1) + 18'(p3) + (18'(sr[2]) <<< 2);
+ wire signed [17:0] lp_q1_full = (sum_q6 + 18'sd16) >>> 5; // divide by 16 taps * 2 -> Q1 IRE (0.5 IRE)
+
+ logic signed [8:0] lp_q1_sat;
+ always_comb begin
+  if (lp_q1_full > 18'sd255)       lp_q1_sat = 9'sd255;
+  else if (lp_q1_full < -18'sd256) lp_q1_sat = -9'sd256;
+  else                             lp_q1_sat = lp_q1_full[8:0];
+ end
+ wire lp_ok = cap_good && (&sg);
+
+ wire hit_col   = cap_valid && row_active && (cap_pixel == next_col_x);
+ wire [12:0] wr_addr = {cap_bank, row_idx, col_idx};
+ wire [9:0]  wr_data = {lp_ok, lp_q1_sat};
+
+ always_ff @(posedge clk) begin
+  if (reset) begin
+   col_idx    <= 5'd0;
+   next_col_x <= 10'd141;
+   sg         <= 6'd0;
+   for (int k = 0; k < 6; k++) sr[k] <= 14'sd0;
+   for (int b = 0; b < 8; b++) row_written[b] <= 30'd0;
+  end else begin
+   if (cap_new_field) begin
+    row_written[cap_bank] <= 30'd0;
+   end
+   if (cap_valid) begin
+    if (cap_pixel == 10'd0) begin
+     col_idx    <= 5'd0;
+     next_col_x <= 10'd141;
+     sg         <= 6'd0;
+    end
+    if (row_active) begin
+     sr[0] <= s_q2;
+     for (int k = 1; k < 6; k++) sr[k] <= sr[k-1];
+     sg    <= (cap_pixel == 10'd0) ? {5'd0, cap_good} : {sg[4:0], cap_good};
+     if (cap_pixel == next_col_x) begin
+      if (col_idx == 5'd31) begin
+       row_written[cap_bank][row_idx] <= 1'b1;
+       next_col_x <= 10'd1023;
+      end else begin
+       col_idx    <= col_idx + 5'd1;
+       next_col_x <= next_col_x + 10'd24;
+      end
+     end
+    end
+   end
+  end
+ end
+
+ // ---------------------------------------------------------------------------
+ // 2. Job-intercepting 9-level scene-cut evaluator (single SDP M20K read port)
+ // ---------------------------------------------------------------------------
+ typedef enum logic [1:0] {S_IDLE, S_SCAN, S_FINISH, S_HOLD} state_t;
+ state_t state;
+
+ logic       pass;           // 0 = even field, 1 = odd field
+ logic [1:0] pass_en;
+ logic [2:0] b_c [0:1], b_p [0:1], b_n [0:1];
+ logic [9:0] idx;            // 0..959 ({row_idx[4:0], col_idx[4:0]})
+ logic [1:0] sub;            // 0 = read center, 1 = read prev, 2 = read next
+ logic       issue_active;
+
+ logic       pipe_v, pipe_last, pipe_row_ok;
+ logic [1:0] pipe_sub;
+
+ wire [2:0] cur_c_bank = b_c[pass];
+ wire [2:0] cur_p_bank = b_p[pass];
+ wire [2:0] cur_n_bank = b_n[pass];
+ wire [2:0] rd_bank    = (sub == 2'd0) ? cur_c_bank : (sub == 2'd1) ? cur_p_bank : cur_n_bank;
+ wire [12:0] rd_addr   = {rd_bank, idx};
+
+ logic [9:0] ram_q;
+ always_ff @(posedge clk) begin
+  if (hit_col) lp_ram[wr_addr] <= wr_data;
+  ram_q <= lp_ram[rd_addr];
+ end
+
+ logic               c_ok_r, p_ok_r;
+ logic signed [8:0]  c_val_r, p_val_r;
+ logic [9:0]         all_cnt, fg_cnt;
+ logic [19:0]        all_sum_p, all_sum_n, fg_sum_p, fg_sum_n;
+
+ // Combinational 9-level gain calculation in S_FINISH (exact 2.0..3.0 IRE ramp in Q3)
+ logic [3:0] computed_gain;
+ logic       computed_good;
+ always_comb begin
+  logic        use_fg;
+  logic [9:0]  use_cnt;
+  logic [19:0] use_sp, use_sn, use_max_q1;
+  logic [21:0] use_max_q3, base_q3, max_lim_q3;
+  logic [13:0] r0, r1, r2, c1, c2, c4;
+  logic [2:0]  q;
+  use_fg     = ({fg_cnt, 1'b0} >= {1'b0, all_cnt});
+  use_cnt    = use_fg ? fg_cnt    : all_cnt;
+  use_sp     = use_fg ? fg_sum_p  : all_sum_p;
+  use_sn     = use_fg ? fg_sum_n  : all_sum_n;
+  use_max_q1 = (use_sp >= use_sn) ? use_sp : use_sn;
+  use_max_q3 = {use_max_q1, 2'b00}; // Q1 (0.5 IRE) * 4 -> Q3 (0.125 IRE)
+  base_q3    = {8'd0, use_cnt, 4'd0};                                   // 16 * count (2.000 IRE)
+  max_lim_q3 = base_q3 + {9'd0, use_cnt, 3'd0} - {12'd0, use_cnt};      // 23 * count (2.875 IRE)
+  c1         = {4'd0, use_cnt};
+  c2         = {3'd0, use_cnt, 1'b0};
+  c4         = {2'd0, use_cnt, 2'b0};
+  if (all_cnt < 10'd480) begin
+   computed_gain = 4'd0;
+  end else if (use_max_q3 <= base_q3) begin
+   computed_gain = 4'd8;
+  end else if (use_max_q3 > max_lim_q3) begin
+   computed_gain = 4'd0;
+  end else begin
+   r0 = 14'(use_max_q3 - base_q3);
+   if (r0 > c4) begin q[2] = 1'b1; r1 = r0 - c4; end else begin q[2] = 1'b0; r1 = r0; end
+   if (r1 > c2) begin q[1] = 1'b1; r2 = r1 - c2; end else begin q[1] = 1'b0; r2 = r1; end
+   q[0] = (r2 > c1);
+   computed_gain = 4'd7 - {1'b0, q};
+  end
+  computed_good = (computed_gain != 4'd0);
+ end
+
+ wire abort_eval = source_restart || job_cancel;
+ assign out_job_valid = (state == S_HOLD) && in_job_valid && !abort_eval;
+ assign in_job_ready  = (state == S_HOLD) && out_job_ready && !abort_eval;
+ assign idle          = (state == S_IDLE);
+
+ always_ff @(posedge clk) begin
+  if (reset) begin
+   state               <= S_IDLE;
+   pass                <= 1'b0;
+   pass_en             <= 2'b00;
+   idx                 <= 10'd0;
+   sub                 <= 2'd0;
+   issue_active        <= 1'b0;
+   pipe_v              <= 1'b0;
+   pipe_last           <= 1'b0;
+   pipe_row_ok         <= 1'b0;
+   pipe_sub            <= 2'd0;
+   c_ok_r              <= 1'b0;
+   p_ok_r              <= 1'b0;
+   c_val_r             <= 9'sd0;
+   p_val_r             <= 9'sd0;
+   all_cnt             <= 10'd0;
+   fg_cnt              <= 10'd0;
+   all_sum_p           <= 20'd0;
+   all_sum_n           <= 20'd0;
+   fg_sum_p            <= 20'd0;
+   fg_sum_n            <= 20'd0;
+   out_scene_pair_good <= 2'b00;
+   out_scene_gain_even <= 4'd0;
+   out_scene_gain_odd  <= 4'd0;
+   for (int p = 0; p < 2; p++) begin
+    b_c[p] <= 3'd0; b_p[p] <= 3'd0; b_n[p] <= 3'd0;
+   end
+  end else if (abort_eval) begin
+   state        <= S_IDLE;
+   issue_active <= 1'b0;
+   pipe_v       <= 1'b0;
+  end else begin
+   case (state)
+    S_IDLE: begin
+     pipe_v <= 1'b0;
+     if (in_job_valid) begin
+      logic ev_en, od_en;
+      ev_en = in_job_reference_valid[2] && in_job_reference_valid[0] && in_job_reference_valid[4];
+      od_en = in_job_reference_valid[3] && in_job_reference_valid[1] && in_job_reference_valid[5];
+      pass_en             <= {od_en, ev_en};
+      b_c[0]              <= in_job_bank[2];
+      b_p[0]              <= in_job_bank[0];
+      b_n[0]              <= in_job_bank[4];
+      b_c[1]              <= in_job_bank[3];
+      b_p[1]              <= in_job_bank[1];
+      b_n[1]              <= in_job_bank[5];
+      out_scene_pair_good <= 2'b00;
+      out_scene_gain_even <= 4'd0;
+      out_scene_gain_odd  <= 4'd0;
+      all_cnt             <= 10'd0;
+      fg_cnt              <= 10'd0;
+      all_sum_p           <= 20'd0;
+      all_sum_n           <= 20'd0;
+      fg_sum_p            <= 20'd0;
+      fg_sum_n            <= 20'd0;
+      idx                 <= 10'd0;
+      sub                 <= 2'd0;
+      if (ev_en) begin
+       pass         <= 1'b0;
+       issue_active <= 1'b1;
+       state        <= S_SCAN;
+      end else if (od_en) begin
+       pass         <= 1'b1;
+       issue_active <= 1'b1;
+       state        <= S_SCAN;
+      end else begin
+       state        <= S_HOLD;
+      end
+     end
+    end
+
+    S_SCAN: begin
+     pipe_v      <= issue_active;
+     pipe_sub    <= sub;
+     pipe_row_ok <= row_written[rd_bank][idx[9:5]];
+     pipe_last   <= issue_active && (idx == 10'd959) && (sub == 2'd2);
+
+     if (issue_active) begin
+      if (sub == 2'd2) begin
+       sub <= 2'd0;
+       if (idx == 10'd959) issue_active <= 1'b0;
+       else                idx <= idx + 10'd1;
+      end else begin
+       sub <= sub + 2'd1;
+      end
+     end
+
+     if (pipe_v) begin
+      if (pipe_sub == 2'd0) begin
+       c_ok_r  <= ram_q[9] && pipe_row_ok;
+       c_val_r <= $signed(ram_q[8:0]);
+      end else if (pipe_sub == 2'd1) begin
+       p_ok_r  <= ram_q[9] && pipe_row_ok;
+       p_val_r <= $signed(ram_q[8:0]);
+      end else begin
+       logic               n_ok, ok, keep;
+       logic signed [8:0]  n_val;
+       logic signed [9:0]  dp_s, dn_s;
+       logic [9:0]         dp, dn, min_d;
+       n_ok  = ram_q[9] && pipe_row_ok;
+       n_val = $signed(ram_q[8:0]);
+       ok    = c_ok_r && p_ok_r && n_ok;
+       dp_s  = 10'(c_val_r) - 10'(p_val_r);
+       dn_s  = 10'(c_val_r) - 10'(n_val);
+       dp    = dp_s[9] ? 10'(-dp_s) : dp_s;
+       dn    = dn_s[9] ? 10'(-dn_s) : dn_s;
+       min_d = (dp < dn) ? dp : dn;
+       keep  = ok && (min_d <= 10'd16); // <= 8.0 IRE in Q1
+       if (ok) begin
+        all_cnt   <= all_cnt + 10'd1;
+        all_sum_p <= all_sum_p + 20'(dp);
+        all_sum_n <= all_sum_n + 20'(dn);
+       end
+       if (keep) begin
+        fg_cnt   <= fg_cnt + 10'd1;
+        fg_sum_p <= fg_sum_p + 20'(dp);
+        fg_sum_n <= fg_sum_n + 20'(dn);
+       end
+       if (pipe_last) state <= S_FINISH;
+      end
+     end
+    end
+
+    S_FINISH: begin
+     pipe_v <= 1'b0;
+     if (!pass) begin
+      out_scene_pair_good[0] <= computed_good;
+      out_scene_gain_even    <= computed_gain;
+      if (pass_en[1]) begin
+       pass         <= 1'b1;
+       idx          <= 10'd0;
+       sub          <= 2'd0;
+       issue_active <= 1'b1;
+       all_cnt      <= 10'd0;
+       fg_cnt       <= 10'd0;
+       all_sum_p    <= 20'd0;
+       all_sum_n    <= 20'd0;
+       fg_sum_p     <= 20'd0;
+       fg_sum_n     <= 20'd0;
+       state        <= S_SCAN;
+      end else begin
+       state <= S_HOLD;
+      end
+     end else begin
+      out_scene_pair_good[1] <= computed_good;
+      out_scene_gain_odd     <= computed_gain;
+      state                  <= S_HOLD;
+     end
+    end
+
+    S_HOLD: begin
+     if (!in_job_valid || out_job_ready) begin
+      state <= S_IDLE;
+     end
+    end
+
+    default: state <= S_IDLE;
+   endcase
+  end
+ end
+endmodule

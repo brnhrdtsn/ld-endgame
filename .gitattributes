@@ -1,0 +1,39 @@
+* text=auto
+*.v text eol=lf
+*.sv text eol=lf
+*.svh text eol=lf
+*.sdc text eol=lf
+*.qsf text eol=lf
+*.qpf text eol=lf
+*.qsys text eol=lf
+*.qip text eol=lf
+*.ip text eol=lf
+*.tcl text eol=lf
+*.hex text eol=lf
+*.py text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.cpp text eol=lf
+*.hpp text eol=lf
+*.sh text eol=lf
+Makefile text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.csv text eol=lf
+*.do text eol=lf
+*.ps1 text eol=crlf
+
+# Binary hardware, firmware, and media artifacts
+*.sof binary
+*.pof binary
+*.jic binary
+*.rbf binary
+*.dtbo binary
+*.uimg binary
+*.ko binary
+*.so binary
+*.bin binary
+*.zip binary
+*.gz binary
+*.png binary
+*.mp4 binary

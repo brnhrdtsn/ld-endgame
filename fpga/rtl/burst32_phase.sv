@@ -1,0 +1,152 @@
+module burst32_phase (
+    input logic clk, reset, cancel,
+    input logic sample_valid, sample_good, line_gap,
+    input logic signed [23:0] sample_data,
+    input logic [9:0] pixel,
+    input logic [63:0] sample_line,
+    input logic meta_valid, meta_good, meta_known, meta_parity,
+    input logic [8:0] meta_slot,
+    input logic [63:0] meta_line,
+    output logic out_valid, out_good, out_strong,
+    output logic signed [15:0] out_phase,
+    output logic [7:0] out_amp,
+    output logic [63:0] out_line
+);
+    // 32 consecutive samples of the corrected 4fsc raster. The sign convention
+    // matches ntsc_burst_measure: I is sine and Q is cosine of the pixel phase.
+    typedef enum logic [2:0] {WAIT_WINDOW, COLLECT, INITIALIZE, ROTATE, MEASURED} state_t;
+    state_t state;
+    logic [4:0] count;
+    logic window_good;
+    logic [63:0] window_line;
+    logic signed [27:0] sum_i, sum_q;
+    // Inner 20-sample flat burst core (pixels 84..103 = 5 cycles) for ramp-free AGC amplitude.
+    logic signed [27:0] core_i, core_q;
+    wire signed [27:0] sample_ext = 28'($signed(sample_data));
+    wire [27:0] ci_abs = core_i[27] ? 28'(-core_i) : 28'(core_i);
+    wire [27:0] cq_abs = core_q[27] ? 28'(-core_q) : 28'(core_q);
+    wire [27:0] c_max  = (ci_abs >= cq_abs) ? ci_abs : cq_abs;
+    wire [27:0] c_min  = (ci_abs >= cq_abs) ? cq_abs : ci_abs;
+    wire [28:0] h_s0   = {1'b0, c_max} + {4'd0, c_min[27:3]};
+    wire [28:0] h_s1   = {1'b0, c_max} - {5'd0, c_max[27:4]} + {3'd0, c_min[27:2]} + {4'd0, c_min[27:3]};
+    wire [28:0] h_s2   = {1'b0, c_max} - {4'd0, c_max[27:3]} - {6'd0, c_max[27:5]} + {2'd0, c_min[27:1]} + {5'd0, c_min[27:4]};
+    wire [28:0] c_hyp1 = (h_s0 >= h_s1) ? h_s0 : h_s1;
+    wire [28:0] c_hyp  = (c_hyp1 >= h_s2) ? c_hyp1 : h_s2;
+    // Scale 20-sample core magnitude to exact 32-sample CORDIC out_amp scale (40 IRE p-p -> 132):
+    // 2704 = 2048 + 512 + 128 + 16; (c_hyp * 2704 + 2^23) >> 24.
+    wire [40:0] c_amp_num = ({1'b0, c_hyp, 11'd0}) + ({3'd0, c_hyp, 9'd0})
+                          + ({5'd0, c_hyp, 7'd0})  + ({8'd0, c_hyp, 4'd0}) + 41'd8388608;
+    wire [16:0] c_amp_q   = c_amp_num[40:24];
+    wire [7:0]  core_amp8 = (|c_amp_q[16:8]) ? 8'd255 : c_amp_q[7:0];
+    logic signed [29:0] x, y;
+    logic signed [15:0] phase;
+    logic [3:0] iteration;
+    function automatic logic signed [15:0] angle(input logic [3:0] k);
+        case(k)
+            0:angle=8192; 1:angle=4836; 2:angle=2555; 3:angle=1297;
+            4:angle=651; 5:angle=326; 6:angle=163; 7:angle=81;
+            8:angle=41; 9:angle=20; 10:angle=10; 11:angle=5;
+            12:angle=3; 13:angle=1; 14:angle=1; default:angle=0;
+        endcase
+    endfunction
+
+    // CORDIC vectoring produces gain * 16 * 4096 counts per IRE of burst.
+    // ceil(1.646760258 * 16 * 4096 * {1.25,8}).
+    localparam logic signed [29:0] WEAK_MIN = 30'sd134903;
+    localparam logic signed [29:0] STRONG_MIN = 30'sd863377;
+    logic previous_strong, previous_parity;
+    logic [8:0] previous_slot;
+    logic signed [15:0] previous_phase;
+    wire signed [15:0] predicted = previous_phase ^ 16'sh8000;
+    wire signed [15:0] phase_error = phase - predicted;
+    wire adjacent = previous_strong && meta_known && meta_parity == previous_parity &&
+                    {1'b0, meta_slot} == {1'b0, previous_slot} + 10'd1;
+    wire supported = state == MEASURED && window_good && window_line == meta_line;
+    wire strong_burst = supported && x >= STRONG_MIN;
+    wire hold_weak = supported && x >= WEAK_MIN && meta_good && adjacent &&
+                     phase_error >= -16'sd10922 && phase_error <= 16'sd10922;
+    // Allow 1-line predicted-phase holdover if an RF dropout corrupts the burst window
+    // (window_good == 0) on an otherwise adjacent, gap-free line after a strong lock.
+    // previous_strong clears on holdover so holdover never cascades >1 line.
+    wire hold_dropout = state == MEASURED && !window_good && window_line == meta_line &&
+                        meta_good && adjacent;
+    wire hold_one = hold_weak || hold_dropout;
+    logic captured_gap;
+    always_ff @(posedge clk) begin
+        out_valid <= 0;
+        if (reset || cancel) begin
+            state <= WAIT_WINDOW;
+            previous_strong <= 0;
+            out_good <= 0;
+            out_strong <= 0;
+            out_phase <= 0;
+            out_amp <= 8'd0;
+            out_line <= 0;
+        end else begin
+            if (meta_valid) begin
+                out_valid <= 1;
+                out_line <= meta_line;
+                out_good <= strong_burst || (hold_one && !captured_gap);
+                out_strong <= strong_burst;
+                out_phase <= strong_burst ? phase : (hold_one && !captured_gap ? predicted : 16'sd0);
+                out_amp <= !strong_burst ? 8'd0 : core_amp8;
+                previous_strong <= strong_burst && meta_good && meta_known && !captured_gap;
+                previous_slot <= meta_slot;
+                previous_parity <= meta_parity;
+                previous_phase <= phase;
+                state <= WAIT_WINDOW;
+            end
+            if (sample_valid && pixel == 0) begin
+                state <= WAIT_WINDOW;
+                if (line_gap) previous_strong <= 0;
+            end else if (sample_valid && pixel == 78) begin
+                // Reject rather than restart a window with a duplicate first coordinate.
+                window_good <= sample_good && state == WAIT_WINDOW;
+                captured_gap <= line_gap;
+                window_line <= sample_line;
+                sum_i <= 0;
+                sum_q <= -sample_ext;
+                core_i <= 0;
+                core_q <= 0;
+                count <= 1;
+                state <= COLLECT;
+            end else if (!meta_valid) case (state)
+                COLLECT: if (sample_valid) begin
+                    window_good <= window_good && sample_good &&
+                                   pixel == 10'd78 + {5'b0,count} && sample_line == window_line;
+                    case (pixel[1:0])
+                        0: sum_q <= sum_q + sample_ext;
+                        1: sum_i <= sum_i + sample_ext;
+                        2: sum_q <= sum_q - sample_ext;
+                        3: sum_i <= sum_i - sample_ext;
+                    endcase
+                    if (pixel >= 10'd84 && pixel <= 10'd103) begin
+                        case (pixel[1:0])
+                            0: core_q <= core_q + sample_ext;
+                            1: core_i <= core_i + sample_ext;
+                            2: core_q <= core_q - sample_ext;
+                            3: core_i <= core_i - sample_ext;
+                        endcase
+                    end
+                    count <= count + 1'b1;
+                    if (count == 31) state <= INITIALIZE;
+                end
+                INITIALIZE: begin
+                    x <= sum_i < 0 ? -30'($signed(sum_i)) : 30'($signed(sum_i));
+                    y <= sum_i < 0 ? -30'($signed(sum_q)) : 30'($signed(sum_q));
+                    phase <= sum_i < 0 ? 16'sh8000 : 16'd0;
+                    iteration <= 0;
+                    state <= ROTATE;
+                end
+                ROTATE: begin
+                    x <= y >= 0 ? x + (y >>> iteration) : x - (y >>> iteration);
+                    y <= y >= 0 ? y - (x >>> iteration) : y + (x >>> iteration);
+                    phase <= y >= 0 ? phase + angle(iteration) : phase - angle(iteration);
+                    iteration <= iteration + 1'b1;
+                    if (iteration == 15) state <= MEASURED;
+                end
+                default: ;
+            endcase
+        end
+    end
+endmodule

@@ -1,0 +1,321 @@
+`timescale 1ns/1ps
+module tb_fm_repair_1fsc_bridge;
+    logic clk = 1'b0;
+    always #5 clk = ~clk;
+
+    logic reset, finish;
+    logic in_valid, in_ready;
+    logic signed [23:0] in_sample;
+    logic in_good, in_freq_ok, in_supported;
+    logic [17:0] in_power;
+    logic [63:0] in_index;
+
+    logic out_valid, out_ready;
+    logic signed [23:0] out_sample;
+    logic out_good, out_original_good, out_repaired;
+    logic [63:0] out_index;
+    logic discontinuity;
+    logic [31:0] repaired_intervals, rejected_intervals;
+    logic drained;
+
+    fm_repair_1fsc_bridge dut (
+        .clk, .reset, .finish,
+        .in_valid, .in_ready, .in_sample, .in_good, .in_freq_ok, .in_supported,
+        .in_power, .in_index,
+        .out_valid, .out_ready, .out_sample, .out_good, .out_original_good, .out_repaired,
+        .out_index, .discontinuity, .repaired_intervals, .rejected_intervals, .drained
+    );
+
+    localparam real PI = 3.141592653589793;
+    localparam real FSC_PERIOD = 40.0 / 3.5795454545; // 11.174603 RF samples
+
+    function automatic logic signed [23:0] chroma_sine(input int n, input real dc_ire, input real amp_ire);
+        real val;
+        val = dc_ire + amp_ire * $sin(2.0 * PI * real'(n) / FSC_PERIOD);
+        return $rtoi(val * 4096.0);
+    endfunction
+
+    // Output capture buffers
+    logic signed [23:0] cap_sample [0:4095];
+    logic               cap_rep    [0:4095];
+    logic        [63:0] cap_idx    [0:4095];
+    int                 cap_n;
+    logic               bp_enable;
+    int                 bp_lfsr;
+
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            cap_n <= 0;
+            out_ready <= 1'b1;
+            bp_lfsr <= 32'h12345679;
+        end else begin
+            if (bp_enable) begin
+                bp_lfsr <= {bp_lfsr[30:0], bp_lfsr[31] ^ bp_lfsr[21] ^ bp_lfsr[1] ^ bp_lfsr[0]};
+                out_ready <= (bp_lfsr[1:0] != 2'b00); // 75% ready with frequent stalls
+            end else begin
+                out_ready <= 1'b1;
+            end
+            if (out_valid && out_ready) begin
+                if (cap_n < 4096) begin
+                    cap_sample[cap_n] <= out_sample;
+                    cap_rep[cap_n]    <= out_repaired;
+                    cap_idx[cap_n]    <= out_index;
+                    cap_n <= cap_n + 1;
+                end
+            end
+        end
+    end
+
+    task automatic do_reset(input logic enable_bp);
+        begin
+            reset = 1'b1;
+            finish = 1'b0;
+            in_valid = 1'b0;
+            in_sample = 24'sd0;
+            in_good = 1'b1;
+            in_freq_ok = 1'b1;
+            in_supported = 1'b1;
+            in_power = 18'd4000;
+            in_index = 64'd0;
+            bp_enable = enable_bp;
+            repeat (4) @(posedge clk);
+            @(negedge clk);
+            reset = 1'b0;
+            @(posedge clk);
+        end
+    endtask
+
+    task automatic send_sample(
+        input logic [63:0] idx,
+        input logic signed [23:0] smp,
+        input logic [17:0] pwr,
+        input logic gd,
+        input logic fq,
+        input logic sup
+    );
+        begin
+            @(negedge clk);
+            in_valid = 1'b1;
+            in_index = idx;
+            in_sample = smp;
+            in_power = pwr;
+            in_good = gd;
+            in_freq_ok = fq;
+            in_supported = sup;
+            @(posedge clk);
+            while (!in_ready) @(posedge clk);
+            @(negedge clk);
+            in_valid = 1'b0;
+        end
+    endtask
+
+    task automatic drain_all();
+        int guard_c;
+        begin
+            @(negedge clk);
+            in_valid = 1'b0;
+            finish = 1'b1;
+            guard_c = 0;
+            while (!drained && guard_c < 8000) begin
+                @(posedge clk);
+                guard_c = guard_c + 1;
+            end
+            if (!drained) $fatal(1, "FAIL: drain_all timed out! cap_n=%0d", cap_n);
+            @(negedge clk);
+            finish = 1'b0;
+            @(posedge clk);
+        end
+    endtask
+
+    int n, rep_cnt;
+    real err_ire, max_err;
+    logic signed [23:0] ref_val;
+    logic [17:0] pwr_v;
+    logic signed [23:0] smp_v;
+
+    initial begin
+        // ---------------------------------------------------------------------
+        // Test 1: Clean chroma + sharp 0->100 IRE step + OTF bright highlight (backpressured!)
+        // ---------------------------------------------------------------------
+        do_reset(1'b1);
+        for (n = 0; n < 700; n = n + 1) begin
+            if (n < 350) begin
+                smp_v = chroma_sine(n, 40.0, 30.0);
+                pwr_v = 18'd4000;
+            end else if (n < 500) begin
+                // Sharp step to bright 95 IRE white highlight with 52% OTF power roll-off
+                smp_v = 24'sd95 * 24'sd4096;
+                pwr_v = 18'd2100;
+            end else begin
+                smp_v = chroma_sine(n, 30.0, 25.0);
+                pwr_v = 18'd4000;
+            end
+            send_sample(64'd100 + n, smp_v, pwr_v, 1'b1, 1'b1, 1'b1);
+        end
+        drain_all();
+        if (cap_n != 700) $fatal(1, "FAIL T1: expected 700 outputs, got %0d", cap_n);
+        for (n = 0; n < 700; n = n + 1) begin
+            if (cap_idx[n] != 64'd100 + n) $fatal(1, "FAIL T1: idx mismatch at %0d: got %0d", n, cap_idx[n]);
+            if (cap_rep[n]) $fatal(1, "FAIL T1: false repair trigger at n=%0d!", n);
+            if (n < 350) ref_val = chroma_sine(n, 40.0, 30.0);
+            else if (n < 500) ref_val = 24'sd95 * 24'sd4096;
+            else ref_val = chroma_sine(n, 30.0, 25.0);
+            if (cap_sample[n] !== ref_val) $fatal(1, "FAIL T1: bit-exact passthrough mismatch at n=%0d", n);
+        end
+        $display("PASS T1: clean passthrough + OTF highlight + backpressure (700/700 bit-exact, 0 false triggers)");
+
+        // ---------------------------------------------------------------------
+        // Test 2: 24-sample deep dropout on 3.58 MHz chroma sine (bidirectional 1-fsc)
+        // ---------------------------------------------------------------------
+        do_reset(1'b0);
+        for (n = 0; n < 800; n = n + 1) begin
+            ref_val = chroma_sine(n, 45.0, 35.0);
+            if (n >= 400 && n < 424) begin
+                smp_v = (n & 1) ? (24'sd136 * 24'sd4096) : (-24'sd63 * 24'sd4096);
+                pwr_v = 18'd200; // 5% power
+                send_sample(64'(n), smp_v, pwr_v, 1'b0, 1'b0, 1'b1);
+            end else begin
+                send_sample(64'(n), ref_val, 18'd4000, 1'b1, 1'b1, 1'b1);
+            end
+        end
+        drain_all();
+        if (cap_n != 800) $fatal(1, "FAIL T2: expected 800 outputs, got %0d", cap_n);
+        max_err = 0.0;
+        rep_cnt = 0;
+        for (n = 400; n < 424; n = n + 1) begin
+            if (!cap_rep[n]) $fatal(1, "FAIL T2: missed dropout at n=%0d", n);
+            rep_cnt = rep_cnt + 1;
+            ref_val = chroma_sine(n, 45.0, 35.0);
+            err_ire = real'(cap_sample[n] - ref_val) / 4096.0;
+            if (err_ire < 0.0) err_ire = -err_ire;
+            if (err_ire > max_err) max_err = err_ire;
+        end
+        if (max_err > 4.0) $fatal(1, "FAIL T2: max_err=%.2f IRE (>4.0 IRE)", max_err);
+        $display("PASS T2: 24-sample deep chroma dropout bidir 1-fsc (rep=%0d, max_err=%.2f IRE)", rep_cnt, max_err);
+
+        // ---------------------------------------------------------------------
+        // Test 3: 32-sample deep dropout straddling a sharp 10->90 IRE vertical step (causal hold!)
+        // ---------------------------------------------------------------------
+        do_reset(1'b0);
+        for (n = 0; n < 800; n = n + 1) begin
+            ref_val = (n < 416) ? (24'sd10 * 24'sd4096) : (24'sd90 * 24'sd4096);
+            if (n >= 400 && n < 432) begin
+                send_sample(64'(n), -24'sd63 * 24'sd4096, 18'd150, 1'b0, 1'b1, 1'b1);
+            end else begin
+                send_sample(64'(n), ref_val, 18'd4000, 1'b1, 1'b1, 1'b1);
+            end
+        end
+        drain_all();
+        // Verify clean causal 1-fsc hold across the gap (10 IRE inside gap, clean 90 IRE after gap, zero overshoot!)
+        begin
+            real v_l, v_m, v_after;
+            v_l     = real'(cap_sample[401]) / 4096.0;
+            v_m     = real'(cap_sample[420]) / 4096.0;
+            v_after = real'(cap_sample[440]) / 4096.0;
+            if (!(v_l >= 8.0 && v_l <= 12.0 && v_m >= 8.0 && v_m <= 12.0 && v_after >= 88.0 && v_after <= 92.0))
+                $fatal(1, "FAIL T3: causal step hold wrong: L=%.1f M=%.1f AFTER=%.1f IRE", v_l, v_m, v_after);
+            $display("PASS T3: sharp edge causal hold clean (L=%.1f M=%.1f AFTER=%.1f IRE)", v_l, v_m, v_after);
+        end
+
+        // ---------------------------------------------------------------------
+        // Test 4A: Inner-CLV thin peak-white text strokes on black (FBI warning physics)
+        // Must have ZERO false triggers even when optical MTF rolls power down to 25-40%!
+        // ---------------------------------------------------------------------
+        do_reset(1'b0);
+        for (n = 0; n < 800; n = n + 1) begin
+            if ((n >= 360 && n < 370) || (n >= 400 && n < 408) || (n >= 440 && n < 450)) begin
+                // 8-10 RF sample thin white letter stroke with pre-emphasis overshoot (140 IRE) and 28% MTF power
+                smp_v = 24'sd140 * 24'sd4096;
+                pwr_v = 18'd1120; // 28% of 4000 (typical inner-CLV white-on-black text stroke)
+            end else begin
+                smp_v = 24'sd8 * 24'sd4096; // 7.5 IRE black background
+                pwr_v = 18'd4000;
+            end
+            send_sample(64'(n), smp_v, pwr_v, 1'b1, 1'b1, 1'b1);
+        end
+        drain_all();
+        for (n = 0; n < 800; n = n + 1) begin
+            if (cap_rep[n]) $fatal(1, "FAIL T4A: false repair trigger on inner-CLV white text at n=%0d!", n);
+        end
+        $display("PASS T4A: inner-CLV thin white-on-black text strokes (0/800 false triggers)");
+
+        // ---------------------------------------------------------------------
+        // Test 4B: True 3-sample -12 dB RF carrier blackout micro-click (< 2/32 power)
+        // ---------------------------------------------------------------------
+        do_reset(1'b0);
+        for (n = 0; n < 800; n = n + 1) begin
+            ref_val = chroma_sine(n, 45.0, 40.0);
+            pwr_v = 18'($rtoi(3200.0 - 800.0 * $sin(2.0 * PI * real'(n) / FSC_PERIOD)));
+            if (n >= 410 && n <= 412) begin
+                // 3-sample true RF blackout: power collapses to 4% (< 6.25% = 2/32) + +60 IRE FM glitch!
+                send_sample(64'(n), ref_val + (24'sd60 * 24'sd4096), 18'd128, 1'b1, 1'b1, 1'b1);
+            end else begin
+                send_sample(64'(n), ref_val, pwr_v, 1'b1, 1'b1, 1'b1);
+            end
+        end
+        drain_all();
+        max_err = 0.0;
+        for (n = 410; n <= 412; n = n + 1) begin
+            if (!cap_rep[n]) $fatal(1, "FAIL T4B: 3-sample RF blackout missed at n=%0d!", n);
+            ref_val = chroma_sine(n, 45.0, 40.0);
+            err_ire = real'(cap_sample[n] - ref_val) / 4096.0;
+            if (err_ire < 0.0) err_ire = -err_ire;
+            if (err_ire > max_err) max_err = err_ire;
+        end
+        if (max_err > 5.0) $fatal(1, "FAIL T4B: micro-blackout residual %.2f IRE (>5.0)", max_err);
+        $display("PASS T4B: 3-sample -12 dB RF blackout caught & repaired (max_err=%.2f IRE)", max_err);
+
+        // ---------------------------------------------------------------------
+        // Test 5: Long scratch (140 RF samples > 96 -> clean causal 1-fsc fallback)
+        // ---------------------------------------------------------------------
+        do_reset(1'b0);
+        for (n = 0; n < 1000; n = n + 1) begin
+            ref_val = chroma_sine(n, 50.0, 30.0);
+            if (n >= 350 && n < 490) begin
+                send_sample(64'(n), (n & 1) ? (24'sd136 * 24'sd4096) : (-24'sd63 * 24'sd4096), 18'd100, 1'b0, 1'b1, 1'b1);
+            end else begin
+                send_sample(64'(n), ref_val, 18'd4000, 1'b1, 1'b1, 1'b1);
+            end
+        end
+        drain_all();
+        if (cap_n != 1000) $fatal(1, "FAIL T5: expected 1000 outputs, got %0d", cap_n);
+        max_err = 0.0;
+        for (n = 350; n < 490; n = n + 1) begin
+            if (!cap_rep[n]) $fatal(1, "FAIL T5: missed long scratch at n=%0d", n);
+            ref_val = chroma_sine(n, 50.0, 30.0);
+            err_ire = real'(cap_sample[n] - ref_val) / 4096.0;
+            if (err_ire < 0.0) err_ire = -err_ire;
+            if (err_ire > max_err) max_err = err_ire;
+        end
+        if (max_err > 10.0) $fatal(1, "FAIL T5: long scratch causal error %.2f IRE (>10.0)", max_err);
+        $display("PASS T5: 140-sample long scratch causal 1-fsc fallback (max_err=%.2f IRE, fallback_cnt=%0d)", max_err, rejected_intervals);
+
+        // ---------------------------------------------------------------------
+        // Test 6: High-gain player (10x higher RF power = 40,000) + index discontinuity recovery
+        // ---------------------------------------------------------------------
+        do_reset(1'b0);
+        for (n = 0; n < 500; n = n + 1) begin
+            ref_val = chroma_sine(n, 45.0, 30.0);
+            if (n >= 320 && n < 340)
+                send_sample(64'(n), -24'sd63 * 24'sd4096, 18'd2000, 1'b0, 1'b1, 1'b1); // 5% of 40,000!
+            else
+                send_sample(64'(n), ref_val, 18'd40000, 1'b1, 1'b1, 1'b1);
+        end
+        // Index jump discontinuity -> should flush cleanly and resume at 5000
+        for (n = 0; n < 350; n = n + 1) begin
+            send_sample(64'd5000 + n, 24'sd50 * 24'sd4096, 18'd40000, 1'b1, 1'b1, 1'b1);
+        end
+        drain_all();
+        if (!discontinuity) $fatal(1, "FAIL T6: discontinuity flag not set on index jump!");
+        // Check last 350 outputs are indices 5000..5349 and value 50 IRE
+        for (n = 0; n < 350; n = n + 1) begin
+            automatic int pos = cap_n - 350 + n;
+            if (cap_idx[pos] != 64'd5000 + n) $fatal(1, "FAIL T6: post-jump idx mismatch at %0d: got %0d", n, cap_idx[pos]);
+            if (cap_sample[pos] !== 24'sd50 * 24'sd4096) $fatal(1, "FAIL T6: post-jump sample mismatch at %0d", n);
+        end
+        $display("PASS T6: 10x high-gain player + discontinuity flush & recovery (total_out=%0d)", cap_n);
+
+        $display("PASS ALL (fm_repair_1fsc_bridge)");
+        $finish;
+    end
+endmodule

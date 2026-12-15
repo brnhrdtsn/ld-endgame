@@ -1,0 +1,704 @@
+import http.client
+from contextlib import closing
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+from hps.audio_web import CpuMeters, Server, Settings, audio_resampler, ethadc_enabled
+from hps.ethadc_control import EthadcControl
+
+class WebTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "settings.json"
+        self.settings = Settings(self.path)
+        self.server = Server(("127.0.0.1", 0), self.settings)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+        self.tmp.cleanup()
+
+    def request(self, method, path, body=None, headers=None):
+        with closing(http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)) as c:
+            c.request(method, path, body=body, headers=headers or {})
+            response = c.getresponse()
+            return response.status, response.read()
+
+    def post(self, data, **headers):
+        return self.request("POST", "/api/preference", json.dumps(data),
+                            {"Content-Type": "application/json", "X-Endgame-Token": self.server.token, **headers})
+
+    def test_page_and_truthful_disconnected_status(self):
+        code, body = self.request("GET", "/")
+        self.assertEqual(code, 200)
+        self.assertIn(b"ld-endgame", body)
+        code, body = self.request("GET", "/api/status")
+        s = json.loads(body)
+        self.assertFalse(s["switching_available"])
+        self.assertIsNone(s["selected"])
+        self.assertIsNone(s["sources"]["analog"]["available"])
+        self.assertEqual(s["token"], self.server.token)
+
+    def test_wrong_host_rejected(self):
+        for bad_host in ("other.invalid", "127.0.0.1/evil", "127.0.0.1?x=1", "user@127.0.0.1"):
+            self.assertEqual(self.request("GET", "/api/status", headers={"Host": bad_host})[0], 403)
+        code, body = self.request(
+            "POST", "/api/preference", json.dumps({"preference": "analog"}),
+            {"Content-Type": "application/json; charset=utf-8", "X-Endgame-Token": self.server.token},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["preference"], "analog")
+
+    def test_ethadc_control_and_saved_receiver(self):
+        path = self.path.parent / "ethadc.env"
+        control = self.server.ethadc = EthadcControl(path)
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": self.server.token}
+        def save(enabled, receiver, extra=None):
+            return self.request("POST", "/api/ethadc", json.dumps(dict(enabled=enabled, receiver=receiver)),
+                                headers | (extra or {}))[0]
+        with patch.object(control, "_systemctl", return_value="dead") as service:
+            self.assertFalse(control.status()["enabled"])
+            for address in ("", "bad;cmd", "127.0.0.1\nETHADC_ENABLED=1", "127.0.0.1", "169.254.1.10", "224.0.0.1", "255.255.255.255"):
+                self.assertEqual(save(True, address), 400)
+            ip = "192.168.1.25"
+            self.assertEqual(save(True, ip, {"Origin": "http://wrong.test"}), 403)
+            self.assertEqual(save(True, ip, {"X-Endgame-Token": "bad"}), 403)
+            self.assertFalse(path.exists())
+            self.assertEqual(save(True, ip), 200)
+            service.assert_any_call("--no-block", "restart")
+            self.assertEqual(save(False, ip), 200)
+            service.assert_any_call("stop")
+            self.assertEqual(EthadcControl(path)._settings(), (False, ip))
+            # Blank/comment lines are tolerated and corrupt files remain recoverable via POST.
+            path.write_text("# comment\n\nETHADC_ENABLED=1\nETHADC_RECEIVER=192.168.1.25\n")
+            self.assertEqual(EthadcControl(path)._settings(), (True, ip))
+            path.write_text("CORRUPT_LINE_WITHOUT_EQUALS\n")
+            self.assertEqual(self.request("GET", "/api/ethadc")[0], 503)
+            self.assertEqual(save(False, ip), 200)
+            self.assertEqual(EthadcControl(path)._settings(), (False, ip))
+        page = self.request("GET", "/")[1]
+        self.assertIn(b"Receiver IPv4 address", page)
+        self.assertNotIn(b"50 MB", page)
+
+    def test_rate_request_and_applied_status_are_independent(self):
+        rate = Mock()
+        self.server.video_rate_path = rate
+        rate.read_text.return_value = '0 0\n'
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": self.server.token}
+        def set_rate(value, **extra):
+            return self.request("POST", "/api/video-rate", json.dumps({"field_rate": value}), headers | extra)
+        self.assertEqual(set_rate(1, Origin="http://other.invalid")[0], 403)
+        self.assertEqual(set_rate(True)[0], 400)
+        self.assertEqual(set_rate(2)[0], 400)
+        rate.write_text.assert_not_called()
+        rate.read_text.side_effect = ['0 0\n', '1 0\n']
+        code, response = set_rate(1)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(response), {"requested": 1, "applied": 0})
+        rate.write_text.assert_called_once_with('1\n')
+        rate.read_text.side_effect = ['0 0\n', '0 0\n']
+        self.assertEqual(set_rate(1)[0], 503)
+        rate.read_text.side_effect = FileNotFoundError()
+        self.assertEqual(set_rate(0)[0], 409)
+
+    def test_persistence(self):
+        self.assertEqual(self.post({"preference": "analog"})[0], 200)
+        self.assertEqual(Settings(self.path).preference, "analog")
+        self.assertEqual(self.post({"preference": "ac3"})[0], 200)
+        self.assertEqual(Settings(self.path).preference, "ac3")
+        self.assertFalse(self.path.with_name("settings.json.tmp").exists())
+
+    def test_rf_correction_switch(self):
+        reg = self.server.rf_correction_path = Mock()
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": self.server.token}
+        def set_enabled(value, **extra):
+            return self.request("POST", "/api/rf-correction", json.dumps({"enabled": value}), headers | extra)
+        self.assertEqual(set_enabled(True, Origin="http://other.invalid")[0], 403)
+        self.assertEqual(set_enabled(True, **{"X-Endgame-Token": "wrong"})[0], 403)
+        self.assertEqual(set_enabled(1)[0], 400)
+        self.assertEqual(self.request("POST", "/api/rf-correction",
+                                      json.dumps({"enabled": True, "extra": 1}), headers)[0], 400)
+        reg.read_text.side_effect = FileNotFoundError()
+        self.assertIsNone(json.loads(self.request("GET", "/api/status")[1])["rf_correction"])
+        self.assertEqual(set_enabled(True)[0], 409)
+        reg.write_text.assert_not_called()
+        reg.read_text.side_effect = ["0 0", "1 0", "1 1", "1 1", "0 0"]
+        self.assertEqual(json.loads(set_enabled(True)[1]), {"requested": 1, "applied": 0})
+        self.assertEqual(json.loads(self.request("GET", "/api/status")[1])["rf_correction"]["applied"], 1)
+        self.assertEqual(json.loads(set_enabled(False)[1]), {"requested": 0, "applied": 0})
+        self.assertEqual([c.args[0] for c in reg.write_text.call_args_list], ["1\n", "0\n"])
+        reg.read_text.side_effect = ["0 0", "0 0"]
+        self.assertEqual(set_enabled(True)[0], 503)
+        reg.read_text.side_effect = ["0 0"]
+        reg.write_text.side_effect = OSError("io error")
+        self.assertEqual(set_enabled(True)[0], 503)
+
+    def test_reject_invalid_requests_without_mutation(self):
+        for value in ({}, {"preference": "mpeg"}, {"preference": []}, [],
+                      {"preference": "analog", "command": "play"}):
+            self.assertEqual(self.post(value)[0], 400)
+        self.assertEqual(self.post({"preference": "analog"}, **{"X-Endgame-Token": "wrong"})[0], 403)
+        self.assertEqual(self.post({"preference": "analog"}, Origin="http://other.invalid")[0], 403)
+        self.assertEqual(self.request("GET", "/../../AGENTS.md")[0], 404)
+        self.assertEqual(self.settings.preference, "digital")
+        self.assertFalse(self.path.exists())
+
+    def test_cpu_meters_use_core_deltas_and_exclude_guest_and_wait(self):
+        clock = Mock(return_value=0)
+        stat = self.path.parent / "stat"
+        stat.write_text("cpu0 100 0 0 10 0 0 0 0 20 0\ncpu1 0 0 0 100 0 0 0 0 0 0\n")
+        meters = CpuMeters(stat, clock)
+        self.assertEqual(meters.sample(), {"0": None, "1": None})
+        clock.return_value = 2
+        stat.write_text("cpu0 130 0 10 60 10 0 0 0 40 0\ncpu1 0 0 0 200 0 0 0 0 0 0\n")
+        self.assertEqual(meters.sample(), {"0": 40, "1": 0})
+        stat.unlink()
+        self.assertEqual(meters.sample(), {"0": 40, "1": 0})
+        clock.return_value = 4
+        self.assertEqual(meters.sample(), {})
+
+    def test_digital_resampler(self):
+        self.path.write_text('{"version":1,"preference":"analog"}')
+        self.assertEqual(Settings(self.path).resampler, "best")
+        self.post({"preference": "analog"})
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": self.server.token}
+        for mode in ("medium", "cubic", "best", "cubic"):
+            code, body = self.request("POST", "/api/resampler", json.dumps({"resampler": mode}), headers)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body)["resampler"], mode)
+            self.assertEqual(Settings(self.path).preference, "analog")
+        self.post({"preference": "digital"})
+        for invalid in ("linear", None, []):
+            code, _ = self.request("POST", "/api/resampler", json.dumps({"resampler": invalid}), headers)
+            self.assertEqual(code, 400)
+        self.assertEqual(Settings(self.path).resampler, "cubic")
+
+    def test_analog_resampler_is_independent(self):
+        self.path.write_text('{"version":1,"preference":"digital","resampler":"cubic"}')
+        self.server.settings = Settings(self.path)
+        self.assertEqual(self.server.settings.analog_resampler, "best")
+        headers = {"Content-Type":"application/json","X-Endgame-Token":self.server.token}
+        for value in ("medium", "cubic", "best"):
+            code, body = self.request("POST", "/api/resampler", json.dumps({"analog_resampler": value}), headers)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body)["analog_resampler"], value)
+            saved = Settings(self.path)
+            self.assertEqual((saved.analog_resampler, saved.resampler, saved.preference), (value, "cubic", "digital"))
+        for body in ({"analog_resampler": "invalid"}, {"resampler": "best", "analog_resampler": "medium"}):
+            self.assertEqual(self.request("POST", "/api/resampler", json.dumps(body), headers)[0], 400)
+
+    def test_disk_failure_keeps_previous_setting(self):
+        self.post({"preference": "analog"})
+        with patch("hps.audio_web.os.replace", side_effect=OSError("disk full")):
+            self.assertEqual(self.post({"preference": "digital"})[0], 503)
+        self.assertEqual(self.settings.preference, "analog")
+        self.assertEqual(Settings(self.path).preference, "analog")
+
+    def test_ethadc_selects_cubic_without_overwriting_either_preference(self):
+        path = self.path.parent / "ethadc.env"
+        control = self.server.ethadc = EthadcControl(path)
+        self.settings.save(resampler="medium", analog_resampler="best")
+        with patch.object(control, "_systemctl", return_value="auto-restart"):
+            for enabled in (False, True, False):
+                control.apply(dict(enabled=enabled, receiver="192.168.1.20"))
+                status = json.loads(self.request("GET", "/api/status")[1])
+                self.assertEqual(status["ethadc_cubic"], enabled)
+                saved = Settings(self.path)
+                self.assertEqual((saved.resampler, saved.analog_resampler), ("medium", "best"))
+                modes = [audio_resampler(saved, source, ethadc_enabled(path)) for source in ("digital", "analog")]
+                self.assertEqual(modes, ["cubic", "cubic"] if enabled else ["medium", "best"])
+
+    def test_bad_persistent_configuration_fails_explicitly(self):
+        self.path.write_text('{"version":1,"preference":"unknown"}')
+        with self.assertRaises(ValueError): Settings(self.path)
+
+    def test_capture_routes_require_valid_token_origin_and_body(self):
+        capture = Mock()
+        capture.status.return_value = dict(phase='idle', supported=True)
+        self.server.capture = capture
+        def trigger(body='{}', **headers):
+            return self.request('POST', '/api/rf/capture', body,
+                {'Content-Type':'application/json','X-Endgame-Token':self.server.token,**headers})[0]
+        with patch.object(self.settings, 'status', return_value=dict(state='Running',rf_source='adc')):
+            self.assertEqual(trigger(**{'X-Endgame-Token':'wrong'}),403)
+            self.assertEqual(trigger(Origin='http://other.invalid'),403)
+            self.assertEqual(trigger('{"path":"/etc/passwd"}'),400)
+            capture.start.assert_not_called()
+            self.assertEqual(trigger(),202)
+            capture.start.assert_called_once()
+        self.assertEqual(trigger(),409)  # Disconnected playback cannot trigger.
+
+    def test_capture_busy_conflict_and_default_disabled(self):
+        code, body = self.request('GET','/api/rf/status')
+        self.assertEqual(code,200)
+        self.assertFalse(json.loads(body)['can_capture'])
+        capture = Mock()
+        capture.status.return_value = dict(phase='exporting',supported=True,message='Transferring')
+        self.server.capture=capture
+        with patch.object(self.settings,'status',return_value=dict(state='Running',rf_source='adc')):
+            code, body=self.request('POST','/api/rf/capture','{}',
+                {'Content-Type':'application/json','X-Endgame-Token':self.server.token})
+            self.assertEqual(code,409)
+            capture.start.assert_not_called()
+
+    def test_video_dnr_controls_validate_and_roundtrip(self):
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertIsNone(status["video_dnr"])
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": self.server.token}
+        self.assertEqual(self.request("POST", "/api/video-dnr", '{"y_mode":2,"c_mode":2}', headers)[0], 409)
+
+        dnr_path = self.path.parent / "video_dnr"
+        dnr_path.write_text("0 0 0 0 0 0 0 0 0 0\n")
+        self.server.video_dnr_path = dnr_path
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertEqual(status["video_dnr"], dict(y_requested=0, c_requested=0, y_applied=0, c_applied=0,
+                                                   dehalo_requested=0, dehalo_applied=0,
+                                                   rf_mtf_requested=0, rf_mtf_applied=0,
+                                                   ire0_requested=0, ire0_applied=0))
+
+        # Validation checks
+        for bad in ('{"y_mode":4,"c_mode":0}', '{"y_mode":true,"c_mode":0}', '{"y_mode":1}',
+                    '{"y_mode":-1,"c_mode":0}', '{"y_mode":0,"c_mode":0,"dehalo_mode":4}',
+                    '{"y_mode":0,"c_mode":0,"dehalo_mode":true}',
+                    '{"y_mode":0,"c_mode":0,"rf_mtf_mode":2}',
+                    '{"y_mode":0,"c_mode":0,"rf_mtf_mode":true}',
+                    '{"y_mode":0,"c_mode":0,"ire0_mode":2}',
+                    '{"y_mode":0,"c_mode":0,"ire0_mode":true}'):
+            self.assertEqual(self.request("POST", "/api/video-dnr", bad, headers)[0], 400)
+
+        # Simulate kernel driver updating all 10 fields on write
+        orig_write = Path.write_text
+        def fake_sysfs_write(p, text, *a, **kw):
+            if p == dnr_path:
+                parts = text.strip().split()
+                y, c = parts[0], parts[1]
+                dh = parts[2] if len(parts) > 2 else "0"
+                mtf = parts[3] if len(parts) > 3 else "0"
+                ire0 = parts[4] if len(parts) > 4 else "0"
+                return orig_write(p, f"{y} {c} {y} {c} {dh} {dh} {mtf} {mtf} {ire0} {ire0}\n", *a, **kw)
+            return orig_write(p, text, *a, **kw)
+        with patch.object(Path, "write_text", fake_sysfs_write):
+            code, body = self.request("POST", "/api/video-dnr",
+                                      '{"y_mode":2,"c_mode":3,"dehalo_mode":2,"rf_mtf_mode":1,"ire0_mode":1}', headers)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), dict(y_requested=2, c_requested=3, y_applied=2, c_applied=3,
+                                                    dehalo_requested=2, dehalo_applied=2,
+                                                    rf_mtf_requested=1, rf_mtf_applied=1,
+                                                    ire0_requested=1, ire0_applied=1))
+        self.assertEqual(dnr_path.read_text().strip(), "2 3 2 3 2 2 1 1 1 1")
+
+        # Persistence across reload & automatic hardware restore on Server startup
+        reloaded = Settings(self.path)
+        self.assertEqual((reloaded.dnr_y, reloaded.dnr_c, reloaded.dehalo, reloaded.rf_mtf, reloaded.ire0), (2, 3, 2, 1, 1))
+        dnr_path.write_text("0 0 0 0 0 0 0 0 0 0\n")
+        with patch.object(Path, "write_text", fake_sysfs_write):
+            srv2 = Server(("127.0.0.1", 0), reloaded, video_dnr_path=dnr_path)
+            srv2.server_close()
+        self.assertEqual(dnr_path.read_text().strip(), "2 3 2 3 2 2 1 1 1 1")
+
+        # Invalid persisted DNR/dehalo/rf_mtf/ire0 values fail explicitly
+        self.path.write_text('{"version":1,"preference":"digital","dnr_y":4,"dnr_c":0}\n')
+        with self.assertRaises(ValueError):
+            Settings(self.path)
+        self.path.write_text('{"version":1,"preference":"digital","dnr_y":0,"dnr_c":0,"dehalo":4}\n')
+        with self.assertRaises(ValueError):
+            Settings(self.path)
+        self.path.write_text('{"version":1,"preference":"digital","dnr_y":0,"dnr_c":0,"rf_mtf":2}\n')
+        with self.assertRaises(ValueError):
+            Settings(self.path)
+        self.path.write_text('{"version":1,"preference":"digital","dnr_y":0,"dnr_c":0,"ire0":2}\n')
+        with self.assertRaises(ValueError):
+            Settings(self.path)
+        self.path.write_text('{"version":1,"preference":"digital","cti":4}\n')
+        with self.assertRaises(ValueError):
+            Settings(self.path)
+
+    def test_video_cti_controls_validate_and_roundtrip(self):
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertIsNone(status["video_cti"])
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": self.server.token}
+        self.assertEqual(self.request("POST", "/api/video-cti", '{"cti_mode":2}', headers)[0], 409)
+
+        cti_path = self.path.parent / "video_cti"
+        cti_path.write_text("0 0\n")
+        self.server.video_cti_path = cti_path
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertEqual(status["video_cti"], dict(requested=0, applied=0))
+
+        for bad in ('{"cti_mode":4}', '{"cti_mode":-1}', '{"cti_mode":true}', '{}',
+                    '{"cti_mode":2,"extra":1}', '{"cti_mode":2,"cas_mode":1}', '{"cas_mode":1}'):
+            self.assertEqual(self.request("POST", "/api/video-cti", bad, headers)[0], 400)
+        self.assertEqual(self.request("POST", "/api/video-cti", '{"cti_mode":2}',
+                                      headers | {"X-Endgame-Token": "wrong"})[0], 403)
+        self.assertEqual(self.request("POST", "/api/video-cti", '{"cti_mode":2}',
+                                      headers | {"Origin": "http://other.invalid"})[0], 403)
+
+        orig_write = Path.write_text
+        def fake_cti_write(p, text, *a, **kw):
+            if p == cti_path:
+                m = text.strip()
+                return orig_write(p, f"{m} {m}\n", *a, **kw)
+            return orig_write(p, text, *a, **kw)
+        with patch.object(Path, "write_text", fake_cti_write):
+            code, body = self.request("POST", "/api/video-cti", '{"cti_mode":2}', headers)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), dict(requested=2, applied=2))
+        self.assertEqual(cti_path.read_text().strip(), "2 2")
+
+        reloaded = Settings(self.path)
+        self.assertEqual(reloaded.cti, 2)
+        cti_path.write_text("0 0\n")
+        with patch.object(Path, "write_text", fake_cti_write):
+            srv2 = Server(("127.0.0.1", 0), reloaded, video_cti_path=cti_path)
+            srv2.server_close()
+        self.assertEqual(cti_path.read_text().strip(), "2 2")
+
+        # Legacy settings.json containing removed "cas" key still loads cleanly and drops "cas" on save.
+        self.path.write_text('{"version":1,"preference":"digital","cti":1,"cas":2}\n')
+        legacy = Settings(self.path)
+        self.assertEqual(legacy.cti, 1)
+        legacy.save(cti=3)
+        saved = json.loads(self.path.read_text())
+        self.assertEqual(saved["cti"], 3)
+        self.assertNotIn("cas", saved)
+
+        # Dashboard HTML/JS no longer exposes Detail Recovery (CAS) UI.
+        _, html = self.request("GET", "/")
+        self.assertNotIn(b"dnr-cas", html)
+        self.assertNotIn(b"Detail Recovery", html)
+
+    def test_ac3_output_mode_persistence_and_validation(self):
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": self.server.token}
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertEqual(status["ac3_output"], "stereo")
+        self.assertIsNone(status["audio_mode"])
+
+        am_path = self.path.parent / "audio_mode"
+        am_path.write_text("3 3 0\n")
+        self.server.audio_mode_path = am_path
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertEqual(status["audio_mode"], dict(requested=3, applied=3, busy=False))
+
+        for bad in ('{"ac3_output":"dts"}', '{}', '{"ac3_output":"bitstream","extra":1}'):
+            self.assertEqual(self.request("POST", "/api/ac3-output", bad, headers)[0], 400)
+        self.assertEqual(self.request("POST", "/api/ac3-output", '{"ac3_output":"bitstream"}',
+                                      headers | {"X-Endgame-Token": "wrong"})[0], 403)
+        self.assertEqual(self.request("POST", "/api/ac3-output", '{"ac3_output":"bitstream"}',
+                                      headers | {"Origin": "http://other.invalid"})[0], 403)
+
+        code, body = self.request("POST", "/api/ac3-output", '{"ac3_output":"bitstream"}', headers)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["ac3_output"], "bitstream")
+        self.assertEqual(Settings(self.path).ac3_output, "bitstream")
+
+        code, body = self.request("POST", "/api/ac3-output", '{"ac3_output":"stereo"}', headers)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["ac3_output"], "stereo")
+        self.assertEqual(Settings(self.path).ac3_output, "stereo")
+
+        self.path.write_text('{"version":1,"preference":"ac3","ac3_output":"invalid"}\n')
+        with self.assertRaises(ValueError):
+            Settings(self.path)
+
+    def test_dts_output_mode_persistence_and_validation(self):
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": self.server.token}
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertEqual(status["dts_output"], "stereo")
+        self.assertIsNone(status["audio_mode"])
+
+        am_path = self.path.parent / "audio_mode"
+        am_path.write_text("2 2 0\n")
+        self.server.audio_mode_path = am_path
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertEqual(status["audio_mode"], dict(requested=2, applied=2, busy=False))
+
+        for bad in ('{"dts_output":"ac3"}', '{}', '{"dts_output":"bitstream","extra":1}'):
+            self.assertEqual(self.request("POST", "/api/dts-output", bad, headers)[0], 400)
+        self.assertEqual(self.request("POST", "/api/dts-output", '{"dts_output":"bitstream"}',
+                                      headers | {"X-Endgame-Token": "wrong"})[0], 403)
+        self.assertEqual(self.request("POST", "/api/dts-output", '{"dts_output":"bitstream"}',
+                                      headers | {"Origin": "http://other.invalid"})[0], 403)
+
+        code, body = self.request("POST", "/api/dts-output", '{"dts_output":"bitstream"}', headers)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["dts_output"], "bitstream")
+        self.assertEqual(Settings(self.path).dts_output, "bitstream")
+
+        code, body = self.request("POST", "/api/dts-output", '{"dts_output":"stereo"}', headers)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["dts_output"], "stereo")
+        self.assertEqual(Settings(self.path).dts_output, "stereo")
+
+        self.path.write_text('{"version":1,"preference":"dts","dts_output":"invalid"}\n')
+        with self.assertRaises(ValueError):
+            Settings(self.path)
+
+    def test_analog_cx_vbi_and_auto_preference(self):
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": self.server.token}
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertEqual(status["analog_cx"], "auto")
+        self.assertIsNone(status["vbi"])
+
+        # Auto preference is accepted and persisted
+        code, body = self.post({"preference": "auto"})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["preference"], "auto")
+        self.assertEqual(Settings(self.path).preference, "auto")
+
+        # Analog CX mode validation & persistence
+        for bad in ('{"analog_cx":"cx20"}', '{}', '{"analog_cx":"on","extra":1}'):
+            self.assertEqual(self.request("POST", "/api/analog-cx", bad, headers)[0], 400)
+        for mode in ("on", "off", "auto"):
+            code, body = self.request("POST", "/api/analog-cx", json.dumps({"analog_cx": mode}), headers)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body)["analog_cx"], mode)
+            self.assertEqual(Settings(self.path).analog_cx, mode)
+
+        # VBI sysfs readback in /api/status
+        vbi_path = self.path.parent / "vbi"
+        vbi_path.write_text("0002 3f 8ae322 f0dd00 f0dd00 8dc000 87ffff 801ddd\n")
+        self.server.vbi_path = vbi_path
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertEqual(status["vbi"]["disc_type"], "CLV")
+        self.assertEqual(status["vbi"]["timecode"], "00:00:03.22")
+        self.assertEqual(status["vbi"]["chapter"], 1)
+        self.assertTrue(status["vbi"]["cx"])
+
+        self.path.write_text('{"version":1,"preference":"auto","analog_cx":"invalid"}\n')
+        with self.assertRaises(ValueError):
+            Settings(self.path)
+
+    def test_track_probe_auto_and_dts_handoff(self):
+        from hps.adc_live_owner import TrackProbe
+        ev = self.path.parent / "adc.track"
+        p = TrackProbe(10)
+        # Auto mode: 3 s of active video without AC-3 -> moves to digital
+        for seq in range(1, 4):
+            ev.write_text(f"10 {seq} {seq * 60} 0 0\n")
+            switched = p.switch(ev, "ac3", "auto")
+            self.assertEqual(switched, seq == 3)
+        self.assertTrue(p.ac3_checked)
+        self.assertIsNone(p.selected)
+        # Digital detects DTS syncword -> immediate switch to dts!
+        p.start_session(11)
+        ev.write_text("11 1 60 10 1\n")
+        self.assertTrue(p.switch(ev, "digital", "auto"))
+        self.assertEqual(p.selected, "dts")
+        # Disc stop (3 s of 0 fields) resets probe cleanly
+        p.start_session(12)
+        for seq in range(1, 4):
+            ev.write_text(f"12 {seq} 0 0 0\n")
+            switched = p.switch(ev, "dts", "auto")
+            self.assertEqual(switched, seq == 3)
+        self.assertIsNone(p.selected)
+        self.assertFalse(p.ac3_checked)
+
+    def test_video_deint_status_and_reset(self):
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": self.server.token}
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertIsNone(status["video_deint"])
+        self.assertEqual(self.request("POST", "/api/video-deint/reset", "{}", headers)[0], 409)
+
+        deint_path = self.path.parent / "video_deint"
+        self.server.video_deint_path = deint_path
+
+        deint_path.write_text("0 0 0 0 0\n")
+        self.assertEqual(json.loads(self.request("GET", "/api/status")[1])["video_deint"],
+                         dict(active=False, mode="idle", cadence_locked=False, film_request=False, bwdif_fallbacks=0))
+
+        deint_path.write_text("1 1 1 1 7\n")
+        self.assertEqual(json.loads(self.request("GET", "/api/status")[1])["video_deint"],
+                         dict(active=True, mode="ivtc", cadence_locked=True, film_request=True, bwdif_fallbacks=7))
+
+        deint_path.write_text("1 0 0 0 12\n")
+        self.assertEqual(json.loads(self.request("GET", "/api/status")[1])["video_deint"],
+                         dict(active=True, mode="bwdif", cadence_locked=False, film_request=False, bwdif_fallbacks=12))
+
+        deint_path.write_text("bad data\n")
+        self.assertIsNone(json.loads(self.request("GET", "/api/status")[1])["video_deint"])
+
+        # CSRF, origin, and payload validation
+        deint_path.write_text("1 1 1 1 7\n")
+        self.assertEqual(self.request("POST", "/api/video-deint/reset", '{"extra":1}', headers)[0], 400)
+        self.assertEqual(self.request("POST", "/api/video-deint/reset", "{}",
+                                      headers | {"X-Endgame-Token": "wrong"})[0], 403)
+        self.assertEqual(self.request("POST", "/api/video-deint/reset", "{}",
+                                      headers | {"Origin": "http://other.invalid"})[0], 403)
+
+        orig_write = Path.write_text
+        written = []
+        def fake_deint_write(p, text, *a, **kw):
+            if p == deint_path:
+                written.append(text)
+                return orig_write(p, "1 1 1 1 0\n", *a, **kw)
+            return orig_write(p, text, *a, **kw)
+        with patch.object(Path, "write_text", fake_deint_write):
+            code, body = self.request("POST", "/api/video-deint/reset", "{}", headers)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body),
+                             dict(active=True, mode="ivtc", cadence_locked=True, film_request=True, bwdif_fallbacks=0))
+        self.assertEqual(written, ["0\n"])
+
+        with patch.object(Path, "write_text", side_effect=OSError("io error")):
+            self.assertEqual(self.request("POST", "/api/video-deint/reset", "{}", headers)[0], 503)
+
+        page = self.request("GET", "/")[1]
+        js = self.request("GET", "/app.js")[1]
+        self.assertIn(b"Deinterlacer", page)
+        self.assertIn(b"BWDIF fallbacks", page)
+        self.assertIn(b"reset-bwdif", page)
+        self.assertIn(b"/api/video-deint/reset", js)
+
+    def test_video_osd_controls_and_renderer(self):
+        from hps.osd_renderer import format_osd_rows, encode_osd_cells, render_osd_payload
+
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": self.server.token}
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertIsNone(status["video_osd"])
+        self.assertEqual(self.request("POST", "/api/video-osd", '{"enabled":true}', headers)[0], 409)
+
+        osd_path = self.path.parent / "video_osd"
+        cells_path = self.path.parent / "video_osd_cells"
+        vbi_path = self.path.parent / "vbi"
+        deint_path = self.path.parent / "video_deint"
+        dnr_path = self.path.parent / "video_dnr"
+        cti_path = self.path.parent / "video_cti"
+        osd_path.write_text("0 0\n")
+        cells_path.write_text("")
+        vbi_path.write_text("0010 3f 8dc000 f0dd01 80e234 8ae514 802ddd 87ffff\n")
+        deint_path.write_text("1 1 1 1 0\n")
+        dnr_path.write_text("1 2 1 2 1 1 0 0 0 0\n")
+        cti_path.write_text("2 2\n")
+        self.server.video_osd_path = osd_path
+        self.server.video_osd_cells_path = cells_path
+        self.server.web_address_fn = lambda: "198.51.100.42:8080"
+        self.server.vbi_path = vbi_path
+        self.server.video_deint_path = deint_path
+        self.server.video_dnr_path = dnr_path
+        self.server.video_cti_path = cti_path
+
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertEqual(status["video_osd"], dict(requested=0, applied=0))
+
+        for bad in ('{"enabled":1}', '{"enabled":"yes"}', '{}', '{"enabled":true,"extra":1}'):
+            self.assertEqual(self.request("POST", "/api/video-osd", bad, headers)[0], 400)
+        self.assertEqual(self.request("POST", "/api/video-osd", '{"enabled":true}',
+                                      headers | {"X-Endgame-Token": "wrong"})[0], 403)
+        self.assertEqual(self.request("POST", "/api/video-osd", '{"enabled":true}',
+                                      headers | {"Origin": "http://other.invalid"})[0], 403)
+
+        orig_write = Path.write_text
+        order = []
+        def fake_osd_write(p, text, *a, **kw):
+            if p == cells_path:
+                order.append("cells")
+                return orig_write(p, text, *a, **kw)
+            if p == osd_path:
+                order.append("en:" + text.strip())
+                v = text.strip()
+                return orig_write(p, f"{v} {v}\n", *a, **kw)
+            return orig_write(p, text, *a, **kw)
+
+        with patch.object(Path, "write_text", fake_osd_write):
+            code, body = self.request("POST", "/api/video-osd", '{"enabled":true}', headers)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), dict(requested=1, applied=1))
+        # Cells must be populated BEFORE enabling the overlay so the first frame never flashes stale RAM.
+        self.assertEqual(order, ["cells", "en:1"])
+        payload = cells_path.read_text()
+        lines = payload.splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(len(lines[0]), len(lines[1]))
+        self.assertEqual(lines[2], "")
+        self.assertEqual(len(lines[3]), 40)  # 20 right-aligned idle subtitle cells
+        # Decode cells and verify expected CLV / CH / CX / IVTC / DNR strings & valid attr bytes
+        decoded = []
+        for idx, ln in enumerate(lines):
+            self.assertEqual(len(ln) % 2, 0)
+            chars = []
+            allowed = "4567" if idx < 2 else "0123"
+            for i in range(0, len(ln), 2):
+                self.assertIn(ln[i], allowed)
+                self.assertTrue(0x20 <= ord(ln[i + 1]) <= 0x7F)
+                chars.append(ln[i + 1])
+            decoded.append("".join(chars))
+        self.assertIn("CLV", decoded[0])
+        self.assertIn("CH 02", decoded[0])
+        self.assertIn("CX", decoded[0])
+        self.assertIn("IVTC 0 FB", decoded[1])
+        self.assertIn("DNR Y1 C2 DH1 CTI2", decoded[1])
+        self.assertEqual(decoded[3], "  198.51.100.42:8080")
+
+        # Verify persistence + Server startup restore writes cells before enabling
+        reloaded = Settings(self.path)
+        self.assertTrue(reloaded.osd)
+        osd_path.write_text("0 0\n")
+        order.clear()
+        with patch.object(Path, "write_text", fake_osd_write):
+            srv2 = Server(("127.0.0.1", 0), reloaded,
+                          video_osd_path=osd_path, video_osd_cells_path=cells_path,
+                          vbi_path=vbi_path, video_deint_path=deint_path,
+                          web_address_fn=lambda: "198.51.100.42:8080")
+            srv2.server_close()
+        self.assertEqual(order, ["cells", "en:1"])
+
+        # Verify startup STILL populates Row 3 IP subtitle even when status OSD is disabled
+        reloaded.save(osd=False)
+        osd_path.write_text("0 0\n")
+        order.clear()
+        with patch.object(Path, "write_text", fake_osd_write):
+            srv3 = Server(("127.0.0.1", 0), reloaded,
+                          video_osd_path=osd_path, video_osd_cells_path=cells_path,
+                          vbi_path=vbi_path, video_deint_path=deint_path,
+                          web_address_fn=lambda: None)
+            srv3.server_close()
+        self.assertEqual(order, ["cells"])
+        self.assertIn("Waiting for IP...", "".join(cells_path.read_text().splitlines()[3][1::2]))
+        reloaded.save(osd=True)
+
+        # Verify CAV + BWDIF + AC-3 5.1 formatting
+        rows_cav = format_osd_rows(
+            dict(present=True, disc_type="CAV", cav_frame=12345, chapter=7, side=2, cx=False, pic_stop=True),
+            dict(active=True, mode="bwdif", cadence_locked=False, bwdif_fallbacks=3),
+            dict(selected="ac3", ac3_output="bitstream"),
+            dict(y_applied=0, c_applied=0, dehalo_applied=0, ire0_applied=1, rf_mtf_applied=1),
+            dict(applied=0),
+        )
+        t0 = "".join(ch for _, ch in rows_cav[0])
+        t1 = "".join(ch for _, ch in rows_cav[1])
+        self.assertIn("CAV 12345", t0)
+        self.assertIn("CH 07", t0)
+        self.assertIn("SIDE 2", t0)
+        self.assertIn("STOP", t0)
+        self.assertIn("BWDIF 3 FB", t1)
+        self.assertIn("AC-3 5.1", t1)
+        self.assertIn("0IRE", t1)
+        self.assertIn("OUT", t1)
+        self.assertTrue(render_osd_payload(None, None, None, None, None).endswith("\n"))
+        self.assertIn("0 ", encode_osd_cells([[(0, " ")]], bg_en=False))
+
+        # Disable OSD
+        with patch.object(Path, "write_text", fake_osd_write):
+            code, body = self.request("POST", "/api/video-osd", '{"enabled":false}', headers)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), dict(requested=0, applied=0))
+        self.assertFalse(Settings(self.path).osd)
+
+        # Invalid persisted osd value fails explicitly
+        self.path.write_text('{"version":1,"preference":"digital","osd":"yes"}\n')
+        with self.assertRaises(ValueError):
+            Settings(self.path)
+
+        page = self.request("GET", "/")[1]
+        js = self.request("GET", "/app.js")[1]
+        self.assertIn(b"video-osd", page)
+        self.assertIn(b"On-screen display", page)
+        self.assertIn(b"/api/video-osd", js)
+
+if __name__ == "__main__": unittest.main()

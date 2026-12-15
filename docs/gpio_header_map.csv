@@ -1,0 +1,81 @@
+header,physical_pin,signal,package_ball,io_standard,verification
+JP1,1,GPIO_0[0],PIN_H16,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,2,GPIO_0[1],PIN_Y1,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,3,GPIO_0[2],PIN_C2,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,4,GPIO_0[3],PIN_P1,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,5,GPIO_0[4],PIN_Y2,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,6,GPIO_0[5],PIN_U2,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,7,GPIO_0[6],PIN_L1,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,8,GPIO_0[7],PIN_F2,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,9,GPIO_0[8],PIN_P2,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,10,GPIO_0[9],PIN_B3,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,11,5V,,,Manual nominal power position; current/backfeed/orientation unverified
+JP1,12,GND,,,Manual nominal power position; current/backfeed/orientation unverified
+JP1,13,GPIO_0[10],PIN_H4,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,14,GPIO_0[11],PIN_H14,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,15,GPIO_0[12],PIN_C6,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,16,GPIO_0[13],PIN_H6,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,17,GPIO_0[14],PIN_B5,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,18,GPIO_0[15],PIN_H11,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,19,GPIO_0[16],PIN_C14,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,20,GPIO_0[17],PIN_B10,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,21,GPIO_0[18],PIN_A15,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,22,GPIO_0[19],PIN_A10,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,23,GPIO_0[20],PIN_B17,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,24,GPIO_0[21],PIN_B15,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,25,GPIO_0[22],PIN_AH16,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,26,GPIO_0[23],PIN_A13,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,27,GPIO_0[24],PIN_AE19,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,28,GPIO_0[25],PIN_C19,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,29,3.3V,,,Manual nominal power position; current/backfeed/orientation unverified
+JP1,30,GND,,,Manual nominal power position; current/backfeed/orientation unverified
+JP1,31,GPIO_0[26],PIN_H19,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,32,GPIO_0[27],PIN_AH19,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,33,GPIO_0[28],PIN_R19,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,34,GPIO_0[29],PIN_R14,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,35,GPIO_0[30],PIN_V19,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,36,GPIO_0[31],PIN_V14,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,37,GPIO_0[32],PIN_AG31,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,38,GPIO_0[33],PIN_AL31,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,39,GPIO_0[34],PIN_AL37,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP1,40,GPIO_0[35],PIN_AL34,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,1,GPIO_1[0],PIN_BV14,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,2,GPIO_1[1],PIN_CG26,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,3,GPIO_1[2],PIN_DM2,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,4,GPIO_1[3],PIN_CD23,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,5,GPIO_1[4],PIN_CG23,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,6,GPIO_1[5],PIN_CE14,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,7,GPIO_1[6],PIN_CA23,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,8,GPIO_1[7],PIN_CH16,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,9,GPIO_1[8],PIN_CV16,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,10,GPIO_1[9],PIN_CH14,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,11,5V,,,Manual nominal power position; current/backfeed/orientation unverified
+JP2,12,GND,,,Manual nominal power position; current/backfeed/orientation unverified
+JP2,13,GPIO_1[10],PIN_CR6,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,14,GPIO_1[11],PIN_CH11,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,15,GPIO_1[12],PIN_CV6,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,16,GPIO_1[13],PIN_CR14,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,17,GPIO_1[14],PIN_CR19,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,18,GPIO_1[15],PIN_CR11,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,19,GPIO_1[16],PIN_CV19,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,20,GPIO_1[17],PIN_CV11,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,21,GPIO_1[18],PIN_CV14,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,22,GPIO_1[19],PIN_DJ3,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,23,GPIO_1[20],PIN_DF3,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,24,GPIO_1[21],PIN_DN2,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,25,GPIO_1[22],PIN_CV4,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,26,GPIO_1[23],PIN_DD3,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,27,GPIO_1[24],PIN_CE11,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,28,GPIO_1[25],PIN_CE8,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,29,3.3V,,,Manual nominal power position; current/backfeed/orientation unverified
+JP2,30,GND,,,Manual nominal power position; current/backfeed/orientation unverified
+JP2,31,GPIO_1[26],PIN_DE1,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,32,GPIO_1[27],PIN_DH1,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,33,GPIO_1[28],PIN_DH2,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,34,GPIO_1[29],PIN_CH4,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,35,GPIO_1[30],PIN_DC2,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,36,GPIO_1[31],PIN_DC1,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,37,GPIO_1[32],PIN_BV19,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,38,GPIO_1[33],PIN_CE6,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,39,GPIO_1[34],PIN_BV11,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified
+JP2,40,GPIO_1[35],PIN_BV16,3.3-V LVCMOS,VERIFIED against Terasic QSF; physical continuity unverified

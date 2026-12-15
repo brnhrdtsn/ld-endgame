@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+set_global_assignment -library "rf_capture_reset_join_10" -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) "rf_capture_reset_join_10/rf_capture_reset_join.sv"]
+set_global_assignment -library "qsys_top_rf_reset_join" -name VERILOG_FILE [file join $::quartus(qip_path) "qsys_top_rf_reset_join/qsys_top_rf_reset_join.v"]

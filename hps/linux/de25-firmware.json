@@ -1,0 +1,63 @@
+{
+  "scope": "Offline reference builds and source characterization; no custom-system compatibility or deployment qualification",
+  "toolchain": "hps/linux/de25-bsp.json",
+  "source_date_epoch": 0,
+  "profiles": {
+    "current": {
+      "release": "QPDS26.1.1_REL_GSRD_PR",
+      "atf_version": "2.14.1",
+      "uboot_version": "2026.04",
+      "defconfig": "socfpga_agilex5_de25_nano_defconfig",
+      "atf": {
+        "repository": "https://github.com/altera-fpga/arm-trusted-firmware",
+        "commit": "2ea5afda7f34774ddcc677fb3a728fa57f780a1e",
+        "archive": "atf-26.1.1.tar.gz",
+        "archive_url": "https://codeload.github.com/altera-fpga/arm-trusted-firmware/tar.gz/2ea5afda7f34774ddcc677fb3a728fa57f780a1e",
+        "archive_sha256": "4778707423406f5d64ac5f222e49a6b7b48fd74d8eac8cf8f32548998e6105a3",
+        "directory": "arm-trusted-firmware-2ea5afda7f34774ddcc677fb3a728fa57f780a1e"
+      },
+      "uboot": {
+        "repository": "https://github.com/altera-fpga/u-boot-socfpga",
+        "commit": "e09d6fcc95f33b8a60377103f6e37e635660a3ee",
+        "archive": "uboot-26.1.1.tar.gz",
+        "archive_url": "https://codeload.github.com/altera-fpga/u-boot-socfpga/tar.gz/e09d6fcc95f33b8a60377103f6e37e635660a3ee",
+        "archive_sha256": "cee17196923d59cc2e95f7db24cb8274077113235b5be64910ff214f50895299",
+        "directory": "u-boot-socfpga-e09d6fcc95f33b8a60377103f6e37e635660a3ee"
+      },
+      "companion_references": {
+        "linux": {
+          "repository": "https://github.com/altera-fpga/linux-socfpga",
+          "commit": "d8e46bd82a1e1dbbc641db7f0f57d7ddeb2621b1",
+          "version": "6.18.20-lts"
+        },
+        "ghrd": {
+          "repository": "https://github.com/altera-fpga/agilex5e-ed-gsrd",
+          "commit": "d970f25424bb413081fa7d4329535b0071d79627"
+        },
+        "status": "Pinned for future migration review; current project still uses Terasic 6.12.11 and its original GHRD"
+      }
+    },
+    "legacy": {
+      "release": "DE25 vendor reference branches",
+      "atf_version": "2.12.0",
+      "uboot_version": "2025.01",
+      "defconfig": "socfpga_agilex5_de25_nano_defconfig",
+      "atf": {
+        "repository": "https://github.com/terasic/arm-trusted-firmware",
+        "commit": "580dcb5c4e10aa7daff2bf69d493c076a6d3e665",
+        "archive": "atf.tar.gz",
+        "archive_url": "https://codeload.github.com/terasic/arm-trusted-firmware/tar.gz/580dcb5c4e10aa7daff2bf69d493c076a6d3e665",
+        "archive_sha256": "d244e394fd9e0625bb1bdcdbbfaa7679b21fe8df07a36a7f4c732ff9a9acdb34",
+        "directory": "arm-trusted-firmware-580dcb5c4e10aa7daff2bf69d493c076a6d3e665"
+      },
+      "uboot": {
+        "repository": "https://github.com/terasic/u-boot-socfpga",
+        "commit": "d0f8813fd6bf8191d49c8b8d2035ffd2ae10c413",
+        "archive": "uboot.tar.gz",
+        "archive_url": "https://codeload.github.com/terasic/u-boot-socfpga/tar.gz/d0f8813fd6bf8191d49c8b8d2035ffd2ae10c413",
+        "archive_sha256": "95c08d34faef1d173231c8f83efc6150d6ab880568e829f74aa5ad8be1859611",
+        "directory": "u-boot-socfpga-d0f8813fd6bf8191d49c8b8d2035ffd2ae10c413"
+      }
+    }
+  }
+}

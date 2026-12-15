@@ -1,0 +1,144 @@
+# ld-endgame
+
+Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-Nano Rev B** (Altera Agilex 5 SoC, `A5EB013BB23BE4SCS`, JTAG ID `0x4362C0DD`) paired with a **Domesday Duplicator ADC board** (v3.0.2, 10-bit parallel @ 40 MSPS).
+
+**ld-endgame** captures raw 40 MSPS RF from any LaserDisc player with an RF-output tap and outputs synchronized **720p59.94 HDMI video** and **audio** (**analog FM stereo**, **EFM digital PCM stereo**, **AC-3 RF 2.0/5.1**, and **DTS-LD 2.0/5.1**), with a built-in **HDMI on-screen display** (boot/IP idle screen + live VBI/IVTC/audio status overlay), a browser **web dashboard** (`hps/audio_web.py`), and optional lossless **Ethernet RF recording / replay** (`.lds`, `.ldf`/`.flac`, and `museld`-compatible ETHADC UDP streaming).
+
+> **NTSC first, LaserDisc primary.** PAL development is deferred (existing PAL reference code and deemphasis tests are retained). Picture quality is the project's highest priority.
+
+---
+
+## Architecture
+
+```text
+40 MSPS RF (Domesday Duplicator ADC or Ethernet RF Stream)
+  ├─► 65-tap Analytic Hilbert BPF ─► Conjugate-Phase FM Demod ─► 1-fsc RF Dropout Bridge
+  │     ─► 30-DSP Post-FM IIR ─► Predicted-Pilot WLS 32-tap Group-Delay TBC
+  │     ─► 240 MHz 12-Slot Full 3D Comb (5-field history + temporal DOC + Y/C-NR)
+  │     ─► 240 MHz YIQ DNR / De-Halo / CTI / Bayer Dither
+  │     ─► 2:3 IVTC Weave + Per-Row 60i / 3-Field BWDIF v7 Fallback
+  │     ─► Direct720 Q12 Lanczos-2 + Anti-Ringing ─► Unified HDMI OSD ─► 720p59.94 HDMI (ADV7513)
+  │
+  ├─► Analog FM Stereo / EFM Digital PCM / AC-3 RF (2.0/5.1) / DTS-LD (2.0/5.1)
+  │     ─► HPS ARM64 Linux (6.12.11) ─► Clock-Matched HDMI I2S (44.1 / 48 kHz muxed MCLK)
+  │
+  └─► Continuous 40 MSPS RF Capture DMA ─► /dev/endgame-rf-capture
+        ─► Lossless TCP/ETHADC Recording & Web Dashboard (port 8080)
+```
+
+---
+
+## Key Features
+
+- **Real-time 3D Comb & Group-Delay TBC:** Closed-loop predicted-pilot TBC with WLS 32-tap fractional-delay ROM (`fpga/data/coefficients.bin`, live crosshatch straightness `0.0044 px` RMS), causal 1-fsc RF dropout repair, and full 240 MHz time-folded 3D comb with chroma-guarded VLP, phasor + 1-sided serif rescue, and 5-field Y/C-NR.
+- **Broadcast-Grade Deinterlacing & Scaling:** 2:3 film IVTC weave with per-row 60i detection, 3-field BWDIF v7 fallback (live mode + fallback counter on web UI & OSD), and Direct720 Q12 Lanczos-2 + anti-ringing scaling to 720p59.94.
+- **Full LaserDisc Audio Suite:** Glitch-free 44.1 kHz / 48 kHz muxed MCLK supporting analog FM stereo (with Philips VBI-driven CX noise reduction), EFM digital PCM stereo, AC-3 RF (2.0 LPCM or 5.1 IEC 61937 bitstream @ 48 kHz), and DTS-LD (2.0 LPCM or 5.1 bitstream).
+- **Standalone Appliance UX:** Cold-boots directly from onboard QSPI flash + microSD (`SW5`: `OFF / ON / ON`) with no PC attached. Unified HDMI text OSD (`fpga/rtl/video_text_osd.sv`) displays top-right **`ld-endgame`** + amber **`Booting...`** during startup, transitioning automatically to the live cyan **`<ip>:8080`** web address once ready, plus a web-toggleable live status overlay (CAV frame / CLV timecode, chapter, side, CX, IVTC/BWDIF mode & fallbacks, audio track, DNR/CTI).
+- **Browser Control Dashboard (`hps/audio_web.py`):** Audio source preference, resampler quality, AC-3/DTS output mode, CX expander, Y/C DNR, de-halo, CTI, RF MTF, 0 IRE setup, live Philips VBI readout, IVTC/BWDIF fallback counter + reset, HDMI OSD toggle, and ETHADC UDP streaming.
+
+---
+
+## Verified FPGA Fit & Signoff (2026-12-15)
+
+Canonical project: [`fpga/audio_video_board.qpf`](fpga/audio_video_board.qpf) (Quartus Prime Pro **26.1.1**, 100% relative paths, zero redistributed Intel/Altera generated RTL — see [`fpga/README.md`](fpga/README.md)).
+
+| Metric | Measured | Device Limit | Status |
+|---|---|---|---|
+| ALMs | 42,916 | 46,800 (92%, 3,884 free) | PASS |
+| LABs | 4,661 | 4,680 | PASS |
+| M20K RAM blocks | 335 | 358 (94%, 23 free) | PASS |
+| Physical DSP Blocks Needed | 122 | 188 (65%, 66 free) | PASS |
+| IOPLLs | 7 | 11 (5/5 HVIO) | PASS |
+| Worst setup slack (`240 / 80 / 155 / 74.17 / 100 MHz`) | `+0.007 / +0.324 / +1.111 / +2.792 / +2.377 ns` | `≥ 0.000 ns` (`0.000 ns` TNS) | PASS |
+| High-severity CDC/Timing DRC (`signoff.tcl`) | `0 / 34` High rules failing, `0` unconstrained paths | `0` | PASS |
+| Standalone QSPI cold boot (`MSEL=001` AS Fast) | `0xC0000089`, `fpga0=operating`, 4/4 services active | Zero errors | VERIFIED |
+
+---
+
+## Hardware Setup & Flashing
+
+See [`docs/HARDWARE_SETUP.md`](docs/HARDWARE_SETUP.md) for the complete BOM, verified Domesday Duplicator v3.0.2 `J102` ↔ DE25-Nano `JP1` (`GPIO_0`) pinout, Quartus build + HPS-first QSPI/RBF packaging, and `SW5` switch settings. See [`docs/STANDALONE_BOOT.md`](docs/STANDALONE_BOOT.md) for the Linux boot chain and SD provisioning flow.
+
+---
+
+## Host CLI Tools (`host/`)
+
+All host CLI tools work as either `python host/<tool>.py` or `python -m host.<tool>`. Packed `.lds` streaming and recording require only the Python standard library (`ssh` on `PATH`); lossless `.ldf`/`.flac` streaming additionally uses `numpy` ([`requirements.txt`](requirements.txt)) and `ffmpeg`/`ffprobe`.
+
+### Stream a recorded RF capture (`.lds` or `.ldf`/`.flac`) to the DE25-Nano
+One-command turnkey replay (automatically preempts live ADC via `stream_lease`, allocates a session, streams the entire file or requested window, and returns to live ADC when done):
+```sh
+# Play an entire .ldf / .flac / .lds capture:
+python -m host.rf_stream_send capture.ldf --board root@ldendgame.local
+
+# Play a specific excerpt (or pass --ssh-config /path/to/de25.conf if needed):
+python -m host.rf_stream_send capture.ldf --board root@ldendgame.local --start 00:01:00 --duration 00:05:00
+
+# Direct TCP mode (when the board RFS1 receiver is already listening on port 5821):
+python -m host.rf_stream_send capture.ldf --host <de25-ip> --start 00:01:00 --duration 00:05:00
+```
+
+### Record lossless 40 MSPS `.lds` RF over Ethernet from the live DE25-Nano ADC
+Publishes the `.lds` file atomically only after a verified zero-loss `END` frame (stop cleanly with `Ctrl-C`, `--duration`, or `--stop-file`):
+```sh
+# Record until Ctrl-C:
+python -m host.record_rf output.lds --board root@ldendgame.local
+
+# Record an exact timed duration (e.g. 5 minutes):
+python -m host.record_rf output.lds --board root@ldendgame.local --duration 00:05:00
+```
+
+### Receive a bounded TCP `.lds` / `.s16` stream locally
+```sh
+python -m host.tcp_recording --bind 127.0.0.1 --port 9900 --output-dir ./captures --format lds
+```
+
+---
+
+## Quick Start & Regression Tests
+
+### 1. Production RTL Simulation + HPS/Host Python Tests (Windows + Questa FSE)
+Runs all **35 self-checking Questa testbenches** against `fpga/rtl/` plus **159 Windows Python unit tests**:
+```powershell
+./scripts/run_sim.ps1 -ProductionOnly
+```
+
+### 2. HPS & Host Python Unit Tests Only (stdlib-only, fast)
+```powershell
+./scripts/check_hps_software.ps1
+```
+
+### 3. HDMI PQ Metric Unit Tests (`numpy`, `Pillow`)
+```sh
+python -m unittest scripts.test_hdmi_pq_metrics -v
+```
+
+### 4. Linux Drivers, C/C++ UBSan, Native Libs & ARM64 Kernel Modules (Linux / WSL)
+Runs 6 C driver/ring UBSan suites, 2 UAPI header checks, 6 C++20 audio/DMA UBSan suites, native `ethadc_packets.so` / `rf_live_pack.so` builds + 79 POSIX Python tests, and (when `KDIR` is set) `W=1 -Werror` out-of-tree ARM64 `.ko` builds:
+```sh
+bash scripts/check_linux_driver.sh
+# With the pinned Terasic DE25 ARM64 kernel tree (hps/linux/de25-bsp.json):
+KDIR=/path/to/linux-6.12.11 ARCH=arm64 CROSS_COMPILE=aarch64-none-linux-gnu- \
+  bash scripts/check_linux_driver.sh
+```
+
+---
+
+## Repository Layout
+
+| Path | Role |
+|---|---|
+| [`fpga/`](fpga/README.md) | Canonical Quartus Prime Pro 26.1.1 FPGA project (`audio_video_board.qpf`, `rtl/`, `data/`, `constraints/`, `ip/`, `custom_ip/`, `qsys/`, `signoff.tcl`) |
+| `hps/` | DE25 ARM64 runtime: Linux kernel drivers (`hps/linux/`), web dashboard (`audio_web.py`), VBI/OSD renderers, RF/ADC/replay owners, ETHADC sender, C/C++ audio decoders, and unit tests |
+| `host/` | PC RF streaming sender (`rf_stream_send.py`), Ethernet RF recorder (`record_rf.py`), TCP receiver (`tcp_recording.py`), and C++/Python tests |
+| `sim/` | Self-checking SystemVerilog testbenches for `fpga/rtl/` |
+| `decoder/` | Offline Python/NumPy NTSC/PAL FM, TBC, 3D comb, and RGB reference models & fixtures |
+| [`scripts/`](scripts/README.md) | Regression runners (`run_sim.ps1`, `check_hps_software.ps1`, `check_linux_driver.sh`, `test_hdmi_pq_metrics.py`) and ROM/font generators |
+| [`docs/`](docs/HARDWARE_SETUP.md) | Hardware wiring/BOM/flashing guide (`HARDWARE_SETUP.md`), standalone boot guide (`STANDALONE_BOOT.md`), and technical docs |
+| [`LICENSE`](LICENSE) / [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | Licensing and upstream open-source attributions |
+
+---
+
+## License & Attribution
+
+Original code in **ld-endgame** is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [`LICENSE`](LICENSE). Linux kernel drivers under `hps/linux/` are licensed under **`GPL-2.0-only`** (`MODULE_LICENSE("GPL")`), and `fpga/rtl/bwdif_component.sv` is licensed under **`LGPL-2.1-or-later`** (following FFmpeg BWDIF/YADIF). See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for full license boundaries and upstream attributions (`ld-decode`, FFmpeg, `liba52`, `libdca`, Domesday Duplicator, `museld`, Terasic DE25-Nano).

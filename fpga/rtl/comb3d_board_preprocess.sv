@@ -1,0 +1,588 @@
+// Capture raw rows without source backpressure, then compute spatial C2 once.
+// Six pages share capture, dropout repair and the original C2 raster. Source restart
+// discards these local pages; it never resets downstream AXI transactions.
+module comb3d_board_preprocess #(
+ parameter integer WIDTH=910,ACTIVE_START=134,ACTIVE_END=894,FIRST_LINE=40,LAST_LINE=525,DESCRIPTOR_TIMEOUT=8191
+)(
+ input wire fast_clk,clk,reset,source_restart,finish,abort_capture,
+ input wire meta_valid,meta_known,meta_parity,
+ input wire [63:0] meta_line,meta_field,input wire [8:0] meta_slot,
+ input wire in_valid,input wire signed [23:0] in_sample,
+ input wire rf_mask_q, input wire rf_shallow_q=1'b0, input wire in_good,in_known,in_parity,in_setup,
+ input wire [63:0] in_field,in_line,input wire [8:0] in_slot,input wire [9:0] in_pixel,
+ input wire desc_valid,desc_good,input wire signed [15:0] desc_phase,input wire [63:0] desc_line,
+ output wire out_valid,input wire out_ready,output wire signed [23:0] out_sample,
+ output wire out_good,out_repaired,out_shallow,out_known,out_parity,out_setup,
+ output wire [63:0] out_field,out_line,output wire [8:0] out_slot,output wire [9:0] out_pixel,
+ output wire signed [18:0] out_c2,output wire out_c2_good,
+ output wire out_desc_valid,out_desc_good,output wire signed [15:0] out_desc_phase,
+ output wire out_finish,output wire idle,output logic [31:0] dropped_lines,
+ output wire [8:0] out_luma_gain_q8
+);
+ // Register the stream for the two tag lookups within each core cycle.
+ logic q_finish, q_abort_capture, q_meta_valid, q_meta_known, q_meta_parity, q_in_valid, q_in_good, q_in_setup, q_desc_valid, q_desc_good;
+ logic [63:0] q_meta_line, q_meta_field, q_in_line, q_desc_line;
+ logic [8:0] q_meta_slot;
+ logic signed [23:0] q_in_sample;
+ logic [9:0] q_in_pixel;
+ logic signed [15:0] q_desc_phase;
+ always_ff @(posedge clk) begin
+  q_finish <= finish && !reset && !source_restart;
+  q_abort_capture <= abort_capture && !reset && !source_restart;
+  q_meta_valid <= meta_valid && !reset && !source_restart;
+  q_meta_known <= meta_known;
+  q_meta_parity <= meta_parity;
+  q_in_valid <= in_valid && !reset && !source_restart;
+  q_in_good <= in_good;
+  q_in_setup <= in_setup;
+  q_desc_valid <= desc_valid && !reset && !source_restart;
+  q_desc_good <= desc_good;
+  q_meta_line <= meta_line;
+  q_meta_field <= meta_field;
+  q_in_line <= in_line;
+  q_desc_line <= desc_line;
+  q_meta_slot <= meta_slot;
+  q_in_sample <= in_sample;
+  q_in_pixel <= in_pixel;
+  q_desc_phase <= desc_phase;
+ end
+ logic [5:0] occupied,complete,phase_good,phase_seen,meta_seen,known,locked;
+ logic [12:0] age[0:5];
+ logic signed [15:0] output_phase;logic output_phase_good;
+ logic [2:0] wp,rp,cap_page;
+ logic cap,busy,feeding,micro,flush;
+ logic [9:0] expected_x;logic [11:0] column;
+ logic [2:0] field_key[0:5];logic [8:0] slots[0:5];
+ logic [5:0] parities,setups;
+ logic signed [15:0] phases[0:5];
+ logic [5:0] later_completed;
+ wire restart=reset||source_restart;
+ function automatic logic [2:0] following(input logic [2:0] page);
+  return page==5?3'd0:page+3'd1;
+ endfunction
+ function automatic logic [2:0] preceding(input logic [2:0] page);
+  return page==0?3'd5:page-3'd1;
+ endfunction
+ wire [2:0] prev_page=preceding(rp),next_page=following(rp);
+ typedef enum logic [2:0] {WAIT_ROW,FIND_DONORS,MASK_READ,RAW_READ,APPLY_REPAIR} repair_state_t;
+ repair_state_t repair_state;
+ logic [2:0] repair_page;
+ logic [5:0] repaired,dirty;
+ logic [9:0] repair_x;
+ wire start_row=q_in_valid&&q_in_pixel==0&&!restart&&!q_abort_capture;
+ wire accept_row=start_row&&!cap&&!occupied[wp];
+ wire selected_cap=cap||accept_row;
+ wire [2:0] write_page=cap?cap_page:wp;
+ wire ordered=q_in_pixel==(accept_row?10'd0:expected_x)&&q_in_pixel<WIDTH;
+ wire write_sample=q_in_valid&&selected_cap&&ordered&&!restart&&!q_abort_capture;
+ wire rf_bad = rf_mask_q && q_in_pixel >= 129 && q_in_pixel < 893;
+ wire rf_shallow_px = rf_shallow_q && !rf_bad && q_in_pixel >= 129 && q_in_pixel < 893;
+ wire shallow_q;
+ logic [5:0] contains_picture;
+ logic [1:0] bright_count;
+ wire bright_probe = write_sample && !rf_bad && q_in_good &&
+     q_in_pixel >= 152 && q_in_pixel < 872 && q_in_pixel[2:0] == 0 &&
+     $signed(q_in_sample) > 24'sd98304;
+ always_ff @(posedge clk) begin
+     if (accept_row) begin
+         contains_picture[wp] <= 0;
+         bright_count <= 0;
+     end else if (bright_probe) begin
+         if (&bright_count) contains_picture[write_page] <= 1;
+         else bright_count <= bright_count + 1'b1;
+     end
+ end
+ wire advance=!out_valid||out_ready;
+ wire current_closed=complete[rp]&&((meta_seen[rp]&&phase_seen[rp])||age[rp]>=DESCRIPTOR_TIMEOUT||flush);
+ wire next_closed=complete[next_page]&&((meta_seen[next_page]&&phase_seen[next_page])||age[next_page]>=DESCRIPTOR_TIMEOUT||flush);
+ wire next_available=next_closed&&repaired[next_page];
+ wire no_next=!complete[next_page]&&(flush||(later_completed[rp]&&!occupied[next_page]));
+ wire scan_idle;
+ wire advance_row=!busy&&repair_state==WAIT_ROW&&scan_idle&&current_closed&&repaired[rp]&&(next_available||no_next)&&!restart;
+ wire launch=advance_row&&meta_seen[rp]&&known[rp];
+ wire skip_row=advance_row&&!(meta_seen[rp]&&known[rp]);
+ wire cache_read=busy&&feeding&&advance&&!micro&&column<WIDTH;
+ // Pack 4 consecutive horizontal pixels per 4-bit word (2048x4 = 1 single M20K instead of 4 M20Ks!).
+ logic [2:0] shallow_nib;
+ logic [1:0] shallow_col_q;
+ wire [3:0] shallow_word_q;
+ wire shallow_wr_en = write_sample && (q_in_pixel[1:0] == 2'd3 || q_in_pixel == WIDTH - 1);
+ wire [3:0] shallow_wr_data = {
+  (q_in_pixel[1:0] == 2'd3) ? rf_shallow_px : 1'b0,
+  (q_in_pixel[1:0] == 2'd2) ? rf_shallow_px : shallow_nib[2],
+  (q_in_pixel[1:0] == 2'd1) ? rf_shallow_px : shallow_nib[1],
+  (q_in_pixel[1:0] == 2'd0) ? rf_shallow_px : shallow_nib[0]
+ };
+ always_ff @(posedge clk) begin
+  if (write_sample) begin
+   if (q_in_pixel[1:0] == 2'd0) shallow_nib <= {2'b00, rf_shallow_px};
+   else if (q_in_pixel[1:0] == 2'd1) shallow_nib[1] <= rf_shallow_px;
+   else if (q_in_pixel[1:0] == 2'd2) shallow_nib[2] <= rf_shallow_px;
+  end
+  if (cache_read) shallow_col_q <= column[1:0];
+ end
+ altsyncram #(.operation_mode("DUAL_PORT"),.intended_device_family("Agilex 5"),
+  .ram_block_type("M20K"),.width_a(4),.widthad_a(11),.numwords_a(2048),
+  .width_b(4),.widthad_b(11),.numwords_b(2048),.width_byteena_a(1),
+  .address_reg_b("CLOCK0"),.outdata_reg_b("UNREGISTERED"),
+  .read_during_write_mode_mixed_ports("DONT_CARE"),.lpm_type("altsyncram")) shallow_pages(
+  .clock0(clk),.clock1(),.clocken0(1'b1),.clocken1(1'b1),.clocken2(1'b1),.clocken3(1'b1),
+  .aclr0(1'b0),.aclr1(1'b0),.address_a({write_page,q_in_pixel[9:2]}),.address_b({rp,column[9:2]}),
+  .addressstall_a(1'b0),.addressstall_b(!cache_read),.byteena_a(1'b1),.byteena_b(1'b1),
+  .data_a(shallow_wr_data),.data_b(4'd0),.wren_a(shallow_wr_en),.wren_b(1'b0),
+  .rden_a(1'b1),.rden_b(1'b1),.q_a(),.q_b(shallow_word_q),.eccstatus());
+ assign shallow_q = shallow_word_q[shallow_col_q];
+ wire [26:0] raw_q[0:5];
+ wire mask_write,mask_data;wire [9:0] mask_x;
+ tbc_pixel_mask mask_filter(.clk,.reset(restart),.write_pixel(write_sample),.x(q_in_pixel),
+   .sample(q_in_sample),.mask_write,.mask_x,.damaged(mask_data));
+ // Bit 25 holds the completed horizontal mask for x-16. One read at x+16
+ // supplies it without a second mask RAM. Bit 26 excludes a repaired donor.
+ wire [2:0] next_repair=following(repair_page),future_page=following(next_repair);
+ wire future_metadata=complete[future_page]&&(meta_seen[future_page]||age[future_page]>=DESCRIPTOR_TIMEOUT)
+   &&complete[next_repair]&&(meta_seen[next_repair]||age[next_repair]>=DESCRIPTOR_TIMEOUT);
+ wire begin_repair=!busy&&!advance_row&&repair_state==WAIT_ROW&&!restart&&complete[repair_page]&&
+   !repaired[repair_page]&&(meta_seen[repair_page]||age[repair_page]>=DESCRIPTOR_TIMEOUT||flush)&&
+   (future_metadata||flush);
+ wire needs_repair=dirty[repair_page]&&known[repair_page]&&slots[repair_page]>=21&&slots[repair_page]<=260;
+ logic [1:0] same_picture; logic [2:0] donor[0:1];logic [1:0] donor_valid;
+ logic [2:0] mask_bits;
+ // Row identity is inspected once per damaged row. One descriptor read and
+ // comparator suffice for all six pages; the results are held through the scan.
+ logic [2:0] scan_page;
+ logic [2:0] wanted_field;
+ logic wanted_parity;
+ logic [9:0] wanted_above,wanted_below;
+ wire same_identity=occupied[scan_page]&&meta_seen[scan_page]&&known[scan_page]&&
+    field_key[scan_page]==wanted_field&&parities[scan_page]==wanted_parity;
+ wire [2:0] prev_repair=preceding(repair_page);
+ always_ff @(posedge clk)begin
+  if(begin_repair&&needs_repair)begin
+   scan_page<=0;donor_valid<=0;wanted_field<=field_key[repair_page];wanted_parity<=parities[repair_page];
+   wanted_above<={1'b0,slots[repair_page]}-10'd2;wanted_below<={1'b0,slots[repair_page]}+10'd2;
+  end else if(repair_state==FIND_DONORS)begin
+   if(same_identity && slots[scan_page]>=21 && slots[scan_page]<=260)begin
+    if((scan_page==prev_repair || scan_page==preceding(prev_repair)) && slots[scan_page]==wanted_above)
+     begin donor[0]<=scan_page;same_picture[0]<=contains_picture[scan_page]==contains_picture[repair_page];donor_valid[0]<=1;end
+    if((scan_page==next_repair || scan_page==future_page) && slots[scan_page]==wanted_below)
+     begin donor[1]<=scan_page;same_picture[1]<=contains_picture[scan_page]==contains_picture[repair_page];donor_valid[1]<=1;end
+   end
+   scan_page<=scan_page+3'd1;
+  end
+ end
+ // The repair pass and the spatial comb own the read port at different
+ // times. Select three physical words once and feed both consumers.
+ wire repairing = repair_state!=WAIT_ROW;
+ wire [2:0] selected_page[0:2];
+ assign selected_page[0]=repairing?donor[0]:prev_page;
+ assign selected_page[1]=repairing?repair_page:rp;
+ assign selected_page[2]=repairing?donor[1]:next_page;
+ wire [26:0] selected_word[0:2];
+ for(genvar lane=0;lane<3;lane++)begin: read_lane
+  assign selected_word[lane]=raw_q[selected_page[lane]];
+ end
+ wire [26:0] above_raw=selected_word[0],centre_raw=selected_word[1],below_raw=selected_word[2];
+ // RF mask is registered alongside q_in_pixel by the synchronous mask RAM.
+
+ // A black border is a valid video donor for the legacy invalid-pixel
+ // path. For RF-only concealment restrict each vertical donor to the same
+ // side of any letterbox border as the center, while still allowing a single
+ // surviving same-picture vertical donor or horizontal 4*fsc donor on top/bottom
+ // active rows and letterbox edges.
+ wire rf_only = !mask_bits[0] && centre_raw[24] && centre_raw[26];
+ wire above_ok=donor_valid[0]&&!mask_bits[1]&&!above_raw[26]&&above_raw[24]&&(!rf_only||same_picture[0]);
+ wire below_ok=donor_valid[1]&&!mask_bits[2]&&!below_raw[26]&&below_raw[24]&&(!rf_only||same_picture[1]);
+ wire [24:0] fixed_sample;
+ // 4-phase (4*fsc) horizontal donor cache for multi-line scratches where both
+ // slot +/-2 vertical donors are damaged. Bounded to 8 subcarrier cycles (32 px).
+ logic [24:0] h_donor[0:3];
+ logic [3:0] h_donor_valid;
+ logic [3:0] h_donor_age[0:3];
+ wire [1:0] h_phase = repair_x[1:0];
+ wire h_ok = h_donor_valid[h_phase] && (h_donor_age[h_phase] < 4'd8);
+ wire centre_bad = mask_bits[0] || (centre_raw[26] && (above_ok || below_ok || h_ok));
+ tbc_pixel_repair pixel(.enable(1'b1),.centre(centre_raw[24:0]),.above(above_raw[24:0]),.below(below_raw[24:0]),
+   .centre_mask(centre_bad),.above_mask(1'b0),.below_mask(1'b0),
+   .above_present(above_ok),.below_present(below_ok),
+   .left(h_donor[h_phase]),.left_present(h_ok),.result(fixed_sample));
+ wire writeback=repair_state==APPLY_REPAIR&&!write_sample&&!restart&&(centre_bad||!centre_raw[24])&&(above_ok||below_ok||h_ok);
+ wire repair_read=repair_state==MASK_READ||repair_state==RAW_READ;
+ wire [9:0] read_x=repair_state==MASK_READ?repair_x+10'd16:repair_read?repair_x:column[9:0];
+ // All six pages read the same column. Each write belongs to one page.
+ // Keep the low 18 bits in a dedicated M20K and pair the two upper
+ // nine-bit slices in independently writable nine-bit lanes.
+ wire [26:0] page_data = writeback ? {1'b1,centre_raw[25],fixed_sample}
+                                   : {rf_bad,mask_write&&mask_data,q_in_good,q_in_sample};
+ wire [9:0] page_address = writeback ? repair_x : q_in_pixel;
+ wire [2:0] page_select = writeback ? repair_page : write_page;
+ wire [5:0] page_enable;
+ for(genvar p=0;p<6;p++)begin: raw_pages
+  assign page_enable[p]=(writeback||write_sample)&&page_select==p;
+  tbc_page_ram lo(
+   .clk,.wr_addr(page_address),.rd_addr(read_x),.rd_en(cache_read||repair_read),
+   .lane_en({2{page_enable[p]}}),.data(page_data[17:0]),.q(raw_q[p][17:0]));
+ end
+ for(genvar pair=0;pair<3;pair++)begin: upper_pages
+  wire [17:0] upper;
+  tbc_page_ram #(.SHARED(1)) hi(
+   .clk,.wr_addr(page_address),.rd_addr(read_x),.rd_en(cache_read||repair_read),
+   .lane_en(page_enable[2*pair+:2]),.data({2{page_data[26:18]}}),.q(upper));
+  assign raw_q[2*pair][26:18]=upper[8:0];
+  assign raw_q[2*pair+1][26:18]=upper[17:9];
+ end
+ always_ff @(posedge clk)begin
+  if(restart)begin
+   repaired<=0;dirty<=0;repair_page<=0;repair_state<=WAIT_ROW;repair_x<=0;mask_bits<=0;
+   h_donor_valid<=4'd0;for(int k=0;k<4;k++)begin h_donor[k]<=25'd0;h_donor_age[k]<=4'd0;end
+  end
+  else begin
+   if(accept_row)begin dirty[wp]<=0;repaired[wp]<=0;end
+   if((mask_write&&mask_data)||(write_sample&&q_in_pixel>=129&&q_in_pixel<893&&(rf_bad||!q_in_good)))dirty[write_page]<=1;
+   case(repair_state)
+    WAIT_ROW: if(begin_repair)begin
+     h_donor_valid<=4'd0;
+     for(int k=0;k<4;k++) h_donor_age[k]<=4'd0;
+     if(needs_repair)begin repair_x<=129;repair_state<=FIND_DONORS;end
+     else begin repaired[repair_page]<=1;repair_page<=next_repair;end
+    end
+    FIND_DONORS:if(scan_page==5)repair_state<=MASK_READ;
+    MASK_READ:repair_state<=RAW_READ;
+    RAW_READ:begin mask_bits<={below_raw[25],above_raw[25],centre_raw[25]};repair_state<=APPLY_REPAIR;end
+    APPLY_REPAIR:if(!write_sample)begin
+     if(!(centre_bad||!centre_raw[24]))begin
+      h_donor[h_phase]<=centre_raw[24:0];
+      h_donor_valid[h_phase]<=1'b1;
+      h_donor_age[h_phase]<=4'd0;
+     end else if(above_ok||below_ok)begin
+      h_donor[h_phase]<=fixed_sample;
+      h_donor_valid[h_phase]<=1'b1;
+      h_donor_age[h_phase]<=4'd0;
+     end else if(h_donor_valid[h_phase]&&h_donor_age[h_phase]<4'd8)begin
+      h_donor_age[h_phase]<=h_donor_age[h_phase]+4'd1;
+     end
+     if(repair_x==892)begin repaired[repair_page]<=1;repair_page<=next_repair;repair_state<=WAIT_ROW;end
+     else begin repair_x<=repair_x+10'd1;repair_state<=MASK_READ;end
+    end
+   endcase
+  end
+ end
+ // synthesis translate_off
+ always @(posedge clk)if(writeback&&write_sample&&write_page==repair_page)$fatal(1,"DOC page ownership");
+ // synthesis translate_on
+ function automatic logic signed [18:0] quantize(input logic signed [23:0] raw);
+  logic signed [24:0] value;value=(25'(raw)+25'sd16)>>>5;
+  return value>262143?19'sd262143:19'(value);
+ endfunction
+ function automatic logic signed [18:0] c_quantize(input logic signed [21:0] c);
+  logic signed [22:0] value;value=(23'(c)+23'sd2)>>>2;
+  if(value>262143)return 19'sd262143;
+  if(value< -262144)return -19'sd262144;
+  return 19'(value);
+ endfunction
+ function automatic logic opposite(input logic signed [15:0] a,b);
+  logic signed [15:0] d;d=b-a-16'sh8000;return d>=-1024&&d<=1024;
+ endfunction
+ logic previous_good,next_good,spatial_phase_good;
+ logic signed [18:0] history[0:2][0:3];logic [3:0] history_good[0:2];
+ logic signed [20:0] bands[0:2],left_bands[0:2];logic [2:0] bands_good,left_good;
+ logic signed [20:0] band_now[0:2];logic [2:0] good_now,band_good_now;
+ logic signed [18:0] sample_now[0:2];
+ wire [2:0] pages[0:2]='{prev_page,rp,next_page};
+ wire [2:0] page_good={next_good,1'b1,previous_good};
+ wire update=busy&&feeding&&advance&&micro;
+ logic vector_valid;logic signed [11:0] vector_x;
+ always_comb begin
+  for(int r=0;r<3;r++)begin
+   sample_now[r]=column<WIDTH&&page_good[r]?quantize(selected_word[r][23:0]):19'sd0;
+   good_now[r]=column<WIDTH&&page_good[r]&&selected_word[r][24];
+   band_now[r]=21'(history[r][1])*21'sd2-21'(history[r][3])-21'(sample_now[r]);
+   if($signed(column)-2<ACTIVE_START||$signed(column)-2>=ACTIVE_END||
+      {slots[pages[r]],parities[pages[r]]}<FIRST_LINE||{slots[pages[r]],parities[pages[r]]}>=LAST_LINE)band_now[r]=0;
+   band_good_now[r]=good_now[r]&&(&history_good[r]);
+  end
+ end
+ wire spatial_out_valid,spatial_ready;wire signed [21:0] spatial_c;wire [31:0] spatial_tag;
+ wire [31:0] tag_in={spatial_phase_good&&(&bands_good)&&(&left_good),bands_good[1],18'd0,vector_x};
+ comb3d_shared_difference spatial(.fast_clk,.clk,.reset(restart||launch),.enable(advance),
+  .in_valid(busy&&feeding&&!micro&&vector_valid&&vector_x>=0&&vector_x<WIDTH),.in_ready(spatial_ready),
+  .b(bands[1]),.p(bands[0]),.n(bands[2]),.bl(left_bands[1]),.pl(left_bands[0]),.nl(left_bands[2]),
+  .in_tag(tag_in),.out_valid(spatial_out_valid),.out_ready(advance),.out_c(spatial_c),.out_tag(spatial_tag));
+ wire [4:0] address[0:0];assign address[0]=spatial_tag[4:0];
+ wire [26:0] original[0:0];wire [20:0] fallback[0:0];
+ // Adjust only the outgoing composite. The spatial high-pass is
+ // 2*z^-2 - z^-4 - 1, hence its response to a row constant is zero.
+ // Include a guard on both sides of the active comb band. The adjustment
+ // is an exact multiple of the comb quantization step.
+ wire [2:0] level_page;
+ wire signed [9:0] level_offset;
+ tbc_line_level level(.clk,.reset(restart),.capture(write_sample),.sample_good(q_in_good),
+    .write_page,.x(q_in_pixel),.sample(q_in_sample),.launch,.output_page(rp),
+    .output_slot(slots[rp]),.output_field(field_key[rp]),.probe_page(level_page),
+    .probe_complete((level_page==prev_page ? occupied[prev_page] : complete[level_page])&&meta_seen[level_page]&&known[level_page]),
+    .probe_slot(slots[level_page]),.probe_field(field_key[level_page]),.correction(level_offset),
+    .luma_gain_q8(out_luma_gain_q8));
+ logic level_write;
+ logic [4:0] level_address;
+ logic [26:0] level_word;
+ wire signed [19:0] active_level = $signed(centre_raw[23:5]) - 20'(level_offset);
+ wire [23:0] adjusted = active_level > 262143 ? 24'h7fffff :
+     active_level < -262144 ? 24'h800000 : {active_level[18:0],centre_raw[4:0]};
+ always_ff @(posedge clk) begin
+    level_write <= update && column<WIDTH && !restart;
+    level_address <= column[4:0];
+    level_word <= {shallow_q && !centre_raw[26],centre_raw[26],centre_raw[24],column>=129 && column<901 ? adjusted : centre_raw[23:0]};
+ end
+ comb3d_ring #(.WIDTH(27)) original_delay(.clk,.write_enable(level_write),.write_address(level_address),
+  .write_data(level_word),.read_address(address),.read_data(original));
+ comb3d_ring #(.WIDTH(21)) band_delay(.clk,.write_enable(update),.write_address(5'(column-2)),
+  .write_data(band_now[1]),.read_address(address),.read_data(fallback));
+ assign out_valid=spatial_out_valid&&!restart;
+ assign out_sample=original[0][23:0];assign out_good=original[0][24];assign out_repaired=original[0][25];assign out_shallow=original[0][26];assign out_known=1'b1;
+ assign out_c2=({slots[rp],parities[rp]}<FIRST_LINE||{slots[rp],parities[rp]}>=LAST_LINE)?19'sd0:
+  c_quantize(spatial_tag[31]?spatial_c:22'($signed(fallback[0])));
+ assign out_c2_good=spatial_tag[30];assign out_pixel=spatial_tag[9:0];
+ // Single 80 MHz 16x64 MLAB + sequential tag/field scanner replacing the 240 MHz parallel CAMs:
+ //   addr 0..5:  page_line[0..5]
+ //   addr 8..15: field_val[0..7]
+ // Eliminates ~500 ALMs and the 240->80 MHz field_keys critical path; meta/desc arrive once per ~5086-cycle line.
+ typedef enum logic [2:0] {S_IDLE, S_META_LINE, S_META_FIELD, S_META_COMMIT, S_DESC_LINE, S_LAUNCH_FIELD} scan_state_t;
+ scan_state_t scan_st;
+ logic [2:0] scan_idx;
+ logic m_pend, d_pend;
+ logic [63:0] m_line, m_field, d_line;
+ logic [8:0] m_slot;
+ logic m_parity, m_known, d_good;
+ logic signed [15:0] d_phase;
+ logic [5:0] m_hit;
+ logic [7:0] field_init, referenced;
+ logic f_hit_valid;
+ logic [2:0] f_hit_key;
+ logic [63:0] out_line_r, out_field_r;
+ assign scan_idle = (scan_st == S_IDLE) && !m_pend && !d_pend && !q_meta_valid && !q_desc_valid;
+ always_comb begin
+  referenced = 8'd0;
+  for (int p = 0; p < 6; p++) referenced[field_key[p]] = 1'b1;
+  if (repair_state == FIND_DONORS) referenced[wanted_field] = 1'b1;
+  if (busy) referenced[field_key[rp]] = 1'b1;
+ end
+ function automatic logic [2:0] first_free_key(input logic [7:0] mask);
+  for (int i = 0; i < 8; i++) if (mask[i]) return 3'(i);
+  return 3'd0;
+ endfunction
+ wire [5:0] m_hit_elig;
+ for (genvar p = 0; p < 6; p++) begin: meta_elig
+  assign m_hit_elig[p] = m_hit[p] && occupied[p] && !locked[p] && (!complete[p] || age[p] < DESCRIPTOR_TIMEOUT);
+ end
+ wire [2:0] alloc_key = f_hit_valid ? f_hit_key : first_free_key(~referenced);
+ wire field_alloc_we = (scan_st == S_META_COMMIT) && !accept_row && !f_hit_valid && (|m_hit_elig) && !restart;
+ wire tag_we = (accept_row || field_alloc_we) && !restart;
+ wire [4:0] tag_wr_addr = accept_row ? {2'b00, wp} : {2'b01, alloc_key};
+ wire [63:0] tag_wr_data = accept_row ? q_in_line : m_field;
+ logic [4:0] tag_rd_addr[0:0];
+ wire [63:0] tag_q[0:0];
+ always_comb begin
+  case (scan_st)
+   S_META_LINE, S_DESC_LINE: tag_rd_addr[0] = {2'b00, scan_idx};
+   S_META_FIELD:             tag_rd_addr[0] = {2'b01, scan_idx};
+   S_LAUNCH_FIELD:           tag_rd_addr[0] = {2'b01, field_key[rp]};
+   default:                  tag_rd_addr[0] = {2'b00, rp};
+  endcase
+ end
+ comb3d_ring #(.WIDTH(64)) tag_store(
+  .clk, .write_enable(tag_we), .write_address(tag_wr_addr), .write_data(tag_wr_data),
+  .read_address(tag_rd_addr), .read_data(tag_q));
+ assign out_line = out_line_r;
+ assign out_field = out_field_r;
+ assign out_slot=slots[rp];
+ assign out_parity=parities[rp];assign out_setup=setups[rp];
+ assign out_desc_valid=out_valid&&out_ready&&out_pixel==103;
+ assign out_desc_good=output_phase_good;assign out_desc_phase=output_phase;
+ wire pages_idle=!busy&&!cap&&complete==0&&scan_idle;
+ assign idle=pages_idle&&!q_in_valid&&!in_valid;
+ assign out_finish=flush&&idle&&!q_in_valid;
+ always_ff @(posedge clk)begin
+  if(restart)begin
+   occupied<=0;complete<=0;phase_good<=0;phase_seen<=0;meta_seen<=0;known<=0;locked<=0;output_phase<=0;output_phase_good<=0;
+   for(int p=0;p<6;p++)begin age[p]<=0;field_key[p]<=0;end
+   wp<=0;rp<=0;cap_page<=0;cap<=0;
+   busy<=0;feeding<=0;micro<=0;column<=0;flush<=0;expected_x<=0;
+   later_completed<=0;dropped_lines<=0;vector_valid<=0;vector_x<=0;
+   previous_good<=0;next_good<=0;spatial_phase_good<=0;bands_good<=0;left_good<=0;
+   for(int r=0;r<3;r++)history_good[r]<=0;
+   scan_st<=S_IDLE;scan_idx<=0;m_pend<=0;d_pend<=0;m_hit<=0;field_init<=0;f_hit_valid<=0;f_hit_key<=0;
+   out_line_r<=0;out_field_r<=0;
+  end else begin
+   for(int p=0;p<6;p++)if(complete[p]&&age[p]<DESCRIPTOR_TIMEOUT)age[p]<=age[p]+13'd1;
+   if(q_meta_valid)begin
+    m_pend<=1'b1;m_line<=q_meta_line;m_field<=q_meta_field;m_slot<=q_meta_slot;m_parity<=q_meta_parity;m_known<=q_meta_known;
+   end
+   if(q_desc_valid)begin
+    d_pend<=1'b1;d_line<=q_desc_line;d_phase<=q_desc_phase;d_good<=q_desc_good;
+   end
+   if(q_abort_capture&&cap)begin cap<=0;occupied[cap_page]<=0;complete[cap_page]<=0;
+    if(dropped_lines!=32'hffffffff)dropped_lines<=dropped_lines+1;
+   end
+   if(q_finish&&!q_in_valid)begin
+    flush<=1;
+    if(cap)begin cap<=0;occupied[cap_page]<=0;complete[cap_page]<=0;
+     if(dropped_lines!=32'hffffffff)dropped_lines<=dropped_lines+1;
+    end
+   end
+   if(start_row)begin
+    flush<=0;
+    if(!accept_row)begin if(dropped_lines!=32'hffffffff)dropped_lines<=dropped_lines+1;end
+   end
+   if(accept_row)begin
+    occupied[wp]<=1;complete[wp]<=0;phase_good[wp]<=0;phases[wp]<=0;phase_seen[wp]<=0;meta_seen[wp]<=0;known[wp]<=0;locked[wp]<=0;age[wp]<=0;
+    field_key[wp]<=0;slots[wp]<=0;
+    parities[wp]<=0;setups[wp]<=q_in_setup;later_completed[wp]<=0;
+    cap<=1;cap_page<=wp;expected_x<=0;
+   end
+   if(q_in_valid&&q_in_pixel==WIDTH-1)for(int p=0;p<6;p++)
+    if(occupied[p]&&!(selected_cap&&ordered&&write_page==p))later_completed[p]<=1;
+   if(q_in_valid&&selected_cap&&!q_abort_capture)begin
+    if(!ordered)begin cap<=0;occupied[write_page]<=0;complete[write_page]<=0;
+     if(dropped_lines!=32'hffffffff)dropped_lines<=dropped_lines+1;
+    end else begin
+     expected_x<=q_in_pixel+10'd1;
+     if(q_in_pixel==WIDTH-1)begin complete[write_page]<=1;cap<=0;wp<=following(wp);end
+    end
+   end
+   // Sequential 80 MHz descriptor/field-key scanner and launch output-tag latch.
+   case (scan_st)
+    S_IDLE: begin
+     if (launch) begin
+      out_line_r <= tag_q[0];
+      scan_st <= S_LAUNCH_FIELD;
+     end else if (m_pend) begin
+      m_hit <= 6'd0;
+      scan_idx <= 3'd0;
+      scan_st <= S_META_LINE;
+     end else if (d_pend) begin
+      scan_idx <= 3'd0;
+      scan_st <= S_DESC_LINE;
+     end
+    end
+    S_LAUNCH_FIELD: begin
+     out_field_r <= tag_q[0];
+     scan_st <= S_IDLE;
+    end
+    S_META_LINE: begin
+     if ((accept_row && wp == scan_idx) ? (q_in_line == m_line) : (occupied[scan_idx] && tag_q[0] == m_line))
+      m_hit[scan_idx] <= 1'b1;
+     if (accept_row && wp != scan_idx)
+      m_hit[wp] <= (q_in_line == m_line);
+     if (scan_idx == 3'd5) begin
+      if ((|m_hit) || ((accept_row && wp == 3'd5) ? (q_in_line == m_line) : (occupied[5] && tag_q[0] == m_line)) ||
+          (accept_row && wp != 3'd5 && q_in_line == m_line)) begin
+       f_hit_valid <= 1'b0;
+       f_hit_key <= 3'd0;
+       scan_idx <= 3'd0;
+       scan_st <= S_META_FIELD;
+      end else begin
+       if (!q_meta_valid) m_pend <= 1'b0;
+       scan_st <= S_IDLE;
+      end
+     end else begin
+      scan_idx <= scan_idx + 3'd1;
+     end
+    end
+    S_META_FIELD: begin
+     if (accept_row) m_hit[wp] <= (q_in_line == m_line);
+     if (field_init[scan_idx] && tag_q[0] == m_field) begin
+      f_hit_valid <= 1'b1;
+      f_hit_key <= scan_idx;
+     end
+     if (scan_idx == 3'd7) scan_st <= S_META_COMMIT;
+     else scan_idx <= scan_idx + 3'd1;
+    end
+    S_META_COMMIT: begin
+     if (accept_row) begin
+      m_hit[wp] <= (q_in_line == m_line);
+     end else begin
+      if (!f_hit_valid && (|m_hit_elig)) field_init[alloc_key] <= 1'b1;
+      for (int p = 0; p < 6; p++) begin
+       if (m_hit_elig[p]) begin
+        field_key[p] <= alloc_key;
+        slots[p] <= m_slot;
+        parities[p] <= m_parity;
+        known[p] <= m_known && m_slot < 263;
+        meta_seen[p] <= 1'b1;
+       end
+      end
+      if (!q_meta_valid) m_pend <= 1'b0;
+      scan_st <= S_IDLE;
+     end
+    end
+    S_DESC_LINE: begin
+     if ((accept_row && wp == scan_idx) ? (q_in_line == d_line) :
+         (occupied[scan_idx] && tag_q[0] == d_line && !locked[scan_idx] && (!complete[scan_idx] || age[scan_idx] < DESCRIPTOR_TIMEOUT))) begin
+      phases[scan_idx] <= d_phase;
+      phase_good[scan_idx] <= d_good;
+      phase_seen[scan_idx] <= 1'b1;
+     end
+     if (accept_row && wp != scan_idx && q_in_line == d_line) begin
+      phases[wp] <= d_phase;
+      phase_good[wp] <= d_good;
+      phase_seen[wp] <= 1'b1;
+     end
+     if (scan_idx == 3'd5) begin
+      if (!q_desc_valid) d_pend <= 1'b0;
+      scan_st <= S_IDLE;
+     end else begin
+      scan_idx <= scan_idx + 3'd1;
+     end
+    end
+    default: scan_st <= S_IDLE;
+   endcase
+   if(skip_row)begin
+    complete[rp]<=0;occupied[prev_page]<=0;known[rp]<=0;rp<=next_page;
+    if(dropped_lines!=32'hffffffff)dropped_lines<=dropped_lines+1;
+   end
+   if(launch)begin
+    for(int p=0;p<6;p++)if(complete[p]&&(p==rp||p==prev_page||p==next_page))locked[p]<=1;
+    output_phase<=phases[rp];output_phase_good<=phase_good[rp]&&phase_seen[rp];
+    busy<=1;feeding<=1;micro<=0;column<=0;vector_valid<=0;bands_good<=0;left_good<=0;
+    previous_good<=occupied[prev_page]&&meta_seen[prev_page]&&known[prev_page]&&field_key[prev_page]==field_key[rp]&&parities[prev_page]==parities[rp]&&{1'b0,slots[prev_page]}+10'd1=={1'b0,slots[rp]};
+    next_good<=complete[next_page]&&meta_seen[next_page]&&known[next_page]&&field_key[next_page]==field_key[rp]&&parities[next_page]==parities[rp]&&{1'b0,slots[rp]}+10'd1=={1'b0,slots[next_page]};
+    spatial_phase_good<=(&{phase_seen[rp],phase_seen[prev_page],phase_seen[next_page]})&&phase_good[rp]&&phase_good[prev_page]&&phase_good[next_page]&&
+     opposite(phases[rp],phases[prev_page])&&opposite(phases[rp],phases[next_page]);
+    for(int r=0;r<3;r++)begin history_good[r]<=0;for(int j=0;j<4;j++)history[r][j]<=0;bands[r]<=0;left_bands[r]<=0;end
+   end else if(busy&&advance)begin
+    if(feeding)begin
+     micro<=!micro;
+     if(update)begin
+      column<=column+12'd1;vector_valid<=1;vector_x<=12'(column)-12'sd2;
+      if(column==WIDTH+2)feeding<=0;
+      bands_good<=band_good_now;left_good<=bands_good;
+      for(int r=0;r<3;r++)begin
+       left_bands[r]<=bands[r];bands[r]<=band_now[r];
+       for(int j=3;j>0;j--)history[r][j]<=history[r][j-1];history[r][0]<=sample_now[r];
+       history_good[r]<={history_good[r][2:0],good_now[r]};
+      end
+     end
+    end
+    if(out_valid&&out_ready&&out_pixel==WIDTH-1)begin
+     busy<=0;feeding<=0;complete[rp]<=0;occupied[prev_page]<=0;rp<=next_page;
+    end
+   end
+   if(flush&&pages_idle&&!start_row)occupied<=0;
+  end
+ end
+endmodule
+
+module tbc_page_ram #(parameter bit SHARED=0)(
+ input wire clk, rd_en, input wire [9:0] wr_addr,rd_addr,
+ input wire [1:0] lane_en,input wire [17:0] data,output wire [17:0] q
+);
+ altsyncram #(.operation_mode("DUAL_PORT"),.intended_device_family("Agilex 5"),
+  .ram_block_type("M20K"),.width_a(18),.widthad_a(10),.numwords_a(1024),
+  .width_b(18),.widthad_b(10),.numwords_b(1024),.width_byteena_a(2),.byte_size(9),
+  .address_reg_b("CLOCK0"),.outdata_reg_b("UNREGISTERED"),
+  .read_during_write_mode_mixed_ports(SHARED?"OLD_DATA":"DONT_CARE"),.lpm_type("altsyncram")) ram(
+  .clock0(clk),.clock1(),.clocken0(1'b1),.clocken1(1'b1),.clocken2(1'b1),.clocken3(1'b1),
+  .aclr0(1'b0),.aclr1(1'b0),.address_a(wr_addr),.address_b(rd_addr),
+  .addressstall_a(1'b0),.addressstall_b(!rd_en),.byteena_a(lane_en),.byteena_b(1'b1),
+  .data_a(data),.data_b(18'b0),.wren_a(|lane_en),.wren_b(1'b0),
+  .rden_a(1'b1),.rden_b(1'b1),.q_a(),.q_b(q),.eccstatus());
+endmodule

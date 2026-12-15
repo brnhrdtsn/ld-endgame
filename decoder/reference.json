@@ -1,0 +1,40 @@
+{
+  "repository": "https://github.com/happycube/ld-decode",
+  "commit": "200b05d3ebff463002003be3d0dc0e8d1106abb3",
+  "file": "lddecode/core.py",
+  "sha256": "576f7784855da7ea31b886866a9d0c80f5f2feaffc7a7c6c622287f95e7dfe46",
+  "use": "Frequency-to-IRE, line timing, deemphasis and RF filter parameters; no upstream implementation copied or executed",
+  "ntsc_rf_filter_reference": {
+    "highpass_hz": 3700000,
+    "highpass_butterworth_order": 2,
+    "lowpass_hz": 13800000,
+    "lowpass_butterworth_order": 3,
+    "audio_bandstop_butterworth_order": 2,
+    "audio_bandstop_halfwidth_hz": 200000,
+    "audio_carrier_hz_expressions": ["146.25 * 15750000 / 1001", "178.75 * 15750000 / 1001"],
+    "comparison_scope": "Reconstructed RF section only; excludes upstream MTF, Hilbert and downstream processing"
+  },
+  "deemphasis_reference": {
+    "file": "lddecode/utils.py",
+    "sha256": "76fe48e2cda2fd83f822cd10a2be32215d19d971aaaa441ec38b4c394e65ad0f",
+    "function": "emphasis_iir",
+    "NTSC_time_constants_seconds": [1.2e-7, 3.2e-7],
+    "PAL_time_constants_seconds": [1e-7, 4e-7],
+    "convention": "Unity DC gain; separately prewarped zero and pole; bilinear transform"
+  },
+  "NTSC": {"zero_ire_hz": 8100000, "hz_per_ire_expression": "1700000 / 140"},
+  "PAL": {"zero_ire_hz": 7100000, "hz_per_ire_expression": "800000 / 100"},
+  "ntsc_field_sync": {
+    "reference": "ITU-R BT.470-6 (1998), Tables 1-1/1-2 and Figure 2-2",
+    "url": "https://www.itu.int/dms_pubrec/itu-r/rec/bt/R-REC-BT.470-6-199811-S!!PDF-E.pdf",
+    "line_period_seconds_expression": "1001 / 15750000",
+    "field_period_lines": 262.5,
+    "pre_equalizing_pulses": 6,
+    "broad_pulses": 6,
+    "post_equalizing_pulses": 6,
+    "horizontal_pulse_us": 4.7,
+    "equalizing_pulse_us": 2.3,
+    "broad_pulse_us": 27.1,
+    "field_timestamp_convention": "First pre-equalizing edge OE1/OE2; field-two line numbering begins one half-line after OE2"
+  }
+}
