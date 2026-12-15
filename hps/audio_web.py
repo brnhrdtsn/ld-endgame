@@ -266,7 +266,36 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <dt>AC-3 audio</dt><dd id="ac3">Unknown</dd>
 <dt>DTS audio</dt><dd id="dts">Unknown</dd></dl></details></section>
 <section><h2>HPS CPU usage</h2><div id="cpu-grid">Waiting for a reading</div></section>
-<section><h2>Audio settings</h2><form id="form"><label for="preference">Preferred audio source</label>
+<div class="side"><section id="osd-section" hidden><h2>On-screen display</h2>
+<label class="check"><input type="checkbox" id="video-osd" disabled>Show HDMI status overlay</label>
+<p id="osd-status" class="feedback" role="status"></p></section>
+<section id="dnr-section" hidden><h2>Picture cleanup</h2>
+<div class="setting"><label for="dnr-y">Shadow bilateral (Y)</label>
+<select id="dnr-y" disabled><option value="0">Off</option><option value="1">Low</option>
+<option value="2">Medium</option><option value="3">High</option></select></div>
+<div class="setting"><label for="dnr-c">Chroma NR (C-NR)</label>
+<select id="dnr-c" disabled><option value="0">Off</option><option value="1">Low</option>
+<option value="2">Medium</option><option value="3">High</option></select></div>
+<div class="setting" id="cti-setting" hidden><label for="dnr-cti">Chroma Edge (CTI)</label>
+<select id="dnr-cti" disabled><option value="0">Off</option><option value="1">Low</option>
+<option value="2">Medium</option><option value="3">High</option></select>
+<p id="cti-status" class="feedback" role="status"></p></div>
+<div class="setting"><label for="dnr-dehalo">De-Halo (edge ringing)</label>
+<select id="dnr-dehalo" disabled><option value="0">Off</option><option value="1">Low</option>
+<option value="2">Medium</option><option value="3">High</option></select></div>
+<div class="setting"><label for="dnr-rf-mtf">RF MTF profile</label>
+<select id="dnr-rf-mtf" disabled><option value="0">Balanced (Default)</option><option value="1">Outer CLV</option></select></div>
+<div class="setting"><label for="dnr-ire0">Black level (NTSC setup)</label>
+<select id="dnr-ire0" disabled><option value="0">7.5 IRE (US NTSC, Default)</option><option value="1">0 IRE (Japan NTSC-J)</option></select></div>
+<p id="dnr-status" class="feedback" role="status"></p></section>
+<section id="correction-section" hidden><h2>RF picture correction</h2>
+<label class="check"><input type="checkbox" id="rf-correction" disabled>Reduce edge halos</label>
+<p id="correction-status" class="feedback" role="status"></p></section>
+<section id="video-section" hidden><h2>HDMI output</h2>
+<label for="video-rate">Frame rate</label><select id="video-rate">
+<option value="0">23.976p · Film IVTC</option><option value="1">59.94p · Field rate</option></select>
+<p id="video-status" class="feedback" role="status"></p></section></div>
+<div class="side"><section><h2>Audio settings</h2><form id="form"><label for="preference">Preferred audio source</label>
 <div class="control"><select id="preference" disabled><option value="auto">Auto (AC-3 / DTS / Digital / Analog)</option><option value="digital">Digital (auto DTS/Analog)</option><option value="analog">Analog</option><option value="ac3">AC-3 (Dolby Digital)</option><option value="dts">DTS (5.1 Digital)</option></select>
 <button id="save" disabled>Save source</button></div>
 <p class="hint">Applies during live ADC playback or when the next RF replay starts.</p>
@@ -292,41 +321,12 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <option value="medium">Medium sinc (32 taps)</option><option value="cubic">Cubic</option></select>
 <p id="analog-resampler-status" class="feedback" role="status"></p></div>
 <p class="hint">Resamplers save automatically. Changing the active live ADC resampler restarts that decoder.</p></section>
-<div class="side"><section id="ethadc-section" hidden><h2>ETHADC stream</h2>
+<section id="ethadc-section" hidden><h2>ETHADC stream</h2>
 <form id="ethadc-form"><label class="check"><input type="checkbox" id="ethadc-enable">Enable live RF streaming</label>
 <label for="ethadc-ip">Receiver IPv4 address</label>
 <div class="control"><input id="ethadc-ip" type="text" spellcheck="false" autocomplete="off" placeholder="192.168.1.100">
 <button id="ethadc-save" disabled>Apply</button></div></form>
-<p id="ethadc-status" class="feedback" role="status"></p><p class="hint">Live ADC RF uses UDP port 5000.</p></section>
-<section id="osd-section" hidden><h2>On-screen display</h2>
-<label class="check"><input type="checkbox" id="video-osd" disabled>Show HDMI status overlay</label>
-<p id="osd-status" class="feedback" role="status"></p></section>
-<section id="correction-section" hidden><h2>RF picture correction</h2>
-<label class="check"><input type="checkbox" id="rf-correction" disabled>Reduce edge halos</label>
-<p id="correction-status" class="feedback" role="status"></p></section>
-<section id="dnr-section" hidden><h2>Picture cleanup</h2>
-<div class="setting"><label for="dnr-y">Shadow bilateral (Y)</label>
-<select id="dnr-y" disabled><option value="0">Off</option><option value="1">Low</option>
-<option value="2">Medium</option><option value="3">High</option></select></div>
-<div class="setting"><label for="dnr-c">Chroma NR (C-NR)</label>
-<select id="dnr-c" disabled><option value="0">Off</option><option value="1">Low</option>
-<option value="2">Medium</option><option value="3">High</option></select></div>
-<div class="setting" id="cti-setting" hidden><label for="dnr-cti">Chroma Edge (CTI)</label>
-<select id="dnr-cti" disabled><option value="0">Off</option><option value="1">Low</option>
-<option value="2">Medium</option><option value="3">High</option></select>
-<p id="cti-status" class="feedback" role="status"></p></div>
-<div class="setting"><label for="dnr-dehalo">De-Halo (edge ringing)</label>
-<select id="dnr-dehalo" disabled><option value="0">Off</option><option value="1">Low</option>
-<option value="2">Medium</option><option value="3">High</option></select></div>
-<div class="setting"><label for="dnr-rf-mtf">RF MTF profile</label>
-<select id="dnr-rf-mtf" disabled><option value="0">Balanced (Default)</option><option value="1">Outer CLV</option></select></div>
-<div class="setting"><label for="dnr-ire0">Black level (NTSC setup)</label>
-<select id="dnr-ire0" disabled><option value="0">7.5 IRE (US NTSC, Default)</option><option value="1">0 IRE (Japan NTSC-J)</option></select></div>
-<p id="dnr-status" class="feedback" role="status"></p></section>
-<section id="video-section" hidden><h2>HDMI output</h2>
-<label for="video-rate">Frame rate</label><select id="video-rate">
-<option value="0">23.976p · Film IVTC</option><option value="1">59.94p · Field rate</option></select>
-<p id="video-status" class="feedback" role="status"></p></section></div></div></main>
+<p id="ethadc-status" class="feedback" role="status"></p><p class="hint">Live ADC RF uses UDP port 5000.</p></section></div></div></main>
 <script src="/app.js"></script></html>"""
 JS = """let token, sourceDirty=false, savingSource=false, refreshVersion=0;
 const el=id=>document.getElementById(id);

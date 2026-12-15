@@ -699,6 +699,8 @@ class WebTests(unittest.TestCase):
         js = self.request("GET", "/app.js")[1]
         self.assertIn(b"video-osd", page)
         self.assertIn(b"On-screen display", page)
+        self.assertLess(page.index(b"On-screen display"), page.index(b"Picture cleanup"))
+        self.assertLess(page.index(b"Picture cleanup"), page.index(b"Audio settings"))
         self.assertIn(b"/api/video-osd", js)
 
 if __name__ == "__main__": unittest.main()
