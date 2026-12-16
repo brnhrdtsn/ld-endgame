@@ -38,19 +38,19 @@ Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-
 
 ---
 
-## Verified FPGA Fit & Signoff (2026-12-15)
+## Verified FPGA Fit & Signoff (2026-12-16)
 
 Canonical project: [`fpga/audio_video_board.qpf`](fpga/audio_video_board.qpf) (Quartus Prime Pro **26.1.1**, 100% relative paths, zero redistributed Intel/Altera generated RTL — see [`fpga/README.md`](fpga/README.md)).
 
 | Metric | Measured | Device Limit | Status |
 |---|---|---|---|
-| ALMs | 42,916 | 46,800 (92%, 3,884 free) | PASS |
-| LABs | 4,661 | 4,680 | PASS |
+| ALMs | 43,116 | 46,800 (92%, 3,684 free) | PASS |
+| LABs | 4,627 | 4,680 | PASS |
 | M20K RAM blocks | 335 | 358 (94%, 23 free) | PASS |
 | Physical DSP Blocks Needed | 122 | 188 (65%, 66 free) | PASS |
 | IOPLLs | 7 | 11 (5/5 HVIO) | PASS |
-| Worst setup slack (`240 / 80 / 155 / 74.17 / 100 MHz`) | `+0.007 / +0.324 / +1.111 / +2.792 / +2.377 ns` | `≥ 0.000 ns` (`0.000 ns` TNS) | PASS |
-| High-severity CDC/Timing DRC (`signoff.tcl`) | `0 / 34` High rules failing, `0` unconstrained paths | `0` | PASS |
+| Worst setup slack (`240 / 80 / 155 / 74.17 / 100 MHz`) | `+0.093 / +0.390 / +1.519 / +2.194 / +2.185 ns` | `≥ 0.000 ns` (`0.000 ns` TNS) | PASS |
+| Post-fit timing & CDC signoff (`signoff.tcl`) | `0` STA violations, `0` unconstrained paths, `0` async CDC High DRC | PASS | PASS |
 | Standalone QSPI cold boot (`MSEL=001` AS Fast) | `0xC0000089`, `fpga0=operating`, 4/4 services active | Zero errors | VERIFIED |
 
 ---

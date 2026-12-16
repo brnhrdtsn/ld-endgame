@@ -36,6 +36,8 @@ module tb_pq_pack9;
  wire [84:0] ln_odec;
  wire [23:0] ln_odp, ln_odn;
  wire [31:0] ln_elapsed;
+ wire signed [6:0] ln_ohd;
+ wire signed [4:0] ln_oynr = ln_odec[84:80];
  logic [19:0] ln_row_data[0:16];
  logic [19:0] ln_cached_c2[0:6];
  logic [16:0] ln_row_valid, ln_row_phase_good;
@@ -54,12 +56,14 @@ module tb_pq_pack9;
   .out_valid(ln_ovalid), .out_ready(1'b1), .out_y(ln_oy), .out_c(ln_oc),
   .out_good(ln_ogood), .out_pixel(ln_opixel), .done(ln_done), .fault(ln_fault),
   .out_decision(ln_odec), .out_difference_previous(ln_odp), .out_difference_next(ln_odn),
-  .out_scene_region(ln_scene_reg), .elapsed_clocks(ln_elapsed)
+  .out_scene_region(ln_scene_reg), .out_hd_delta(ln_ohd),
+  .elapsed_clocks(ln_elapsed)
  );
 
  logic signed [18:0] mem_cur[0:909], mem_up[0:909], mem_dn[0:909], mem_prev[0:909], mem_next[0:909];
  logic signed [18:0] mem_c2_cur[0:909], mem_c2_p[0:909], mem_c2_n[0:909];
  logic mem_sh[0:909];
+ logic opp_tracks_pn = 1'b0;
  logic [9:0] rd_x_q = 10'd0;
 
  always_ff @(posedge clk) begin
@@ -81,6 +85,28 @@ module tb_pq_pack9;
   ln_row_data[15] = {1'b1, mem_next[rd_x_q]};
   ln_row_phase[12] = 16'sh8000;
   ln_row_phase[15] = 16'sh8000;
+  if (opp_tracks_pn) begin
+   ln_row_data[5]  = {1'b1, mem_prev[rd_x_q]};
+   ln_row_data[6]  = {1'b1, mem_prev[rd_x_q]};
+   ln_row_data[7]  = {1'b1, mem_prev[rd_x_q]};
+   ln_row_data[8]  = {1'b1, mem_next[rd_x_q]};
+   ln_row_data[9]  = {1'b1, mem_next[rd_x_q]};
+   ln_row_data[10] = {1'b1, mem_next[rd_x_q]};
+   ln_row_phase[5]  = 16'sh8000;
+   ln_row_phase[6]  = 16'sh8000;
+   ln_row_phase[7]  = 16'sh8000;
+   ln_row_phase[8]  = 16'sh8000;
+   ln_row_phase[9]  = 16'sh8000;
+   ln_row_phase[10] = 16'sh8000;
+   ln_row_data[11] = {1'b1, mem_up[rd_x_q]};
+   ln_row_data[13] = {1'b1, mem_prev[rd_x_q]};
+   ln_row_data[14] = {1'b1, mem_next[rd_x_q]};
+   ln_row_data[16] = {1'b1, mem_next[rd_x_q]};
+   ln_cached_c2[1] = {1'b1, mem_c2_p[rd_x_q]};
+   ln_cached_c2[2] = {1'b1, mem_c2_p[rd_x_q]};
+   ln_cached_c2[3] = {1'b1, mem_c2_p[rd_x_q]};
+   ln_cached_c2[4] = {1'b1, mem_c2_n[rd_x_q]};
+  end
   for (int s = 0; s < 7; s++) ln_cached_c2[s] = {1'b1, mem_c2_cur[rd_x_q]};
   ln_cached_c2[5] = {1'b1, mem_c2_p[rd_x_q]};
   ln_cached_c2[6] = {1'b1, mem_c2_n[rd_x_q]};
@@ -373,6 +399,86 @@ module tb_pq_pack9;
    $display("  [OK] Test 6: fast-pan bright wall (y412=%0d), occluded spot (y610=%0d) & dark-on-bright (y712=%0d) 100%% preserved (0 black/white dashes)",
             y_412, y_610, y_712);
   end
+
+  // ---- TEST 7: V7_C3 asymmetric temporal Y-NR on 1-sided moving horizontal edge ----
+  //   Case 7A (x=240..360): 1-sided moving edge (t+2 shifted -20 IRE -> symmetric 3D & 5-field Y-NR off)
+  //     with anti-correlated ~2.4 MHz (period-6) +/-2 IRE crosstalk wave between t and t-2.
+  //     Asymmetric Y-NR MUST cancel >40% of the wave via out_hd_delta while keeping out_ynr_delta==0.
+  //   Case 7B (x=500..600): Scene cut (t-2=+50 IRE, t=30 IRE + wave, t+2=10 IRE).
+  //     Asymmetric Y-NR MUST stay 0 (out_hd_delta==0, zero ghosting across cuts).
+  //   Case 7C (x=680..760): Static scene (t-2 == t == t+2 = 30 IRE).
+  //     Asymmetric Y-NR MUST stay 0 (out_hd_delta==0, symmetric 3D/Y-NR untouched).
+  opp_tracks_pn = 1'b1;
+  for (i = 0; i < 910; i++) begin
+   // Smooth ~2.4 MHz (period-6) +/-2.0 IRE sine-like crosstalk wave (Q7)
+   automatic int p6 = i % 6;
+   automatic int wv = (p6 == 1 || p6 == 2) ? 256 : (p6 == 4 || p6 == 5) ? -256 : 0;
+   // Realistic 10 IRE NTSC blue-wall subcarrier (4fsc: +1, 0, -1, 0; inverted on up/dn/t-2/t+2)
+   automatic int ch = ((i % 4) == 0) ? 1280 : ((i % 4) == 2) ? -1280 : 0;
+   if (i >= 200 && i <= 400) begin
+    mem_cur[i]    = 19'(3840 + wv + ch); // 30 IRE wall + wave + chroma
+    mem_up[i]     = 19'(2560 - ch);      // 20 IRE horizontal pipe immediately above
+    mem_dn[i]     = 19'(3840 + wv - ch); // 30 IRE wall below (2D 1-sided dn wins -> used1s=0)
+    mem_prev[i]   = 19'(3904 - wv - ch); // anti-correlated t-2 wave (+0.5 IRE drift), matching chroma
+    mem_next[i]   = 19'(1280 - ch);      // 10 IRE moved object in t+2 (symmetric 3D/Y-NR off)
+    mem_c2_cur[i] = 19'(ch);
+    mem_c2_p[i]   = 19'(-ch);
+    mem_c2_n[i]   = 19'(-ch);
+   end else if (i >= 460 && i <= 640) begin
+    mem_cur[i]    = 19'(3840 + ch);      // 30 IRE flat scene cut
+    mem_up[i]     = 19'(3840 - ch);
+    mem_dn[i]     = 19'(3840 - ch);
+    mem_prev[i]   = 19'(6400 - ch);      // 50 IRE (+20 IRE cut)
+    mem_next[i]   = 19'(1280 - ch);      // 10 IRE (-20 IRE cut)
+    mem_c2_cur[i] = 19'(ch);
+    mem_c2_p[i]   = 19'(-ch);
+    mem_c2_n[i]   = 19'(-ch);
+   end else begin
+    mem_cur[i]    = 19'(3840 + ch);      // 30 IRE static + chroma
+    mem_up[i]     = 19'(3840 - ch);
+    mem_dn[i]     = 19'(3840 - ch);
+    mem_prev[i]   = 19'(3840 - ch);
+    mem_next[i]   = 19'(3840 - ch);
+    mem_c2_cur[i] = 19'(ch);
+    mem_c2_p[i]   = 19'(-ch);
+    mem_c2_n[i]   = 19'(-ch);
+   end
+   mem_sh[i]     = 1'b0;
+  end
+  @(posedge clk); ln_start <= 1'b1;
+  @(posedge clk); ln_start <= 1'b0;
+  begin
+   automatic longint raw_abs = 0, res_abs = 0;
+   automatic int bad_7a_ynr = 0, bad_7b = 0, bad_7c = 0;
+   while (!ln_done) begin
+    @(posedge clk);
+    if (ln_ovalid) begin
+     // out_hd_delta is Q2 (1 LSB = 1/4 IRE = 32 Q7, <<<10 in Q12) subtracted from y2d in comb3d_scene_blend
+     if (ln_opixel >= 10'd240 && ln_opixel <= 10'd360) begin
+      automatic int p6 = int'(ln_opixel) % 6;
+      automatic int wv = (p6 == 1 || p6 == 2) ? 256 : (p6 == 4 || p6 == 5) ? -256 : 0;
+      automatic int corr = wv - (int'(ln_ohd) * 32);
+      raw_abs += (wv < 0) ? -wv : wv;
+      res_abs += (corr < 0) ? -corr : corr;
+      if (ln_oynr != 5'sd0) bad_7a_ynr++;
+     end
+     if (ln_opixel >= 10'd500 && ln_opixel <= 10'd600) begin
+      if (ln_ohd != 7'sd0) bad_7b++;
+     end
+     if (ln_opixel >= 10'd680 && ln_opixel <= 10'd760) begin
+      if (ln_ohd != 7'sd0) bad_7c++;
+     end
+    end
+   end
+   if (ln_fault || (res_abs * 100) >= (raw_abs * 60) || bad_7a_ynr != 0 || bad_7b != 0 || bad_7c != 0) begin
+    $display("FAIL Test 7 V7_C3 asym Y-NR: raw_abs=%0d res_abs=%0d bad_7a_ynr=%0d bad_7b=%0d bad_7c=%0d",
+             raw_abs, res_abs, bad_7a_ynr, bad_7b, bad_7c);
+    $fatal(1);
+   end
+   $display("  [OK] Test 7: V7_C3 asym Y-NR wave abs %0d -> %0d (-%0d%%), scene-cut=0, static=0",
+            raw_abs, res_abs, (raw_abs - res_abs) * 100 / raw_abs);
+  end
+  opp_tracks_pn = 1'b0;
 
   $display("PASS ALL PQ PACK 9 CHECKS");
   $finish;
