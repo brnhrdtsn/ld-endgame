@@ -48,6 +48,8 @@ Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-
 
 All **`ld-endgame`** frames below are live 720p59.94 HDMI captures from the DE25-Nano FPGA, frame-matched and pixel-aligned against **`ld-decode`** (`ntsc3d` + dropout correction, NR off), **`museld`** (`--nr off` and `--nr low`), and (where captured from the same player) the **LaserDisc player's composite output**. Both **raw (`DNR Off`)** and **DNR-enabled** outputs are shown side by side for apples-to-apples comparison.
 
+> **Capture note:** The DE25-Nano outputs standard CEA-861 limited-range (`16–235`) HDMI video. The USB HDMI capture card + OBS pipeline used for these screenshots maps pure FPGA black (`16, 16, 16`) to approximately `(6, 6, 6)` instead of `(0, 0, 0)`, giving the `ld-endgame` captures a slight `+6` black-level floor compared to `ld-decode` and `museld` (which render full-range `0–255` directly in software). On an HDMI TV, `16` renders as true black.
+
 ### LightYears Reference Patterns (SMPTE Color Bars, Multiburst & Crosshatch — All NR Off)
 *Pure raw decoder comparison (`DNR Off` on all three decoders): live `ld-endgame` delivers clean SMPTE bar transitions with zero dot crawl, resolves the 4.2 MHz multiburst packet cleanly with minimal cross-color rainbowing, and holds `0.0044 px` RMS vertical line straightness on the crosshatch pattern (archival `.ldf` RF capture; no composite output).*
 
