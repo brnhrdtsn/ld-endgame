@@ -36,6 +36,12 @@ Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-
 - **Standalone Appliance UX:** Cold-boots directly from onboard QSPI flash + microSD (`SW5`: `OFF / ON / ON`) with no PC attached. Unified HDMI text OSD (`fpga/rtl/video_text_osd.sv`) displays top-right **`ld-endgame`** + amber **`Booting...`** during startup, transitioning automatically to the live cyan **`<ip>:8080`** web address once ready, plus a web-toggleable live status overlay (CAV frame / CLV timecode, chapter, side, CX, IVTC/BWDIF mode & fallbacks, audio track, DNR/CTI).
 - **Browser Control Dashboard (`hps/audio_web.py`):** Audio source preference, resampler quality, AC-3/DTS output mode, CX expander, Y/C DNR, de-halo, CTI, RF MTF, 0 IRE setup, live Philips VBI readout, IVTC/BWDIF fallback counter + reset, HDMI OSD toggle, and ETHADC UDP streaming.
 
+### Mobile Web Dashboard (`http://<device-ip>:8080`)
+
+<p align="center">
+  <img src="docs/images/web-dashboard-mobile.png" alt="ld-endgame mobile web dashboard showing Playback Status, HPS CPU usage, HDMI OSD toggle, Picture Cleanup, Audio Settings, and ETHADC streaming" width="840">
+</p>
+
 ---
 
 ## Verified FPGA Fit & Signoff (2026-12-16)

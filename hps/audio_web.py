@@ -228,7 +228,7 @@ body{background:var(--bg);color:var(--text);font:1rem/1.5 "Segoe UI",Roboto,syst
 main{max-width:68rem;margin:auto;padding:clamp(1rem,4vw,3rem)}
 h1{font-size:clamp(2rem,6vw,3.25rem);letter-spacing:-.045em;line-height:1.05;margin:0 0 1.5rem}
 h2{font-size:1.25rem;line-height:1.25;margin:0 0 1rem}
-.layout,.side{display:grid;gap:1rem;align-items:start}
+.layout,.side{display:grid;grid-template-columns:minmax(0,1fr);gap:1rem;align-items:start}
 section{min-width:0;padding:clamp(1rem,2.5vw,1.5rem);background:var(--panel);border:1px solid var(--line);border-radius:12px}
 #playback{border-top:3px solid var(--accent)}
 dl,p{margin:0}dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:.4rem 1rem}
