@@ -321,13 +321,14 @@ module tb_pq_pack6;
         ld = $signed(cap_dec[400][84:80]);
         run_blend(cap_dec[400], 1'b1, 4'd8, by, bc);
         run_blend(cap_dec[400], 1'b0, 4'd0, by_cut, bc_cut);
-        // Raw t+/-2 pulls 19.50 -> 17.75 IRE first; then #2++ 5-field Y-NR pulls 17.75 -> 16.50 IRE (ld = -5 Q2 = -1.25 IRE)!
-        // Scene-cut (gain=0) zeroes luma_delta cleanly -> by_cut == 17.75 IRE (exact +1.25 IRE above by).
-        if (ld > -5'sd4 || by > 17.0 || by < 15.8 || by_cut < 17.6 || by_cut > 17.9) begin
-            $display("FAIL 2A #2++ dark shadow 5-field Y-NR: ld=%0d Q2, by=%.2f (exp ~16.50), by_cut=%.2f (exp 17.75)", ld, by, by_cut);
+        // 2-sided 3D (partial alpha) + #2++ 5-field Y-NR (ld = -5 Q2 = -1.25 IRE) pull 19.50 -> ~17.70 IRE;
+        // Scene-cut (gain=0) cleanly zeroes BOTH temporal blend & luma_delta (and tight 1-sided k=6/7 refuses
+        // the 3.5 IRE luma mismatch!) -> by_cut == 19.50 IRE (zero temporal ghost on scene cut).
+        if (ld > -5'sd4 || by > 18.0 || by < 15.8 || by_cut < 19.35 || by_cut > 19.65 || (by_cut - by) < 1.5) begin
+            $display("FAIL 2A #2++ dark shadow 5-field Y-NR: ld=%0d Q2, by=%.2f (exp ~17.70), by_cut=%.2f (exp 19.50)", ld, by, by_cut);
             errors++;
         end else begin
-            $display("PASS 2A #2++ dark shadow 5-field Y-NR: ld=%0d Q2 (%.2f IRE), out_y 19.50 -> %.2f IRE (cut=%.2f, luma_delta zeroed)",
+            $display("PASS 2A #2++ dark shadow 5-field Y-NR: ld=%0d Q2 (%.2f IRE), out_y 19.50 -> %.2f IRE (cut=%.2f, zero scene-cut ghost)",
                      ld, $itor(ld)/4.0, by, by_cut);
         end
 

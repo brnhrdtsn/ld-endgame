@@ -6,6 +6,8 @@ module rf_dropout_mask (
     input wire [63:0] rf_index, pixel_index,
     input wire [17:0] power_sample,
     input wire signed [23:0] rf_sample = 24'sd0,
+    input wire fm_rep_valid = 1'b0,
+    input wire [4:0] fm_rep_group = 5'd0,
     output wire pixel_mask,
     output wire pixel_shallow
 );
@@ -126,24 +128,36 @@ module rf_dropout_mask (
     logic retained;
     logic [60:0] newest;
     logic [12:0] count;
-    wire [1:0] store_bits = {marked[15] || (|padding[3:0]), (|shallow_pipe[18:16])};
+    logic [31:0] fm_rep_grp;
+    wire fm_rep_hit = fm_rep_grp[store_group[4:0]] || (fm_rep_valid && (fm_rep_group == store_group[4:0]));
+    wire [1:0] store_bits = {marked[15] || (|padding[3:0]) || fm_rep_hit, (|shallow_pipe[18:16])};
     wire [60:0] age = newest - pixel_index[63:3];
     // Checking the full index prevents aliases on a new stream or wrap.
     always_ff @(posedge clk) begin
         if (reset || (valid && !sequential)) begin
             count <= 0;
             even_valid <= 1'b0;
-        end else if (store) begin
-            if (!store_group[0]) begin
-                even_pair <= store_bits;
-                even_group <= store_group;
-                even_valid <= 1'b1;
-            end else begin
-                masks[store_group[11:1]] <= {store_bits, even_pair};
-                even_valid <= 1'b0;
+            fm_rep_grp <= 32'd0;
+        end else begin
+            if (store) begin
+                fm_rep_grp[store_group[4:0]] <= 1'b0;
+                if (!store_group[0]) begin
+                    even_pair <= store_bits;
+                    even_group <= store_group;
+                    even_valid <= 1'b1;
+                end else begin
+                    masks[store_group[11:1]] <= {store_bits, even_pair};
+                    even_valid <= 1'b0;
+                end
+                newest <= store_group;
+                if (count < 4096) count <= count + 1'b1;
             end
-            newest <= store_group;
-            if (count < 4096) count <= count + 1'b1;
+            if (fm_rep_valid) begin
+                if (!store || fm_rep_group != store_group[4:0])
+                    fm_rep_grp[fm_rep_group] <= 1'b1;
+                if (!store || (fm_rep_group + 5'd1) != store_group[4:0])
+                    fm_rep_grp[fm_rep_group + 5'd1] <= 1'b1;
+            end
         end
         word_q <= masks[pixel_index[14:4]];
         px_odd_q <= pixel_index[3];

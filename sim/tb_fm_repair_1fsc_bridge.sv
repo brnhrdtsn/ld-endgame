@@ -266,6 +266,40 @@ module tb_fm_repair_1fsc_bridge;
         $display("PASS T4B: 3-sample -12 dB RF blackout caught & repaired (max_err=%.2f IRE)", max_err);
 
         // ---------------------------------------------------------------------
+        // Test 4C: Peak-white pre-emphasis overshoot (180 IRE @ 14.5% OTF power)
+        // + single-sample 3% power dip MUST NOT false-trigger, while genuine 5%
+        // dropout on white text IS still caught!
+        // ---------------------------------------------------------------------
+        do_reset(1'b0);
+        for (n = 0; n < 900; n = n + 1) begin
+            if (n >= 360 && n < 370) begin
+                // Thin peak-white stroke with strong pre-emphasis (180 IRE, 14.5% power)
+                smp_v = 24'sd180 * 24'sd4096;
+                pwr_v = 18'd580; // 14.5% of 4000
+            end else if (n == 440) begin
+                // Single-sample 3% RF dip while p_smooth8 remains high
+                smp_v = 24'sd150 * 24'sd4096;
+                pwr_v = 18'd120; // 3.0% of 4000
+            end else if (n >= 520 && n < 532) begin
+                // Real 12-sample 5% deep dropout during white text
+                smp_v = 24'sd140 * 24'sd4096;
+                pwr_v = 18'd200; // 5.0% of 4000
+            end else begin
+                smp_v = 24'sd8 * 24'sd4096;
+                pwr_v = 18'd4000;
+            end
+            send_sample(64'(n), smp_v, pwr_v, 1'b1, 1'b1, 1'b1);
+        end
+        drain_all();
+        for (n = 0; n < 500; n = n + 1) begin
+            if (cap_rep[n]) $fatal(1, "FAIL T4C: false trigger on peak-white stroke / 1-sample dip at n=%0d!", n);
+        end
+        for (n = 522; n < 530; n = n + 1) begin
+            if (!cap_rep[n]) $fatal(1, "FAIL T4C: missed genuine 5%% dropout on white text at n=%0d!", n);
+        end
+        $display("PASS T4C: peak-white 14.5%% OTF stroke + 1-sample dip immune; real 5%% dropout caught");
+
+        // ---------------------------------------------------------------------
         // Test 5: Long scratch (140 RF samples > 96 -> clean causal 1-fsc fallback)
         // ---------------------------------------------------------------------
         do_reset(1'b0);

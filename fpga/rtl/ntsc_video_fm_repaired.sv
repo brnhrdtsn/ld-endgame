@@ -20,6 +20,7 @@ module ntsc_video_fm_repaired #(parameter bit GUARDED_REPAIR=0,parameter bit REF
  output logic signed [23:0] out_sample,
  output logic [63:0] out_index
 , output wire [17:0] rf_power, output wire burst_rf_valid,burst_rf_good,burst_rf_supported,output wire signed[23:0] burst_rf_sample,output wire[63:0] burst_rf_index
+, output wire fm_rep_valid, output wire [4:0] fm_rep_group
 , output wire drain_idle
 );
 wire d_hilbert,d_phase_detector,d_repair,d_lowpass;
@@ -231,4 +232,6 @@ assign repair_fault=repair_engine_fault||iir_fault;
 assign drain_idle=d_hilbert&&d_phase_detector&&d_repair&&d_lowpass&&!dv&&!in_valid;
 assign rf_power=(|interval_power[36:30]) ? 18'h3ffff : interval_power[29:12];
 assign burst_rf_valid=dv&&en;assign burst_rf_good=dg;assign burst_rf_supported=ds;assign burst_rf_sample=24'(level);assign burst_rf_index=dindex;
+assign fm_rep_valid=(GUARDED_REPAIR && BRIDGE_1FSC) ? (rv && low_ready && rr) : 1'b0;
+assign fm_rep_group=repaired_index[7:3];
 endmodule

@@ -2,6 +2,7 @@ module ntsc_video_rgb_av #(parameter bit BURST_RECOVERY=0,parameter bit PHASE_ON
  input wire sync_fast_clk,
  output wire [47:0] status_observe,
  input wire [17:0] rf_power, input wire burst_rf_valid,burst_rf_good,burst_rf_supported,input wire signed[23:0] burst_rf_sample,input wire[63:0] burst_rf_index,
+ input wire fm_rep_valid=1'b0, input wire [4:0] fm_rep_group=5'd0,
  input logic clk,reset,setup_75,
  input logic [1:0] mode,
  input logic in_valid,output logic in_ready,
@@ -61,7 +62,7 @@ output wire comb_rready
  wire [63:0] pf,pl;wire [8:0] slot;wire [9:0] pixel;wire signed [15:0] phase;
  wire [31:0] producer_drops;
  comb3d_board_frontend frontend(.sync_fast_clk,.clk,.reset,.finish,.setup_75,
-  .rf_power,.burst_rf_valid,.burst_rf_good,.burst_rf_supported,.burst_rf_sample,.burst_rf_index,
+  .rf_power,.burst_rf_valid,.burst_rf_good,.burst_rf_supported,.burst_rf_sample,.burst_rf_index,.fm_rep_valid,.fm_rep_group,
   .in_valid,.in_ready,.in_good,.in_sample,.in_index,
   .out_valid(pv),.out_ready(pr),.out_sample(sample),.out_good(pg),.out_repaired(p_repaired),.out_shallow(p_shallow),.out_known(pk),.out_parity(pp),.out_setup(ps),
   .out_field(pf),.out_line(pl),.out_slot(slot),.out_pixel(pixel),.out_c2(c2),.out_c2_good(c2_good),

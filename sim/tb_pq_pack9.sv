@@ -57,7 +57,7 @@ module tb_pq_pack9;
   .out_scene_region(ln_scene_reg), .elapsed_clocks(ln_elapsed)
  );
 
- logic signed [18:0] mem_cur[0:909], mem_prev[0:909], mem_next[0:909];
+ logic signed [18:0] mem_cur[0:909], mem_up[0:909], mem_dn[0:909], mem_prev[0:909], mem_next[0:909];
  logic signed [18:0] mem_c2_cur[0:909], mem_c2_p[0:909], mem_c2_n[0:909];
  logic mem_sh[0:909];
  logic [9:0] rd_x_q = 10'd0;
@@ -73,6 +73,8 @@ module tb_pq_pack9;
    ln_row_phase_good[r] = 1'b1;
    ln_row_phase[r] = 16'sd0;
   end
+  ln_row_data[1] = {1'b1, mem_up[rd_x_q]};
+  ln_row_data[3] = {1'b1, mem_dn[rd_x_q]};
   ln_row_phase[1] = 16'sh8000;
   ln_row_phase[3] = 16'sh8000;
   ln_row_data[12] = {1'b1, mem_prev[rd_x_q]};
@@ -151,6 +153,8 @@ module tb_pq_pack9;
   // ---- TEST 2: shallow-fade click rescue (>4 IRE) + 50% snow blend (1.5..4 IRE) ----
   for (i = 0; i < 910; i++) begin
    mem_cur[i]    = (i == 300) ? 19'sd8320 : (i == 350) ? 19'sd5504 : 19'sd5120;
+   mem_up[i]     = 19'sd5120;
+   mem_dn[i]     = 19'sd5120;
    mem_prev[i]   = 19'sd5120;
    mem_next[i]   = 19'sd5120;
    mem_c2_cur[i] = 19'sd0;
@@ -178,6 +182,8 @@ module tb_pq_pack9;
   // ---- TEST 3: 1-sided film-cadence shallow click rescue (moving film: prev=40 IRE, next=80 IRE) ----
   for (i = 0; i < 910; i++) begin
    mem_cur[i]    = (i == 400) ? 19'sd8320 : 19'sd5120;
+   mem_up[i]     = 19'sd5120;
+   mem_dn[i]     = 19'sd5120;
    mem_prev[i]   = 19'sd5120;
    mem_next[i]   = 19'sd10240;
    mem_c2_cur[i] = 19'sd0;
@@ -200,6 +206,8 @@ module tb_pq_pack9;
   // ---- TEST 4: >=85 IRE highlight guard immunity (donor=90 IRE, cur=100 IRE shallow -> preserved!) ----
   for (i = 0; i < 910; i++) begin
    mem_cur[i]    = (i == 450) ? 19'sd12800 : 19'sd11520; // 100 IRE vs 90 IRE
+   mem_up[i]     = 19'sd11520;
+   mem_dn[i]     = 19'sd11520;
    mem_prev[i]   = 19'sd11520; // 90 IRE (>= 85 IRE highlight guard!)
    mem_next[i]   = 19'sd11520;
    mem_c2_cur[i] = 19'sd0;
@@ -219,6 +227,152 @@ module tb_pq_pack9;
    $display("FAIL >=85 IRE highlight guard x=450: seen=%0d out_y=%0d (expected >=385000, not 368640)", hi_seen, hi_y_x450); $fatal(1);
   end
   $display("  [OK] Test 4: >=85 IRE highlight guard preserved x=450 out_y=%0d (~100 IRE)", hi_y_x450);
+
+  // ---- TEST 5: Moving black-to-sky silhouette edge on non-repeat field (t-2 != t != t+2) ----
+  // Reproduces The Rock opening credits defect: flat sky precedes a moving 5..10 px silhouette
+  // edge where OTF pre-emphasis triggers original_shallow=1. Must NOT paint black/white needles!
+  //   Case 5A (leading edge, black moving right): t-2 black x>=300, t black x>=305, t+2 black x>=310
+  //     At x=300..304: t-2=7.5 IRE, t=55 IRE, t+2=55 IRE -> must stay ~55 IRE (not crushed to 7.5!)
+  //   Case 5B (trailing edge, black moving right): t-2 black x<500, t black x<505, t+2 black x<510
+  //     At x=505..509: t-2=55 IRE, t=55 IRE, t+2=7.5 IRE -> must stay ~55 IRE (not crushed to 7.5!)
+  //     At x=500..504: t-2=55 IRE, t=7.5 IRE, t+2=7.5 IRE -> must stay ~7.5 IRE (no white needle!)
+  //   Case 5C (mid-ramp pixel): t-2=7.5 IRE, t=30 IRE (edge ramp), t+2=55 IRE -> must stay ~30 IRE!
+  //   Case 5D (10-px fast pan): t-2 black x>=640, t black x>=650, t+2 black x>=660 -> clean edge!
+  for (i = 0; i < 910; i++) begin
+   automatic logic is_blk_p = (i >= 300 && i < 500) || (i >= 640 && i < 740);
+   automatic logic is_blk_c = (i >= 305 && i < 505) || (i >= 650 && i < 750);
+   automatic logic is_blk_n = (i >= 310 && i < 510) || (i >= 660 && i < 760);
+   mem_prev[i]   = is_blk_p ? 19'sd960 : 19'sd7040;
+   mem_cur[i]    = (i == 305 || i == 650) ? 19'sd3840 : (is_blk_c ? 19'sd960 : 19'sd7040);
+   mem_up[i]     = mem_cur[i];
+   mem_dn[i]     = mem_cur[i];
+   mem_next[i]   = is_blk_n ? 19'sd960 : 19'sd7040;
+   mem_c2_cur[i] = 19'sd0;
+   mem_c2_p[i]   = 19'sd0;
+   mem_c2_n[i]   = 19'sd0;
+   mem_sh[i]     = (i >= 299 && i <= 311) || (i >= 499 && i <= 511) || (i >= 639 && i <= 662);
+  end
+  @(posedge clk); ln_start <= 1'b1;
+  @(posedge clk); ln_start <= 1'b0;
+  begin
+   automatic int bad_5a = 0, bad_5b = 0, bad_5w = 0, bad_5c = 0, bad_5d = 0;
+   automatic logic signed [25:0] y_302 = 26'sd0, y_507 = 26'sd0, y_502 = 26'sd0, y_305 = 26'sd0, y_650 = 26'sd0;
+   while (!ln_done) begin
+    @(posedge clk);
+    if (ln_ovalid) begin
+     // 55 IRE = 225280 in Q12; 7.5 IRE = 30720; 30 IRE = 122880
+     if (ln_opixel >= 10'd300 && ln_opixel <= 10'd304) begin
+      if (ln_opixel == 10'd302) y_302 = ln_oy;
+      if (ln_oy < 26'sd190000) bad_5a++;
+     end
+     if (ln_opixel == 10'd305) begin
+      y_305 = ln_oy;
+      if (ln_oy < 26'sd100000 || ln_oy > 26'sd150000) bad_5c++;
+     end
+     if (ln_opixel >= 10'd500 && ln_opixel <= 10'd504) begin
+      if (ln_opixel == 10'd502) y_502 = ln_oy;
+      if (ln_oy > 26'sd60000) bad_5w++;
+     end
+     if (ln_opixel >= 10'd505 && ln_opixel <= 10'd509) begin
+      if (ln_opixel == 10'd507) y_507 = ln_oy;
+      if (ln_oy < 26'sd190000) bad_5b++;
+     end
+     if (ln_opixel >= 10'd640 && ln_opixel <= 10'd649 && ln_oy < 26'sd190000) bad_5d++;
+     if (ln_opixel == 10'd650) begin
+      y_650 = ln_oy;
+      if (ln_oy < 26'sd100000 || ln_oy > 26'sd150000) bad_5d++;
+     end
+     if (ln_opixel >= 10'd651 && ln_opixel <= 10'd659 && ln_oy > 26'sd60000) bad_5d++;
+    end
+   end
+   if (ln_fault || bad_5a != 0 || bad_5b != 0 || bad_5w != 0 || bad_5c != 0 || bad_5d != 0) begin
+    $display("FAIL Test 5 moving-edge needle guard: bad_5a=%0d(y302=%0d) bad_5b=%0d(y507=%0d) bad_5w=%0d(y502=%0d) bad_5c=%0d(y305=%0d) bad_5d=%0d(y650=%0d)",
+             bad_5a, y_302, bad_5b, y_507, bad_5w, y_502, bad_5c, y_305, bad_5d, y_650);
+    $fatal(1);
+   end
+   $display("  [OK] Test 5: moving silhouette edges clean (y302=%0d y507=%0d y502=%0d y305=%0d y650=%0d, 0 needles)",
+            y_302, y_507, y_502, y_305, y_650);
+  end
+
+  // ---- TEST 6: Fast-scene bright object between dark t-2 & t+2 (w2=4!) + occluded spotlight ----
+  // Reproduces fast whip-pan past vertical black bars (prev=black, cur=bright wall, next=black -> w2=4!)
+  // AND running-leg occlusion (prev=75 IRE, cur=65 IRE, next=black after 100px of matching next=black).
+  // Because same-field y-1 & y+1 match cur (not a 1-line RF impulse), sh_click MUST stay 0!
+  for (i = 0; i < 910; i++) begin
+   if (i >= 400 && i <= 425) begin
+    // Fast-pan bright wall (35 IRE) flanked by black in t-2 & t+2 (w2==4!)
+    // Include Case 6D: +5 IRE FM noise pixel at x=415 and -5 IRE noise pixel at x=418
+    // (previously triggered 1-px black specks when fixed 4 IRE vertical gate fired!)
+    mem_prev[i] = 19'sd640;   // 5 IRE black
+    mem_cur[i]  = (i == 415) ? 19'sd5120 : (i == 418) ? 19'sd3840 : 19'sd4480;
+    mem_up[i]   = 19'sd4480;
+    mem_dn[i]   = 19'sd4480;
+    mem_next[i] = 19'sd640;   // 5 IRE black
+   end else if (i >= 600 && i <= 620) begin
+    // Occluded spotlight (cur=65 IRE, y-1=58 IRE, y+1=70 IRE; prev=75 IRE, next=5 IRE)
+    mem_prev[i] = 19'sd9600;
+    mem_cur[i]  = 19'sd8320;
+    mem_up[i]   = 19'sd7424;
+    mem_dn[i]   = 19'sd8960;
+    mem_next[i] = 19'sd640;
+   end else if (i >= 500 && i < 600) begin
+    // 100-px dark foreground matching next=5 IRE while prev=35 IRE (locks 1-sided EMA onto next!)
+    mem_prev[i] = 19'sd4480;
+    mem_cur[i]  = 19'sd640;
+    mem_up[i]   = 19'sd640;
+    mem_dn[i]   = 19'sd640;
+    mem_next[i] = 19'sd640;
+   end else if (i >= 700 && i <= 725) begin
+    // Case 6C: Fast-moving dark silhouette (5 IRE) crossing bright sky (70 IRE in t-2 & t+2 -> w2==4!)
+    // Must stay ~5 IRE (0 white dashes!)
+    mem_prev[i] = 19'sd8960;
+    mem_cur[i]  = 19'sd640;
+    mem_up[i]   = 19'sd640;
+    mem_dn[i]   = 19'sd640;
+    mem_next[i] = 19'sd8960;
+   end else begin
+    mem_prev[i] = 19'sd640;
+    mem_cur[i]  = 19'sd640;
+    mem_up[i]   = 19'sd640;
+    mem_dn[i]   = 19'sd640;
+    mem_next[i] = 19'sd640;
+   end
+   mem_c2_cur[i] = 19'sd0;
+   mem_c2_p[i]   = 19'sd0;
+   mem_c2_n[i]   = 19'sd0;
+   mem_sh[i]     = (i >= 405 && i <= 420) || (i >= 604 && i <= 616) || (i >= 705 && i <= 720);
+  end
+  @(posedge clk); ln_start <= 1'b1;
+  @(posedge clk); ln_start <= 1'b0;
+  begin
+   automatic int bad_6a = 0, bad_6b = 0, bad_6c = 0;
+   automatic logic signed [25:0] y_412 = 26'sd0, y_610 = 26'sd0, y_712 = 26'sd0;
+   while (!ln_done) begin
+    @(posedge clk);
+    if (ln_ovalid) begin
+     // 35 IRE = 143360 in Q12; 65 IRE = 266240; 5 IRE = 20480
+     if (ln_opixel >= 10'd405 && ln_opixel <= 10'd420) begin
+      if (ln_opixel == 10'd412) y_412 = ln_oy;
+      if (ln_oy < 26'sd120000) bad_6a++;
+     end
+     if (ln_opixel >= 10'd604 && ln_opixel <= 10'd616) begin
+      if (ln_opixel == 10'd610) y_610 = ln_oy;
+      if (ln_oy < 26'sd220000) bad_6b++;
+     end
+     if (ln_opixel >= 10'd705 && ln_opixel <= 10'd720) begin
+      if (ln_opixel == 10'd712) y_712 = ln_oy;
+      if (ln_oy > 26'sd45000) bad_6c++;
+     end
+    end
+   end
+   if (ln_fault || bad_6a != 0 || bad_6b != 0 || bad_6c != 0) begin
+    $display("FAIL Test 6 fast-scene guard: bad_6a=%0d(y412=%0d) bad_6b=%0d(y610=%0d) bad_6c=%0d(y712=%0d)",
+             bad_6a, y_412, bad_6b, y_610, bad_6c, y_712);
+    $fatal(1);
+   end
+   $display("  [OK] Test 6: fast-pan bright wall (y412=%0d), occluded spot (y610=%0d) & dark-on-bright (y712=%0d) 100%% preserved (0 black/white dashes)",
+            y_412, y_610, y_712);
+  end
 
   $display("PASS ALL PQ PACK 9 CHECKS");
   $finish;

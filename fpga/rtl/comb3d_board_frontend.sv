@@ -5,6 +5,7 @@ module comb3d_board_frontend(
  input wire clk,reset,finish,setup_75,
  input wire [17:0] rf_power, input wire burst_rf_valid,burst_rf_good,burst_rf_supported,
  input wire signed [23:0] burst_rf_sample,input wire [63:0] burst_rf_index,
+ input wire fm_rep_valid=1'b0, input wire [4:0] fm_rep_group=5'd0,
  input wire in_valid,output wire in_ready,input wire in_good,
  input wire signed [23:0] in_sample,input wire [63:0] in_index,
  output wire out_valid,input wire out_ready,output wire signed [23:0] out_sample,
@@ -36,7 +37,7 @@ module comb3d_board_frontend(
   .out_valid(fv),.out_good(fg),.out_strong(f_strong),.out_phase(fp),.out_amp(f_amp),.out_line(fl));
  wire rf_mask_q, rf_shallow_q;
  rf_dropout_mask rf_mask(.clk,.reset,.valid(burst_rf_valid),.rf_index(burst_rf_index),
-   .power_sample(rf_power),.rf_sample(burst_rf_sample),.pixel_index(ti),
+   .power_sample(rf_power),.rf_sample(burst_rf_sample),.fm_rep_valid,.fm_rep_group,.pixel_index(ti),
    .pixel_mask(rf_mask_q),.pixel_shallow(rf_shallow_q));
  wire [8:0] luma_gain_q8;
  comb3d_board_preprocess producer(.rf_mask_q,.rf_shallow_q,.fast_clk(sync_fast_clk),.clk,.reset,.source_restart(1'b0),.abort_capture(tc),

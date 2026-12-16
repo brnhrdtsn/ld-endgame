@@ -83,6 +83,7 @@ module fm_repair_1fsc_bridge (
     // Shift-register detector history (NO reset muxes -> clean altshift_taps packing!)
     logic [13:0]        p14_sr [0:15]; // in_power[17:4]
     logic [11:0]        freq_ok_sr;
+    logic [15:0]        hi_ire_sr;     // tap-aligned peak-white pre-emphasis (>=110 IRE) window
     logic [16:0]        p8_sum;
 
     // 8-sample group OTF-compensated typical power reference (matches rf_dropout_mask.sv)
@@ -118,11 +119,17 @@ module fm_repair_1fsc_bridge (
     // Center-tap (tap 11) detection combinational signals (0 DSPs!)
     wire warmed = (warm_cnt >= 9'd256);
     wire [13:0] p_smooth8  = p8_sum[16:3];
-    wire [13:0] thr_seed14 = (typ_eff14 >> 3) + (typ_eff14 >> 4); // 6/32 = 18.75%
+    wire [13:0] typ14_raw  = typical[17:4];
+    wire        hi_ire_win = |hi_ire_sr[15:8]; // peak-white pre-emphasis overshoot aligned to p8_sum
+    wire [13:0] thr_seed14 = hi_ire_win ? ((typ14_raw >> 4) + (typ14_raw >> 5)) // 3/32 = 9.375% on 10.2-11.7 MHz white strokes
+                                        : ((typ_eff14 >> 3) + (typ_eff14 >> 4)); // 6/32 = 18.75% nominal
     wire [13:0] thr_sh14   = (typ_eff14 >> 2) + (typ_eff14 >> 5); // 9/32 = 28.125%
     wire [13:0] thr_blk14  = (typ_eff14 >> 4);                    // 2/32 = 6.25% (-12 dB carrier blackout)
+    // Require 3 consecutive blackout samples (< thr_blk14) outside peak-white pre-emphasis:
+    // ntsc_fm_conj_phase takes min(cur_power, prev_power), which stretches every 1-sample dip to 2 samples.
+    wire        blk_3s     = !hi_ire_win && (p14_sr[11] < thr_blk14) && (p14_sr[10] < thr_blk14) && (p14_sr[9] < thr_blk14);
 
-    wire seed_deep_c = warmed && ((p_smooth8 < thr_seed14) || (p14_sr[11] < thr_blk14) || !freq_ok_sr[11]);
+    wire seed_deep_c = warmed && ((p_smooth8 < thr_seed14) || blk_3s || !freq_ok_sr[11]);
     wire shoulder_c  = warmed && ((p_smooth8 < thr_sh14)   || (p14_sr[11] < thr_seed14));
 
     // Precursor + forward dropout tracker + dilation shift registers (delay = 11+16+4 = 31)
@@ -197,6 +204,7 @@ module fm_repair_1fsc_bridge (
             pre_wp <= 5'd0;
             pre_count <= 6'd0;
             freq_ok_sr <= 12'hfff;
+            hi_ire_sr <= 16'd0;
             p8_sum <= 17'd0;
             grp_cnt <= 3'd0;
             grp_p_sum <= 21'd0;
@@ -235,6 +243,7 @@ module fm_repair_1fsc_bridge (
                 out_idx_ctr <= in_index;
                 have_out_base <= 1'b1;
                 freq_ok_sr[0] <= in_freq_ok;
+                hi_ire_sr[0] <= (ire12_in >= 12'sd110) && in_freq_ok;
                 grp_cnt <= 3'd1;
                 grp_p_sum <= {3'd0, in_power};
                 grp_ire_sum <= {3'd0, ire7_in};
@@ -255,6 +264,7 @@ module fm_repair_1fsc_bridge (
                 if (pre_count < PRE_DELAY[5:0]) pre_count <= pre_count + 6'd1;
 
                 freq_ok_sr <= {freq_ok_sr[10:0], in_freq_ok};
+                hi_ire_sr <= {hi_ire_sr[14:0], (ire12_in >= 12'sd110) && in_freq_ok};
                 // 8-sample sliding power sum directly from p14_sr[7] & p14_sr[15] (zero extra p8_sr!)
                 if (warm_cnt < 9'd8)       p8_sum <= 17'd0;
                 else if (warm_cnt < 9'd16) p8_sum <= p8_sum + {3'd0, p14_sr[7]};

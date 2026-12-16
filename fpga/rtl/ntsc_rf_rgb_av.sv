@@ -67,6 +67,7 @@ output wire comb_rready
 wire repair_vertical;wire d_video,d_conditioning,d_fm;
 
  wire [17:0] rf_power; wire burst_rf_valid,burst_rf_good,burst_rf_supported;wire signed[23:0] burst_rf_sample;wire[63:0] burst_rf_index;
+ wire fm_rep_valid; wire [4:0] fm_rep_group;
  logic fm_valid,fm_ready,fm_good;
  logic signed [23:0] fm_sample;
  logic [63:0] fm_index;
@@ -96,6 +97,7 @@ wire repair_vertical;wire d_video,d_conditioning,d_fm;
   .clk,.reset,.rf_mtf_mode,.rf_mtf_applied,.in_valid(rf_valid),.in_ready(rf_ready),.in_good(rf_good),.in_sample(rf_sample),.in_index(rf_index),
   .out_valid(fm_valid),.out_ready(fm_ready),.out_good(fm_good),.out_sample(fm_sample),.out_index(fm_index),
   .out_original_good(),.out_repaired(),.rf_power,.burst_rf_valid,.burst_rf_good,.burst_rf_supported,.burst_rf_sample,.burst_rf_index,
+  .fm_rep_valid,.fm_rep_group,
   .repair_discontinuity(fm_repair_diagnostic[65]),.repair_fault(fm_repair_diagnostic[64]),
   .rejected_intervals(fm_repair_diagnostic[63:32]),.repaired_intervals(fm_repair_diagnostic[31:0]));
  end else begin: legacy
@@ -103,9 +105,9 @@ wire repair_vertical;wire d_video,d_conditioning,d_fm;
  ntsc_video_fm #(.HILBERT_FILE(HILBERT_FILE),.LOWPASS_FILE(LOWPASS_FILE),.CENTERED_Q4(RF_FILTER),.RF_POWER_MIN(RF_POWER_MIN)) fm(.drain_idle(d_fm),
   .clk,.reset,.in_valid(rf_valid),.in_ready(rf_ready),.in_good(rf_good),.in_sample(rf_sample),.in_index(rf_index),
   .out_valid(fm_valid),.out_ready(fm_ready),.out_good(fm_good),.out_sample(fm_sample),.out_index(fm_index));
- assign fm_repair_diagnostic=66'd0;assign rf_power=18'd0;assign burst_rf_valid=0;assign burst_rf_good=0;assign burst_rf_supported=0;assign burst_rf_sample=0;assign burst_rf_index=0;
+ assign fm_repair_diagnostic=66'd0;assign rf_power=18'd0;assign burst_rf_valid=0;assign burst_rf_good=0;assign burst_rf_supported=0;assign burst_rf_sample=0;assign burst_rf_index=0;assign fm_rep_valid=0;assign fm_rep_group=5'd0;
  end
- ntsc_video_rgb_av #(.BURST_RECOVERY(BURST_RECOVERY),.PHASE_ONLY(PHASE_ONLY),.COEFFICIENT_FILE(COEFFICIENT_FILE),.CHROMA_HOLDOVER(CANDIDATE),.SKIP_RGB_MATRIX(SKIP_RGB_MATRIX)) video(.sync_fast_clk,.status_observe,.core_cold_reset,.source_restart,.memory_ready,.comb_awaddr(comb_awaddr),.comb_awlen(comb_awlen),.comb_awsize(comb_awsize),.comb_awburst(comb_awburst),.comb_awid(comb_awid),.comb_awvalid(comb_awvalid),.comb_awready(comb_awready),.comb_wdata(comb_wdata),.comb_wstrb(comb_wstrb),.comb_wlast(comb_wlast),.comb_wvalid(comb_wvalid),.comb_wready(comb_wready),.comb_bresp(comb_bresp),.comb_bid(comb_bid),.comb_bvalid(comb_bvalid),.comb_bready(comb_bready),.comb_araddr(comb_araddr),.comb_arlen(comb_arlen),.comb_arsize(comb_arsize),.comb_arburst(comb_arburst),.comb_arid(comb_arid),.comb_arvalid(comb_arvalid),.comb_arready(comb_arready),.comb_rdata(comb_rdata),.comb_rresp(comb_rresp),.comb_rid(comb_rid),.comb_rlast(comb_rlast),.comb_rvalid(comb_rvalid),.comb_rready(comb_rready),.finish(finish&&d_conditioning&&d_fm&&!fm_valid),.repair_vertical,.drain_idle(d_video),.audio_sync_bus,.vbi_bus,.agc_gain_bus,.rf_power,.burst_rf_valid,.burst_rf_good,.burst_rf_supported,.burst_rf_sample,.burst_rf_index,
+ ntsc_video_rgb_av #(.BURST_RECOVERY(BURST_RECOVERY),.PHASE_ONLY(PHASE_ONLY),.COEFFICIENT_FILE(COEFFICIENT_FILE),.CHROMA_HOLDOVER(CANDIDATE),.SKIP_RGB_MATRIX(SKIP_RGB_MATRIX)) video(.sync_fast_clk,.status_observe,.core_cold_reset,.source_restart,.memory_ready,.comb_awaddr(comb_awaddr),.comb_awlen(comb_awlen),.comb_awsize(comb_awsize),.comb_awburst(comb_awburst),.comb_awid(comb_awid),.comb_awvalid(comb_awvalid),.comb_awready(comb_awready),.comb_wdata(comb_wdata),.comb_wstrb(comb_wstrb),.comb_wlast(comb_wlast),.comb_wvalid(comb_wvalid),.comb_wready(comb_wready),.comb_bresp(comb_bresp),.comb_bid(comb_bid),.comb_bvalid(comb_bvalid),.comb_bready(comb_bready),.comb_araddr(comb_araddr),.comb_arlen(comb_arlen),.comb_arsize(comb_arsize),.comb_arburst(comb_arburst),.comb_arid(comb_arid),.comb_arvalid(comb_arvalid),.comb_arready(comb_arready),.comb_rdata(comb_rdata),.comb_rresp(comb_rresp),.comb_rid(comb_rid),.comb_rlast(comb_rlast),.comb_rvalid(comb_rvalid),.comb_rready(comb_rready),.finish(finish&&d_conditioning&&d_fm&&!fm_valid),.repair_vertical,.drain_idle(d_video),.audio_sync_bus,.vbi_bus,.agc_gain_bus,.rf_power,.burst_rf_valid,.burst_rf_good,.burst_rf_supported,.burst_rf_sample,.burst_rf_index,.fm_rep_valid,.fm_rep_group,
   .clk,.reset,.setup_75,.mode,.in_valid(fm_valid),.in_ready(fm_ready),.in_good(fm_good),.in_sample(fm_sample),.in_index(fm_index),
   .out_valid,.out_ready,.out_r,.out_g,.out_b,.out_y_iq,.out_i_iq,.out_q_iq,.out_good,.out_luma_good,.out_field_known,.out_parity,.out_cancel,
   .out_index,.out_line_index,.out_field_start,.out_phase,.out_pixel,.out_slot,.out_setup,.line_dropped,.meta_aborted,.protocol_error,.dropped_intervals);
