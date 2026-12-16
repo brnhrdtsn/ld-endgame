@@ -48,11 +48,11 @@ Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-
 
 All **`ld-endgame`** frames below are live 720p59.94 HDMI captures from the DE25-Nano FPGA, frame-matched and pixel-aligned against **`ld-decode`** (`ntsc3d` + dropout correction, NR off), **`museld`** (`--nr off` and `--nr low`), and (where captured from the same player) the **LaserDisc player's composite output**. Both **raw (`DNR Off`)** and **DNR-enabled** outputs are shown side by side for apples-to-apples comparison.
 
-### LightYears Reference Patterns (Multiburst & Crosshatch — All NR Off)
-*Pure raw decoder comparison (`DNR Off` on all three decoders): live `ld-endgame` resolves the 4.2 MHz multiburst packet cleanly with minimal cross-color rainbowing and holds `0.0044 px` RMS vertical line straightness on the crosshatch pattern (archival `.ldf` RF capture; no composite output).*
+### LightYears Reference Patterns (SMPTE Color Bars, Multiburst & Crosshatch — All NR Off)
+*Pure raw decoder comparison (`DNR Off` on all three decoders): live `ld-endgame` delivers clean SMPTE bar transitions with zero dot crawl, resolves the 4.2 MHz multiburst packet cleanly with minimal cross-color rainbowing, and holds `0.0044 px` RMS vertical line straightness on the crosshatch pattern (archival `.ldf` RF capture; no composite output).*
 
 <p align="center">
-  <img src="docs/images/cmp-lightyears.png" alt="3-way raw LightYears Multiburst and Crosshatch comparison (all NR off): ld-endgame vs ld-decode ntsc3d vs museld" width="900">
+  <img src="docs/images/cmp-lightyears.png" alt="3-way raw LightYears SMPTE Color Bars, Multiburst, and Crosshatch comparison (all NR off): ld-endgame vs ld-decode ntsc3d vs museld" width="900">
 </p>
 
 ### The Endless Summer II (Sunset Text & 3D Comb Serif Rescue — Raw & DNR)
