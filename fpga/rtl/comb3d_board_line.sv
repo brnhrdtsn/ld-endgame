@@ -251,10 +251,10 @@ module comb3d_board_line #(
 
  (* ramstyle="M20K, no_rw_check" *) logic [26:0] orig_mem      [0:31]; // 1 M20K
  (* ramstyle="M20K, no_rw_check" *) logic [39:0] vlp_ag_mem    [0:31]; // 1 M20K (40b: {v_exc_q2[8:0], ag[12:0], vlp[17:0]})
- (* ramstyle="M20K, no_rw_check" *) logic [44:0] mot_sm_hd_mem [0:31]; // 2 M20Ks
+ (* ramstyle="M20K, no_rw_check" *) logic [56:0] mot_sm_hd_mem [0:31]; // 2 M20Ks ({sm_mn[5:0], sm_mp[5:0], hd[6:0], g5[4:0], sm[12:0], mot[19:0]})
  logic [26:0] orig_q;
  logic [39:0] vlp_ag_q;
- logic [44:0] mot_sm_hd_q;
+ logic [56:0] mot_sm_hd_q;
 
  (* ramstyle="M20K, no_rw_check" *) logic [75:0]  diff_mem     [0:7]; // 2 M20Ks
  (* ramstyle="M20K, no_rw_check" *) logic [116:0] p2d_hist_mem [0:7]; // 3 M20Ks
@@ -326,6 +326,7 @@ module comb3d_board_line #(
  logic signed [8:0]  sm_dp_cur, sm_dn_cur, sm_dpn_cur;
  logic [9:0]  sm_mp_r, sm_mn_r, sm_msy_r;
  logic [12:0] sm_wr_lat;
+ logic [11:0] sm_pn_wr_lat;
  logic [17:0] vlp_pack_r;
 
  // Phasor #9A v2 + #5B+ c2v + #9B Hanging-Dot regs.
@@ -352,7 +353,7 @@ module comb3d_board_line #(
 
  logic [14:0] ov_u_r, ov_d_r, sv_u_r, sv_d_r, oh_m_r, oh_p_r, sh_m_r, sh_p_r;
  logic [39:0] vlp_ag_wdata_r;
- logic [44:0] mot_wdata_r;
+ logic [56:0] mot_wdata_r;
  logic [14:0] p2d_ov_lat, p2d_sv_lat, p2d_oh_lat, p2d_sh_lat;
  logic [13:0] p2d_sf_lat;
  logic signed [11:0] p2d_cross_lat, p2d_dot_lat;
@@ -397,7 +398,7 @@ module comb3d_board_line #(
  logic [21:0] b0_x_r, b5_x_r, b6_x_r, b0_x_nxt, b5_x_nxt;
  logic [21:0] low0_x_r, low1_x_r, low2_x_r, low3_x_r, low4_x_r, low5_x_r, low6_x_r, low0_x_nxt, low5_x_nxt;
  logic [26:0] orig_x_r, orig_x_nxt;
- logic [44:0] mot_sm_hd_x_r, mot_sm_hd_x_nxt;
+ logic [56:0] mot_sm_hd_x_r, mot_sm_hd_x_nxt;
  logic [17:0] vlp_xp1_r, vlp_x_r, vlp_xp1_nxt, vlp_x_nxt;
  logic [12:0] ag_x_r, ag_x_nxt;
  logic signed [8:0] vexc_x_r, vexc_x_nxt;
@@ -464,6 +465,7 @@ module comb3d_board_line #(
  logic [10:0] p1_mw_r, p1_aw_r, p1_alpha_r;
  logic signed [15:0] p1_ynr_acc_r;
  logic [5:0]  p1_ynr_eff_r;
+ logic        p1_ynr_asym_r;
  logic signed [4:0] p1_ynr_r;
  logic signed [5:0] p1_cnr_r;
  logic signed [6:0] p1_hd_r;
@@ -481,8 +483,8 @@ module comb3d_board_line #(
  logic signed [21:0] cnr_c3d_r;
  logic signed [19:0] ynr_y3d_r;
  logic [4:0]  ynr_wsum_r;
- logic [2:0]  ynr_base_g4_r;
- logic cnr_base_ok_r, cnr_vflat_r, ynr_vflat_r;
+ logic [2:0]  ynr_base_g4_r, asym_gp_r, asym_gn_r;
+ logic cnr_base_ok_r, cnr_vflat_r, ynr_vflat_r, ynr_asym_r, asym_vflat_r;
  logic [23:0] dy_lim_c_r, dc_lim_c_r, dy_lim_yop_r;
  logic [11:0] y_cap0_r, y_cap1_r;
  logic signed [15:0] ynr_acc_r;
@@ -567,7 +569,7 @@ module comb3d_board_line #(
 
  wire [4:0] mot_wr_addr    = 5'(f_col_r - 12'd9);
  wire mot_we               = f_en_r && (t == 4'd0) && (f_col_r >= 12'd2);
- logic [44:0] mot_wdata;
+ logic [56:0] mot_wdata;
  always_comb begin
   logic [4:0] g5_base, gb_eff, g5_now;
   logic signed [6:0] hd_out;
@@ -575,7 +577,7 @@ module comb3d_board_line #(
   gb_eff    = (p2d_c2v_sr[7] || p2d_c2v_sr[6]) ? 5'd16 : g5_base;
   g5_now    = (gb_eff < p2d_bt_keep_r) ? gb_eff : p2d_bt_keep_r;
   hd_out    = (g5_now >= 5'd12) ? hd_delta_cand_r : 7'sd0;
-  mot_wdata = {hd_out, g5_now, sm_wr_lat, motion_wr_lat};
+  mot_wdata = {sm_pn_wr_lat, hd_out, g5_now, sm_wr_lat, motion_wr_lat};
  end
 
  // Dedicated M20K inference block (no f_clear_r -> 100% native M20K with zero bypass FFs!).
@@ -963,6 +965,8 @@ module comb3d_board_line #(
       sm_mot = (mm >= 10'd63) ? 6'd63 : mm[5:0];
       sm_sym = (sm_msy_r >= 10'd63) ? 6'd63 : sm_msy_r[5:0];
       sm_wr_lat <= {motion_low_good && (&motion_good), sm_sym, sm_mot};
+      sm_pn_wr_lat <= {(sm_mn_r >= 10'd63) ? 6'd63 : sm_mn_r[5:0],
+                       (sm_mp_r >= 10'd63) ? 6'd63 : sm_mp_r[5:0]};
       // Precompute signed divider remainders ONLY (no compare on this cycle!).
       div_rem_s_r  <= (24'($signed({2'b0, p2d_ov_sum}) - $signed({2'b0, p2d_sv_sum})) <<< 4) - sf5p5_r;
       div_rem_hs_r <= (24'($signed({2'b0, p2d_oh_sum}) - $signed({2'b0, p2d_sh_sum})) <<< 4) - sf35p5_r;
@@ -1352,10 +1356,11 @@ module comb3d_board_line #(
     end
 
     // Snapshot previous pixel's finalized NR regs into P1 before cur_x resets them at t=1!
-    p1_ynr_acc_r <= ynr_acc_r;
-    p1_ynr_eff_r <= ynr_eff_r6_r;
-    p1_cnr_r     <= cnr_delta_cur_r;
-    p1_aw_r      <= agreement_weight(p1_agree_r);
+    p1_ynr_acc_r  <= ynr_acc_r;
+    p1_ynr_eff_r  <= ynr_eff_r6_r;
+    p1_ynr_asym_r <= ynr_asym_r;
+    p1_cnr_r      <= cnr_delta_cur_r;
+    p1_aw_r       <= agreement_weight(p1_agree_r);
    end
 
    // --- DOC Stage 1 + Y/C NR Base Setup @ t == 1 (precomputes all sh4 thresholds once!) ---
@@ -1366,6 +1371,7 @@ module comb3d_board_line #(
     logic [4:0] sh4_base, sh4_m0;
     logic [6:0] m_hi_q3;
     logic [2:0] wm4, ws4, g4_m0;
+    logic asym_en;
 
     y_bl_q7 = blend4_20(doc_ysp_r, doc_ydn_r, doc_wyeff_r);
     c_bl_q7 = blend4_20(doc_csp_r, doc_cdn_r, doc_wceff_r);
@@ -1375,8 +1381,6 @@ module comb3d_board_line #(
     else                             orig_sat_q7 = orig_q7[18:0];
     doc_original_r <= {orig_sat_q7, 5'd0};
     doc_spatial_r  <= 22'(c_bl_q7) <<< 2;
-
-    ynr_y3d_r <= 20'($signed(orig_x_r[23:5])) - 20'(cnr_c3d_r >>> 2);
 
     sh_diff = (22'sd32768 - 22'($signed(low0_x_r[20:0]))) >>> 10;
     if (sh_diff <= 22'sd0)       sh4_base = 5'd0;
@@ -1400,7 +1404,17 @@ module comb3d_board_line #(
     end else begin
      g4_m0 = 3'd0;
     end
+    // Asymmetric 1-sided temporal Y-NR (V7_C3): activates ONLY when symmetric 5-field Y-NR
+    // is off (g4_m0 == 0, e.g. one temporal side moved near a horizontal edge) and Phasor #9A
+    // left full 2D chroma intact (g5 >= 16 -> y2d == doc_ysp_r). Uses post-2D-comb y2d so
+    // chroma-mismatch speckles cannot leak, and routes through 2D-fallback out_hd_delta.
+    asym_en = cur_in_ap_r && !doc_active_r && orig_x_r[24] && low0_x_r[21] &&
+              mot_sm_hd_x_r[32] && (mot_sm_hd_x_r[37:33] >= 5'd16) && (g4_m0 == 3'd0);
+    ynr_y3d_r     <= asym_en ? doc_ysp_r : (20'($signed(orig_x_r[23:5])) - 20'(cnr_c3d_r >>> 2));
     ynr_base_g4_r <= g4_m0;
+    ynr_asym_r    <= asym_en;
+    asym_gp_r     <= asym_en ? ramp4_q3(mot_sm_hd_x_r[50:45], 7'd14) : 3'd0;
+    asym_gn_r     <= asym_en ? ramp4_q3(mot_sm_hd_x_r[56:51], 7'd14) : 3'd0;
     cnr_base_ok_r <= (g4_m0 != 3'd0);
     cnr_acc_r     <= 24'sd0;
     cnr_cnt_r     <= 3'd0;
@@ -1616,9 +1630,9 @@ module comb3d_board_line #(
     p2_fallback_r <= p1_fallback_r;
     p2_temporal_r <= p1_temporal_r;
     p2_alpha_r    <= p1_alpha_r;
-    p2_ynr_r      <= p1_ynr_r;
+    p2_ynr_r      <= p1_ynr_asym_r ? 5'sd0 : p1_ynr_r;
     p2_cnr_r      <= p1_cnr_r;
-    p2_hd_r       <= p1_hd_r;
+    p2_hd_r       <= (p1_ynr_asym_r && (p1_hd_r == 7'sd0)) ? -7'(p1_ynr_r) : p1_hd_r;
    end
 
    // --- 3-Stage Pipelined 5-Field Y/C NR (Stage A @ t=2,4,6,8 -> B @ t=3,5,7,9 -> C @ t=4,6,8,10) ---
@@ -1627,8 +1641,9 @@ module comb3d_board_line #(
     logic [23:0] dyu, dyd;
     dyu = magnitude(24'($signed(low0_x_r[20:0])) - 24'($signed(low1_x_r[20:0])));
     dyd = magnitude(24'($signed(low0_x_r[20:0])) - 24'($signed(low2_x_r[20:0])));
-    cnr_vflat_r <= low1_x_r[21] && low2_x_r[21] && (dyu <= 24'd2048) && (dyd <= 24'd2048);
-    ynr_vflat_r <= low1_x_r[21] && low2_x_r[21] && (dyu <= 24'd1024) && (dyd <= 24'd1024);
+    cnr_vflat_r  <= low1_x_r[21] && low2_x_r[21] && (dyu <= 24'd2048) && (dyd <= 24'd2048);
+    ynr_vflat_r  <= low1_x_r[21] && low2_x_r[21] && (dyu <= 24'd1024) && (dyd <= 24'd1024);
+    asym_vflat_r <= low1_x_r[21] && low2_x_r[21] && ((dyu <= 24'd768) || (dyd <= 24'd768));
    end
 
    // Stage A @ t=2,4,6,8 (reads ONLY registered low5/low6/low3/low4!).
@@ -1637,37 +1652,42 @@ module comb3d_board_line #(
     logic signed [18:0] cc;
     logic signed [19:0] yn;
     logic po, ps, cok, yok;
-    logic signed [21:0] cal, cdiff, dy_pos, dy_neg, dc_neg;
+    logic signed [21:0] cal, c_ref_base, cdiff, dy_pos, dy_neg, dc_neg;
     logic signed [20:0] ydiff, yd_neg;
     case (t)
      4'd2: begin
       nr_fld_r <= 2'd0; lf = $signed(low5_x_r[20:0]); cc = doc_cp; yn = doc_yp;
       po = po_2_12_f; ps = ps_2_12_f;
       cok = cnr_base_ok_r && doc_p_ok && low5_x_r[21];
-      yok = (ynr_base_g4_r != 3'd0) && doc_p_ok && low5_x_r[21];
+      yok = ynr_asym_r ? ((asym_gp_r != 3'd0) && doc_p_ok && low5_x_r[21] && (po || ps))
+                       : ((ynr_base_g4_r != 3'd0) && doc_p_ok && low5_x_r[21]);
      end
      4'd4: begin
       nr_fld_r <= 2'd1; lf = $signed(low6_x_r[20:0]); cc = doc_cn; yn = doc_yn;
       po = po_2_15_f; ps = ps_2_15_f;
       cok = cnr_base_ok_r && doc_n_ok && low6_x_r[21];
-      yok = (ynr_base_g4_r != 3'd0) && doc_n_ok && low6_x_r[21];
+      yok = ynr_asym_r ? ((asym_gn_r != 3'd0) && doc_n_ok && low6_x_r[21] && (po || ps))
+                       : ((ynr_base_g4_r != 3'd0) && doc_n_ok && low6_x_r[21]);
      end
      4'd6: begin
       nr_fld_r <= 2'd2; lf = $signed(low3_x_r[20:0]); cc = cnr_cm1; yn = ynr_ym1;
       po = po_2_6_f; ps = ps_2_6_f;
       cok = cnr_base_ok_r && cnr_vflat_r && cnr_m1_ok && low3_x_r[21];
-      yok = (ynr_base_g4_r != 3'd0) && ynr_vflat_r && cnr_m1_ok && low3_x_r[21];
+      yok = ynr_asym_r ? (asym_vflat_r && cnr_m1_ok && low3_x_r[21])
+                       : ((ynr_base_g4_r != 3'd0) && ynr_vflat_r && cnr_m1_ok && low3_x_r[21]);
      end
      default: begin
       nr_fld_r <= 2'd3; lf = $signed(low4_x_r[20:0]); cc = cnr_cp1; yn = ynr_yp1;
       po = po_2_9_f; ps = ps_2_9_f;
       cok = cnr_base_ok_r && cnr_vflat_r && cnr_p1_ok && low4_x_r[21];
-      yok = (ynr_base_g4_r != 3'd0) && ynr_vflat_r && cnr_p1_ok && low4_x_r[21];
+      yok = ynr_asym_r ? (asym_vflat_r && cnr_p1_ok && low4_x_r[21])
+                       : ((ynr_base_g4_r != 3'd0) && ynr_vflat_r && cnr_p1_ok && low4_x_r[21]);
      end
     endcase
-    cal    = po ? -(22'(cc) <<< 2) : (22'(cc) <<< 2);
-    cdiff  = cal - cnr_c3d_r;
-    dc_neg = cnr_c3d_r - cal;
+    cal        = po ? -(22'(cc) <<< 2) : (22'(cc) <<< 2);
+    c_ref_base = ynr_asym_r ? (22'(doc_csp_r) <<< 2) : cnr_c3d_r;
+    cdiff      = cal - c_ref_base;
+    dc_neg     = c_ref_base - cal;
     dy_pos = 22'($signed(low0_x_r[20:0])) - 22'(lf);
     dy_neg = 22'(lf) - 22'($signed(low0_x_r[20:0]));
     ydiff  = 21'(yn) - 21'(ynr_y3d_r);
@@ -1684,18 +1704,47 @@ module comb3d_board_line #(
    // Stage B @ t=3,5,7,9 (compare against precomputed thresholds; update C-NR; latch wf for Stage C!).
    if (t == 4'd3 || t == 4'd5 || t == 4'd7 || t == 4'd9) begin
     logic [11:0] y_cap;
-    logic [2:0]  wf;
+    logic [2:0]  wf, wf_raw, g_sm, g_ld, g_dc, g_min;
     if (nr_cok_r && (nr_dy_r <= dy_lim_c_r) && (nr_dc_r <= dc_lim_c_r)) begin
      cnr_acc_r <= cnr_acc_r + 24'(nr_cdiff_r);
      cnr_cnt_r <= cnr_cnt_r + 3'd1;
     end
-    y_cap = (nr_fld_r < 2'd2) ? y_cap0_r : y_cap1_r;
-    if (!nr_yok_r || ((nr_fld_r >= 2'd2) && (nr_dy_r > dy_lim_yop_r))) wf = 3'd0;
-    else if (nr_abs_yd_r <= {9'd0, (y_cap >> 2) + (y_cap >> 3)})        wf = 3'd4;
-    else if (nr_abs_yd_r <= {9'd0, (y_cap >> 1)})                       wf = 3'd3;
-    else if (nr_abs_yd_r <= {9'd0, (y_cap >> 1) + (y_cap >> 3)})        wf = 3'd2;
-    else if (nr_abs_yd_r <= {9'd0, (y_cap >> 1) + (y_cap >> 2)})        wf = 3'd1;
-    else                                                                wf = 3'd0;
+    if (ynr_asym_r) begin
+     if (!nr_yok_r) begin
+      wf = 3'd0;
+     end else if (nr_fld_r < 2'd2) begin
+      g_sm = (nr_fld_r == 2'd0) ? asym_gp_r : asym_gn_r;
+      if (nr_dy_r <= 24'd960)       g_ld = 3'd4;
+      else if (nr_dy_r >= 24'd1472) g_ld = 3'd0;
+      else                          g_ld = 3'((24'd1536 - nr_dy_r) >> 7);
+      if (nr_dc_r <= 24'd1280)      g_dc = 3'd4;
+      else if (nr_dc_r >= 24'd2304) g_dc = 3'd0;
+      else                          g_dc = 3'((24'd2432 - nr_dc_r) >> 8);
+      g_min = (g_sm < g_ld) ? ((g_sm < g_dc) ? g_sm : g_dc) : ((g_ld < g_dc) ? g_ld : g_dc);
+      if (nr_abs_yd_r <= 21'd480)      wf_raw = 3'd4;
+      else if (nr_abs_yd_r <= 21'd640) wf_raw = 3'd3;
+      else if (nr_abs_yd_r <= 21'd800) wf_raw = 3'd2;
+      else if (nr_abs_yd_r <= 21'd960) wf_raw = 3'd1;
+      else                             wf_raw = 3'd0;
+      wf = 3'(((5'(wf_raw) * 5'(g_min)) + 5'd2) >> 2);
+     end else begin
+      if (nr_dy_r <= 24'd256)      g_ld = 3'd4;
+      else if (nr_dy_r >= 24'd512) g_ld = 3'd0;
+      else                         g_ld = 3'((24'd544 - nr_dy_r) >> 6);
+      if (nr_abs_yd_r <= 21'd448)      wf_raw = 3'd2;
+      else if (nr_abs_yd_r <= 21'd672) wf_raw = 3'd1;
+      else                             wf_raw = 3'd0;
+      wf = 3'(((5'(wf_raw) * 5'(g_ld)) + 5'd2) >> 2);
+     end
+    end else begin
+     y_cap = (nr_fld_r < 2'd2) ? y_cap0_r : y_cap1_r;
+     if (!nr_yok_r || ((nr_fld_r >= 2'd2) && (nr_dy_r > dy_lim_yop_r))) wf = 3'd0;
+     else if (nr_abs_yd_r <= {9'd0, (y_cap >> 2) + (y_cap >> 3)})        wf = 3'd4;
+     else if (nr_abs_yd_r <= {9'd0, (y_cap >> 1)})                       wf = 3'd3;
+     else if (nr_abs_yd_r <= {9'd0, (y_cap >> 1) + (y_cap >> 3)})        wf = 3'd2;
+     else if (nr_abs_yd_r <= {9'd0, (y_cap >> 1) + (y_cap >> 2)})        wf = 3'd1;
+     else                                                                wf = 3'd0;
+    end
     nr_wf_r      <= wf;
     nr_ydiff_b_r <= nr_ydiff_r;
    end
@@ -1730,13 +1779,17 @@ module comb3d_board_line #(
     logic [5:0] r8;
     logic signed [23:0] sg9, dq3;
     r8 = ynr_recip8(ynr_wsum_r);
-    case (ynr_base_g4_r)
-     3'd1:    ynr_eff_r6_r <= (r8 + 6'd2) >> 2;
-     3'd2:    ynr_eff_r6_r <= (r8 + 6'd1) >> 1;
-     3'd3:    ynr_eff_r6_r <= 6'(((8'(r8) << 1) + 8'(r8) + 8'd2) >> 2);
-     3'd4:    ynr_eff_r6_r <= r8;
-     default: ynr_eff_r6_r <= 6'd0;
-    endcase
+    if (ynr_asym_r) begin
+     ynr_eff_r6_r <= r8;
+    end else begin
+     case (ynr_base_g4_r)
+      3'd1:    ynr_eff_r6_r <= (r8 + 6'd2) >> 2;
+      3'd2:    ynr_eff_r6_r <= (r8 + 6'd1) >> 1;
+      3'd3:    ynr_eff_r6_r <= 6'(((8'(r8) << 1) + 8'(r8) + 8'd2) >> 2);
+      3'd4:    ynr_eff_r6_r <= r8;
+      default: ynr_eff_r6_r <= 6'd0;
+     endcase
+    end
     case (ynr_base_g4_r)
      3'd1:    sg9 = (cnr_sq9_r + 24'sd2) >>> 2;
      3'd2:    sg9 = (cnr_sq9_r + 24'sd1) >>> 1;
