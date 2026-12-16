@@ -46,27 +46,27 @@ Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-
 
 ## Picture Quality Comparisons
 
-All **`ld-endgame`** frames below are live 720p59.94 HDMI captures from the DE25-Nano FPGA running default settings (`Y=Low`, `C=Medium`, `De-Halo=High`, `CTI=Medium`), frame-matched and pixel-aligned against **`ld-decode`** (`ntsc3d` + dropout correction), **`museld`** (NTSC RF), and (where captured from the same player) the **LaserDisc player's composite output**.
+All **`ld-endgame`** frames below are live 720p59.94 HDMI captures from the DE25-Nano FPGA, frame-matched and pixel-aligned against **`ld-decode`** (`ntsc3d` + dropout correction, NR off), **`museld`** (`--nr off` and `--nr low`), and (where captured from the same player) the **LaserDisc player's composite output**. Both **raw (`DNR Off`)** and **DNR-enabled** outputs are shown side by side for apples-to-apples comparison.
 
-### LightYears Reference Patterns (Multiburst & Crosshatch)
-*Live `ld-endgame` resolves the 4.2 MHz multiburst packet cleanly with minimal cross-color rainbowing and holds `0.0044 px` RMS vertical line straightness on the crosshatch pattern (3-way RF capture comparison; no composite output exists for the archival `.ldf`).*
+### LightYears Reference Patterns (Multiburst & Crosshatch — All NR Off)
+*Pure raw decoder comparison (`DNR Off` on all three decoders): live `ld-endgame` resolves the 4.2 MHz multiburst packet cleanly with minimal cross-color rainbowing and holds `0.0044 px` RMS vertical line straightness on the crosshatch pattern (archival `.ldf` RF capture; no composite output).*
 
 <p align="center">
-  <img src="docs/images/cmp-lightyears.png" alt="3-way LightYears Multiburst and Crosshatch comparison: ld-endgame vs ld-decode ntsc3d vs museld" width="900">
+  <img src="docs/images/cmp-lightyears.png" alt="3-way raw LightYears Multiburst and Crosshatch comparison (all NR off): ld-endgame vs ld-decode ntsc3d vs museld" width="900">
 </p>
 
-### The Endless Summer II (High-Saturation Sunset Title & 3D Comb Serif Rescue)
-*Phasor 3D comb with 1-sided serif rescue eliminates checkerboard/dot-crawl artifacts inside the black lettering over the saturated orange sunset while preserving sharp serif edges and ocean wave highlights.*
+### The Endless Summer II (Sunset Text & 3D Comb Serif Rescue — Raw & DNR)
+*Top row: raw decoder output (`NR Off` across all three RF decoders). Bottom row: `ld-endgame` shipping defaults (`Y=Low, C=Med, De-Halo=High, CTI=Med`), `museld --nr low`, and the LaserDisc player's composite output.*
 
 <p align="center">
-  <img src="docs/images/cmp-endless-summer.png" alt="4-way The Endless Summer II comparison: ld-endgame vs ld-decode ntsc3d vs museld vs LD Player Composite" width="900">
+  <img src="docs/images/cmp-endless-summer.png" alt="6-panel raw and DNR comparison on The Endless Summer II: ld-endgame, ld-decode ntsc3d, museld, and LD Player Composite" width="900">
 </p>
 
-### Terminator 2 — Sarah's Arm (De-Halo High, Skin/Hair Detail & Shadow Noise Floor)
-*With De-Halo active (`High`), LaserDisc overshoot ringing along Sarah's bright rim-lit left arm and shoulder is cleanly suppressed without softening facial/hair texture, alongside a clean blue-wall shadow noise floor.*
+### Terminator 2 — Sarah's Arm (De-Halo High, Detail & Shadow Noise — Raw & DNR)
+*Top row: `DNR Off` (with `De-Halo=High` active on `ld-endgame`) vs `ld-decode` (`NR Off`) vs `museld` (`NR Off`). Bottom row: `ld-endgame` defaults (`Y=Low, C=Med, De-Halo=High, CTI=Med`) vs `museld --nr low` vs the LaserDisc player's composite output.*
 
 <p align="center">
-  <img src="docs/images/cmp-t2-sarah.png" alt="4-way Terminator 2 Sarah's arm comparison: ld-endgame with De-Halo High vs ld-decode ntsc3d vs museld vs LD Player Composite" width="900">
+  <img src="docs/images/cmp-t2-sarah.png" alt="6-panel raw and DNR comparison on Terminator 2 Sarah's arm: ld-endgame with De-Halo High, ld-decode ntsc3d, museld, and LD Player Composite" width="900">
 </p>
 
 ---
