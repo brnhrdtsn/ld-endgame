@@ -44,6 +44,33 @@ Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-
 
 ---
 
+## Picture Quality Comparisons
+
+All **`ld-endgame`** frames below are live 720p59.94 HDMI captures from the DE25-Nano FPGA running default settings (`Y=Low`, `C=Medium`, `De-Halo=High`, `CTI=Medium`), frame-matched and pixel-aligned against **`ld-decode`** (`ntsc3d` + dropout correction), **`museld`** (NTSC RF), and (where captured from the same player) the **LaserDisc player's composite output**.
+
+### LightYears Reference Patterns (Multiburst & Crosshatch)
+*Live `ld-endgame` resolves the 4.2 MHz multiburst packet cleanly with minimal cross-color rainbowing and holds `0.0044 px` RMS vertical line straightness on the crosshatch pattern (3-way RF capture comparison; no composite output exists for the archival `.ldf`).*
+
+<p align="center">
+  <img src="docs/images/cmp-lightyears.png" alt="3-way LightYears Multiburst and Crosshatch comparison: ld-endgame vs ld-decode ntsc3d vs museld" width="900">
+</p>
+
+### The Endless Summer II (High-Saturation Sunset Title & 3D Comb Serif Rescue)
+*Phasor 3D comb with 1-sided serif rescue eliminates checkerboard/dot-crawl artifacts inside the black lettering over the saturated orange sunset while preserving sharp serif edges and ocean wave highlights.*
+
+<p align="center">
+  <img src="docs/images/cmp-endless-summer.png" alt="4-way The Endless Summer II comparison: ld-endgame vs ld-decode ntsc3d vs museld vs LD Player Composite" width="900">
+</p>
+
+### Terminator 2 — Sarah's Arm (De-Halo High, Skin/Hair Detail & Shadow Noise Floor)
+*With De-Halo active (`High`), LaserDisc overshoot ringing along Sarah's bright rim-lit left arm and shoulder is cleanly suppressed without softening facial/hair texture, alongside a clean blue-wall shadow noise floor.*
+
+<p align="center">
+  <img src="docs/images/cmp-t2-sarah.png" alt="4-way Terminator 2 Sarah's arm comparison: ld-endgame with De-Halo High vs ld-decode ntsc3d vs museld vs LD Player Composite" width="900">
+</p>
+
+---
+
 ## Verified FPGA Fit & Signoff (2026-12-16)
 
 Canonical project: [`fpga/audio_video_board.qpf`](fpga/audio_video_board.qpf) (Quartus Prime Pro **26.1.1**, 100% relative paths, zero redistributed Intel/Altera generated RTL — see [`fpga/README.md`](fpga/README.md)).
