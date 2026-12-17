@@ -63,7 +63,7 @@ All **`ld-endgame`** frames below are live 720p59.94 HDMI captures from the DE25
 </p>
 
 ### Terminator 2 — Sarah's Arm (De-Halo High, Detail & Shadow Noise — Raw & DNR)
-*Top row: `DNR Off` (with `De-Halo=High` active on `ld-endgame`) vs `ld-decode` (`NR Off`) vs `museld` (`NR Off`). Bottom row: `ld-endgame` defaults (`Y=Low, C=Med, De-Halo=High, CTI=Med`) vs `museld --nr low` vs the LaserDisc player's composite output.*
+*Top row: pure raw decoder output (`DNR & De-Halo Off` on `ld-endgame`, `NR Off` on `ld-decode` and `museld`). Bottom row: `ld-endgame` shipping defaults (`Y=Low, C=Med, De-Halo=High, CTI=Med`) vs `museld --nr low` vs the LaserDisc player's composite output.*
 
 <p align="center">
   <img src="docs/images/cmp-t2-sarah.png" alt="6-panel raw and DNR comparison on Terminator 2 Sarah's arm: ld-endgame with De-Halo High, ld-decode ntsc3d, museld, and LD Player Composite" width="900">
