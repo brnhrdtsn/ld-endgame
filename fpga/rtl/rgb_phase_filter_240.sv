@@ -1,8 +1,9 @@
 // Streaming YIQ->RGB arithmetic, globally stalled with its source/tag pipeline.
 // Uses a 17-tap strictly monotone (0.000% overshoot, all-positive taps)
-// Gaussian 2*fsc-notched FIR: wide I (sigma=2.05, -6 dB @ 1.24 MHz) and
-// narrow Q (sigma=3.80, -6 dB @ 0.76 MHz), fed by +33 deg rotated sin/cos.
-// Two folded DSP lanes (4 chroma_native_mac DSPs) share Q (subphase=0) and I (subphase=1).
+// equiband Gaussian 2*fsc-notched FIR (sigma=1.30, -3 dB @ 1.28 MHz,
+// -6 dB @ 1.81 MHz, -75 dB @ 6.0 MHz, exact double-zero notch @ 2*fsc)
+// shared identically across I and Q, fed by +33 deg rotated sin/cos.
+// Outer taps 0,1 are zero so only 4 chroma_native_mac DSPs are needed.
 module rgb_phase_filter_240 #(parameter bit SKIP_RGB_MATRIX=0)(input wire fast_clk,
  input logic clk,reset,en,in_strobe,in_good,in_burst_good,setup_75,
  input logic signed [25:0] in_y,
@@ -29,35 +30,21 @@ module rgb_phase_filter_240 #(parameter bit SKIP_RGB_MATRIX=0)(input wire fast_c
  always_ff @(posedge clk)begin
   if(reset)subphase<=0;else if(en)subphase<=!subphase;
  end
- // 17-tap symmetric Q17 (sum = 131072) zero-ringing Gaussian * [0.25,0.5,0.25]
- // Q channel (subphase == 0, mixed from -2*C*sin(wt + 33 deg)): sigma = 3.80
- function automatic logic signed [17:0] coeff_q(input integer k);
+ // 17-tap symmetric Q17 (sum = 131072) zero-ringing equiband Gaussian * [0.25,0.5,0.25]
+ // sigma = 1.30 (-3 dB @ 1.28 MHz, -6 dB @ 1.81 MHz, -75 dB @ 6.0 MHz, exact 2*fsc notch).
+ // Identical for I & Q; taps 0,1 are 0 -> frees lane 0 DSP & eliminates I/Q coeff mux!
+ function automatic logic signed [17:0] coeff_iq(input integer k);
  case(k)
-  0:coeff_q=18'sd662;
-  1:coeff_q=18'sd2363;
-  2:coeff_q=18'sd4260;
-  3:coeff_q=18'sd6155;
-  4:coeff_q=18'sd8318;
-  5:coeff_q=18'sd10512;
-  6:coeff_q=18'sd12426;
-  7:coeff_q=18'sd13738;
-  8:coeff_q=18'sd14204;
-  default:coeff_q=18'sd0;
- endcase
- endfunction
- // I channel (subphase == 1, mixed from -2*C*cos(wt + 33 deg)): sigma = 2.05
- function automatic logic signed [17:0] coeff_i(input integer k);
- case(k)
-  0:coeff_i=18'sd19;
-  1:coeff_i=18'sd125;
-  2:coeff_i=18'sd521;
-  3:coeff_i=18'sd1690;
-  4:coeff_i=18'sd4413;
-  5:coeff_i=18'sd9286;
-  6:coeff_i=18'sd15775;
-  7:coeff_i=18'sd21667;
-  8:coeff_i=18'sd24080;
-  default:coeff_i=18'sd0;
+  0:coeff_iq=18'sd0;
+  1:coeff_iq=18'sd0;
+  2:coeff_iq=18'sd7;
+  3:coeff_iq=18'sd101;
+  4:coeff_iq=18'sd884;
+  5:coeff_iq=18'sd4571;
+  6:coeff_iq=18'sd14341;
+  7:coeff_iq=18'sd28096;
+  8:coeff_iq=18'sd35072;
+  default:coeff_iq=18'sd0;
  endcase
  endfunction
  (* multstyle="dsp" *) logic signed [41:0] ps,pc;
@@ -157,17 +144,17 @@ module rgb_phase_filter_240 #(parameter bit SKIP_RGB_MATRIX=0)(input wire fast_c
    end
   end
  end
-// Unfolded 80 MHz 5-DSP symmetric FIR (9 tap pairs in 5 rf_native_mac blocks,
-// shared between Q on subphase==0 and I on subphase==1; 0 240 MHz logic,
-// 0-LSB and cycle-exact with the former 240 MHz folded chroma_native_mac path).
+// Unfolded 80 MHz 4-DSP symmetric FIR (lanes 1..4 for taps 2..8; taps 0,1 are 0,
+// shared between Q on subphase==0 and I on subphase==1; exact same pipeline latency).
 wire [63:0] mac_res [0:4];
-for (genvar lane = 0; lane < 5; lane++) begin: lanes
+assign mac_res[0] = 64'd0;
+for (genvar lane = 1; lane < 5; lane++) begin: lanes
     localparam int T0 = 2 * lane;
     localparam int T1 = 2 * lane + 1;
-    wire signed [17:0] w0 = subphase ? coeff_i(T0) : coeff_q(T0);
+    wire signed [17:0] w0 = coeff_iq(T0);
     wire signed [17:0] a0 = 18'(tap_a[T0]);
     wire signed [17:0] b0 = 18'(tap_b[T0]);
-    wire signed [17:0] w1 = (T1 <= 8) ? (subphase ? coeff_i(T1) : coeff_q(T1)) : 18'sd0;
+    wire signed [17:0] w1 = (T1 <= 8) ? coeff_iq(T1) : 18'sd0;
     wire signed [17:0] a1 = (T1 <= 8) ? 18'(tap_a[T1]) : 18'sd0;
     wire signed [17:0] b1 = (T1 <= 8) ? 18'(tap_b[T1]) : 18'sd0;
     rf_native_mac mac (

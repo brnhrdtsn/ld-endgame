@@ -61,9 +61,11 @@ module tb_pq_pack9;
  );
 
  logic signed [18:0] mem_cur[0:909], mem_up[0:909], mem_dn[0:909], mem_prev[0:909], mem_next[0:909];
+ logic signed [18:0] mem_pu[0:909], mem_pd[0:909], mem_nu[0:909], mem_nd[0:909];
  logic signed [18:0] mem_c2_cur[0:909], mem_c2_p[0:909], mem_c2_n[0:909];
  logic mem_sh[0:909];
  logic opp_tracks_pn = 1'b0;
+ logic full_vlp_rows = 1'b0;
  logic [9:0] rd_x_q = 10'd0;
 
  always_ff @(posedge clk) begin
@@ -106,6 +108,12 @@ module tb_pq_pack9;
    ln_cached_c2[2] = {1'b1, mem_c2_p[rd_x_q]};
    ln_cached_c2[3] = {1'b1, mem_c2_p[rd_x_q]};
    ln_cached_c2[4] = {1'b1, mem_c2_n[rd_x_q]};
+  end
+  if (full_vlp_rows) begin
+   ln_row_data[11] = {1'b1, mem_pu[rd_x_q]};
+   ln_row_data[13] = {1'b1, mem_pd[rd_x_q]};
+   ln_row_data[14] = {1'b1, mem_nu[rd_x_q]};
+   ln_row_data[16] = {1'b1, mem_nd[rd_x_q]};
   end
   for (int s = 0; s < 7; s++) ln_cached_c2[s] = {1'b1, mem_c2_cur[rd_x_q]};
   ln_cached_c2[5] = {1'b1, mem_c2_p[rd_x_q]};
@@ -479,6 +487,119 @@ module tb_pq_pack9;
             raw_abs, res_abs, (raw_abs - res_abs) * 100 / raw_abs);
   end
   opp_tracks_pn = 1'b0;
+
+  // ---- TEST 8: Static diagonal chroma-beat (C2_BEAT) + 1-line color flash rejection + 4-way corner (S3) ----
+  //   Case 8A (x=244..247): Narrow 3-px colored diagonal notch (Y=60 + 22 IRE chroma on 5 IRE black,
+  //     shifted 1 px diagonally across y-1/y/y+1; t-2 == t+2 opposite phase) -> d_vlp > 4 IRE without
+  //     C2_BEAT, MUST stay 3D-locked (alpha >= 700/1024)!
+  //   Case 8B (x=420..460): Flat 1-line-tall +8 IRE 1-frame luma flash on saturated color (C=20 IRE)
+  //     -> h_edge guard MUST reject C2_BEAT and keep alpha == 0 (1-line flash 100% preserved)!
+  //   Case 8C (x=610..630): Static 4-way color corner (d_raw=0, ag=0, but +/-24 IRE 2D-comb c2 error so
+  //     2D candidates outscore 3D) -> S3 MUST keep alpha >= 900/1024 (no SMPTE cyan-corner black speck)!
+  //   Case 8D (x=724..726): High-chroma (1.35x) diagonal notch (d_raw=13.5 IRE, d_vlp=5.7 IRE) ->
+  //     v8b C2_BEAT ceilings (15.0/7.5 IRE, >>3) MUST keep alpha >= 850/1024!
+  full_vlp_rows = 1'b1;
+  for (i = 0; i < 910; i++) begin
+   automatic int cs = ((i % 4) == 0) ? 1 : ((i % 4) == 2) ? -1 : 0;
+   automatic int ch22 = cs * 2816; // 22 IRE subcarrier (Q7)
+   automatic int ch20 = cs * 2560; // 20 IRE subcarrier (Q7)
+   mem_cur[i]  = 19'sd640; mem_up[i]   = 19'sd640; mem_dn[i]   = 19'sd640;
+   mem_prev[i] = 19'sd640; mem_pu[i]   = 19'sd640; mem_pd[i]   = 19'sd640;
+   mem_next[i] = 19'sd640; mem_nu[i]   = 19'sd640; mem_nd[i]   = 19'sd640;
+   mem_c2_cur[i] = 19'sd0; mem_c2_p[i] = 19'sd0;   mem_c2_n[i] = 19'sd0;
+   mem_sh[i] = 1'b0;
+   if (i >= 220 && i <= 280) begin
+    // Case 8A: Static diagonal V-notch chroma beat (2-px orange peak at x=244..245 between black
+    // strokes, partial opposite-phase cancel on up): d_raw=10.0 IRE, d_vlp=4.25 IRE (>4.0 cutoff
+    // without C2_BEAT -> alpha=0!), bp4=20 IRE -> C2_BEAT restores alpha >= 700/1024!
+    automatic int c_cur = (i == 244 || i == 245) ? 2048 :
+                          (i == 242 || i == 243 || i == 246 || i == 247) ? -512 : 0; // Q7 (+/-16/-4 IRE)
+    automatic int c_up  = (i == 244) ? -1024 : 0; // partial opposite-phase cancel on y-1
+    automatic int y_cur = (i >= 242 && i <= 247) ? 7680 : 640; // 60 IRE orange notch vs 5 IRE black
+    mem_cur[i]  = 19'(y_cur + c_cur);
+    mem_up[i]   = 19'(y_cur + c_up);
+    mem_dn[i]   = 19'sd640;
+    mem_prev[i] = 19'(y_cur - c_cur);
+    mem_pu[i]   = 19'(y_cur - c_up);
+    mem_pd[i]   = 19'sd640;
+    mem_next[i] = mem_prev[i]; mem_nu[i] = mem_pu[i]; mem_nd[i] = mem_pd[i];
+    mem_c2_cur[i] = (i >= 242 && i <= 247) ? 19'(1024)  : 19'sd0; // 8 IRE >= 4 IRE
+    mem_c2_p[i]   = (i >= 242 && i <= 247) ? 19'(-1024) : 19'sd0;
+    mem_c2_n[i]   = mem_c2_p[i];
+   end else if (i >= 360 && i <= 500) begin
+    // Case 8B: Flat 1-line-tall +8 IRE luma flash on saturated color (Y=30->38 IRE on cur only)
+    mem_cur[i]  = 19'(3840 + 1024 + ch20);
+    mem_up[i]   = 19'(3840 - ch20);
+    mem_dn[i]   = 19'(3840 - ch20);
+    mem_prev[i] = 19'(3840 - ch20);
+    mem_pu[i]   = 19'(3840 + ch20);
+    mem_pd[i]   = 19'(3840 + ch20);
+    mem_next[i] = mem_prev[i]; mem_nu[i] = mem_pu[i]; mem_nd[i] = mem_pd[i];
+    mem_c2_cur[i] = 19'(ch20);
+    mem_c2_p[i]   = 19'(-ch20);
+    mem_c2_n[i]   = 19'(-ch20);
+   end else if (i >= 580 && i <= 660) begin
+    // Case 8C: Static 4-way corner (t==t-2==t+2 in luma, opposite-phase chroma),
+    // with +/-24 IRE 2D-comb c2 error so 2D candidates (k=0..3) beat k=6,7!
+    mem_cur[i]  = 19'(3840 + ch20);
+    mem_up[i]   = 19'(3840 - ch20);
+    mem_dn[i]   = 19'(3840 - ch20);
+    mem_prev[i] = 19'(3840 - ch20);
+    mem_pu[i]   = 19'(3840 + ch20);
+    mem_pd[i]   = 19'(3840 + ch20);
+    mem_next[i] = mem_prev[i]; mem_nu[i] = mem_pu[i]; mem_nd[i] = mem_pd[i];
+    if (i >= 605 && i <= 635) begin
+     // Inject opposite-phase 2D-comb error (+/-24 IRE) into cached_c2[0] vs [5,6]
+     mem_c2_cur[i] = 19'(ch20 + 3072);
+     mem_c2_p[i]   = 19'(-ch20 - 3072);
+     mem_c2_n[i]   = 19'(-ch20 - 3072);
+    end else begin
+     mem_c2_cur[i] = 19'(ch20);
+     mem_c2_p[i]   = 19'(-ch20);
+     mem_c2_n[i]   = 19'(-ch20);
+    end
+   end else if (i >= 700 && i <= 760) begin
+    // Case 8D: High-chroma (1.35x live DE25) diagonal V-notch: d_raw=13.5 IRE, d_vlp=5.7 IRE ->
+    // v8b C2_BEAT (d_raw<=15, d_vlp<=7.5, >>3) keeps alpha >= 850/1024!
+    automatic int c_cur = (i == 724 || i == 725) ? 2765 :
+                          (i == 722 || i == 723 || i == 726 || i == 727) ? -691 : 0;
+    automatic int c_up  = (i == 724) ? -1382 : 0;
+    automatic int y_cur = (i >= 722 && i <= 727) ? 7680 : 640;
+    mem_cur[i]  = 19'(y_cur + c_cur);
+    mem_up[i]   = 19'(y_cur + c_up);
+    mem_dn[i]   = 19'sd640;
+    mem_prev[i] = 19'(y_cur - c_cur);
+    mem_pu[i]   = 19'(y_cur - c_up);
+    mem_pd[i]   = 19'sd640;
+    mem_next[i] = mem_prev[i]; mem_nu[i] = mem_pu[i]; mem_nd[i] = mem_pd[i];
+    mem_c2_cur[i] = (i >= 722 && i <= 727) ? 19'(1280)  : 19'sd0;
+    mem_c2_p[i]   = (i >= 722 && i <= 727) ? 19'(-1280) : 19'sd0;
+    mem_c2_n[i]   = mem_c2_p[i];
+   end
+  end
+  @(posedge clk); ln_start <= 1'b1;
+  @(posedge clk); ln_start <= 1'b0;
+  begin
+   automatic int min_a_8a = 1024, max_a_8b = 0, min_a_8c = 1024, min_a_8d = 1024;
+   while (!ln_done) begin
+    @(posedge clk);
+    if (ln_ovalid) begin
+     automatic int a_now = int'(ln_odec[11:1]);
+     if (ln_opixel >= 10'd244 && ln_opixel <= 10'd246 && a_now < min_a_8a) min_a_8a = a_now;
+     if (ln_opixel >= 10'd420 && ln_opixel <= 10'd460 && a_now > max_a_8b) max_a_8b = a_now;
+     if (ln_opixel >= 10'd610 && ln_opixel <= 10'd630 && a_now < min_a_8c) min_a_8c = a_now;
+     if (ln_opixel >= 10'd724 && ln_opixel <= 10'd726 && a_now < min_a_8d) min_a_8d = a_now;
+    end
+   end
+   if (ln_fault || min_a_8a < 850 || max_a_8b != 0 || min_a_8c < 900 || min_a_8d < 850) begin
+    $display("FAIL Test 8 C2_BEAT+S3: min_a_8a=%0d(>=850) max_a_8b=%0d(==0) min_a_8c=%0d(>=900) min_a_8d=%0d(>=850)",
+             min_a_8a, max_a_8b, min_a_8c, min_a_8d);
+    $fatal(1);
+   end
+   $display("  [OK] Test 8: C2_BEAT notch min_a=%0d/1024 (hot 1.35x min_a=%0d/1024), 1L flash max_a=%0d/1024, S3 corner min_a=%0d/1024",
+            min_a_8a, min_a_8d, max_a_8b, min_a_8c);
+  end
+  full_vlp_rows = 1'b0;
 
   $display("PASS ALL PQ PACK 9 CHECKS");
   $finish;

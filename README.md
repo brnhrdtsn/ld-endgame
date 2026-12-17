@@ -48,8 +48,6 @@ Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-
 
 All **`ld-endgame`** frames below are live 720p59.94 HDMI captures from the DE25-Nano FPGA, frame-matched and pixel-aligned against **`ld-decode`** (`ntsc3d` + dropout correction, NR off), **`museld`** (`--nr off` and `--nr low`), and (where captured from the same player) the **LaserDisc player's composite output**. Both **raw (`DNR Off`)** and **DNR-enabled** outputs are shown side by side for apples-to-apples comparison.
 
-> **Capture note:** The DE25-Nano outputs standard CEA-861 limited-range (`16–235`) HDMI video. The USB HDMI capture card + OBS pipeline used for these screenshots maps pure FPGA black (`16, 16, 16`) to approximately `(6, 6, 6)` instead of `(0, 0, 0)`, giving the `ld-endgame` captures a slight `+6` black-level floor compared to `ld-decode` and `museld` (which render full-range `0–255` directly in software). On an HDMI TV, `16` renders as true black.
-
 ### LightYears Reference Patterns (SMPTE Color Bars, Multiburst & Crosshatch — All NR Off)
 *Pure raw decoder comparison (`DNR Off` on all three decoders): live `ld-endgame` delivers clean SMPTE bar transitions with zero dot crawl, resolves the 4.2 MHz multiburst packet cleanly with minimal cross-color rainbowing, and holds `0.0044 px` RMS vertical line straightness on the crosshatch pattern (archival `.ldf` RF capture; no composite output).*
 
@@ -79,12 +77,12 @@ Canonical project: [`fpga/audio_video_board.qpf`](fpga/audio_video_board.qpf) (Q
 
 | Metric | Measured | Device Limit | Status |
 |---|---|---|---|
-| ALMs | 43,116 | 46,800 (92%, 3,684 free) | PASS |
-| LABs | 4,627 | 4,680 | PASS |
+| ALMs | 43,474 | 46,800 (93%, 3,326 free) | PASS |
+| LABs | 4,643 | 4,680 | PASS |
 | M20K RAM blocks | 335 | 358 (94%, 23 free) | PASS |
-| Physical DSP Blocks Needed | 122 | 188 (65%, 66 free) | PASS |
+| Physical DSP Blocks Needed | 121 | 188 (64%, 67 free) | PASS |
 | IOPLLs | 7 | 11 (5/5 HVIO) | PASS |
-| Worst setup slack (`240 / 80 / 155 / 74.17 / 100 MHz`) | `+0.093 / +0.390 / +1.519 / +2.194 / +2.185 ns` | `≥ 0.000 ns` (`0.000 ns` TNS) | PASS |
+| Worst setup slack (`240 / 80 / 155 / 74.17 / 100 MHz`) | `+0.138 / +0.407 / +1.420 / +2.646 / +2.319 ns` | `≥ 0.000 ns` (`0.000 ns` TNS) | PASS |
 | Post-fit timing & CDC signoff (`signoff.tcl`) | `0` STA violations, `0` unconstrained paths, `0` async CDC High DRC | PASS | PASS |
 | Standalone QSPI cold boot (`MSEL=001` AS Fast) | `0xC0000089`, `fpga0=operating`, 4/4 services active | Zero errors | VERIFIED |
 

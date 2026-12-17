@@ -452,7 +452,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE "rtl/audio_video_board.sv"
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/reset_sync.sv"
 set_global_assignment -name SDC_FILE "constraints/hdmi_board.sdc"
 set_global_assignment -name SDC_FILE "constraints/hps_analog_stream_cdc.sdc"
-set_global_assignment -name SEED 13
+set_global_assignment -name SEED 16
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/qsys_top.sv"
 set_global_assignment -name QSYS_FILE "ip/hps_subsys/hps_subsys.qsys"
 set_global_assignment -name IP_FILE "ip/hps_subsys/ip/hps_subsys/agilex_hps.ip"
