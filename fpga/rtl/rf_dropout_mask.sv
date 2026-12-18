@@ -12,6 +12,7 @@ module rf_dropout_mask (
     output wire pixel_shallow
 );
     logic [20:0] sum;
+    logic [17:0] min_p;
     logic [9:0]  ire_sum;
     logic [63:0] previous;
     logic started;
@@ -37,8 +38,12 @@ module rf_dropout_mask (
                         + (otf_drop[2] ? {3'd0, typ32, 2'b00} : 18'd0)
                         + (otf_drop[3] ? {2'd0, typ32, 3'b000}: 18'd0);
     wire [17:0] typical_eff = (typical > otf_sub) ? (typical - otf_sub) : 18'd0;
-    // 6/32 (18.75%) seed catches deep fades; 19/32 (59.4%) shallow flag feeds downstream Bayesian fusion.
-    wire seed = mean_power < (typical_eff >> 3) + (typical_eff >> 4);
+    wire [17:0] group_min = (power_sample < min_p) ? power_sample : min_p;
+    // 6/32 (18.75%) mean seed catches deep fades; narrow complete RF null (< 1/32 = 3.1% power
+    // with group mean < 1/2) catches 2-5 sample FM-click pits that dilute across 8 samples.
+    // 19/32 (59.4%) shallow flag feeds downstream Bayesian fusion.
+    wire deep_null = (group_min < (typical_eff >> 5)) && (mean_power < (typical_eff >> 1));
+    wire seed = (mean_power < (typical_eff >> 3) + (typical_eff >> 4)) || deep_null;
     wire shoulder = mean_power < (typical_eff >> 2) + (typical_eff >> 4);
     wire shallow_now = mean_power < (typical_eff >> 1) + (typical_eff >> 4) + (typical_eff >> 5);
     wire group_tick = valid && sequential && complete_group && (&rf_index[2:0]);
@@ -78,9 +83,11 @@ module rf_dropout_mask (
             previous <= rf_index;
             if (!sequential || rf_index[2:0] == 0) begin
                 sum <= {3'b0,power_sample};
+                min_p <= power_sample;
                 ire_sum <= {3'b0,rf_ire_u};
             end else begin
                 sum <= total;
+                if (power_sample < min_p) min_p <= power_sample;
                 ire_sum <= ire_total;
             end
             if (!sequential || rf_index[2:0] == 0)

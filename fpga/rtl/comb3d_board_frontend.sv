@@ -30,15 +30,16 @@ module comb3d_board_frontend(
   .burst_correction(),.burst_phase(),.burst_state(),.burst_overrun(),.burst_reference_reset(),
   .burst_discontinuous(),.burst_good(),.burst_valid(),.request_expired(),.out_slope(),
   .out_reference_reset(),.out_burst_state(),.out_burst_locked(),.out_discontinuous(color_line_gap),.out_line_phase(),.out_clipped());
- wire fv,fg,f_strong; wire signed [15:0] fp; wire [7:0] f_amp; wire [63:0] fl;
- burst32_phase color_burst(.clk,.reset,.cancel(tc),.sample_valid(tv),.sample_good(tg),
-  .line_gap(color_line_gap),.sample_data(ts),.pixel(tx),.sample_line(tl),
-  .meta_valid(mv),.meta_good(mg),.meta_known(mk),.meta_parity(mp),.meta_slot(ms),.meta_line(ml),
-  .out_valid(fv),.out_good(fg),.out_strong(f_strong),.out_phase(fp),.out_amp(f_amp),.out_line(fl));
  wire rf_mask_q, rf_shallow_q;
  rf_dropout_mask rf_mask(.clk,.reset,.valid(burst_rf_valid),.rf_index(burst_rf_index),
    .power_sample(rf_power),.rf_sample(burst_rf_sample),.fm_rep_valid,.fm_rep_group,.pixel_index(ti),
    .pixel_mask(rf_mask_q),.pixel_shallow(rf_shallow_q));
+ wire fv,fg,f_strong; wire signed [15:0] fp; wire [7:0] f_amp; wire [63:0] fl;
+ burst32_phase color_burst(.clk,.reset,.cancel(tc),.sample_valid(tv),.sample_good(tg),
+  .sample_rf_bad_q(rf_mask_q),
+  .line_gap(color_line_gap),.sample_data(ts),.pixel(tx),.sample_line(tl),
+  .meta_valid(mv),.meta_good(mg),.meta_known(mk),.meta_parity(mp),.meta_slot(ms),.meta_line(ml),
+  .out_valid(fv),.out_good(fg),.out_strong(f_strong),.out_phase(fp),.out_amp(f_amp),.out_line(fl));
  wire [8:0] luma_gain_q8;
  comb3d_board_preprocess producer(.rf_mask_q,.rf_shallow_q,.fast_clk(sync_fast_clk),.clk,.reset,.source_restart(1'b0),.abort_capture(tc),
   .finish(finish&&dp&&!fv),

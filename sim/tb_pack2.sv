@@ -130,14 +130,25 @@ module tb_pack2;
  );
 
  int seen_rows;
- logic [63:0] seen_line[0:7], seen_field[0:7];
- logic [8:0] seen_slot[0:7];
+ logic [63:0] seen_line[0:15], seen_field[0:15];
+ logic [8:0] seen_slot[0:15];
+ logic signed [18:0] seen_max_c2[0:15];
  always @(posedge clk) begin
-  if (!pp_rst && pp_ov && pp_ox == 10'd0) begin
-   seen_line[seen_rows] <= pp_ol;
-   seen_field[seen_rows] <= pp_of;
-   seen_slot[seen_rows] <= pp_oslot;
-   seen_rows <= seen_rows + 1;
+  if (pp_rst) begin
+   for (int k = 0; k < 16; k++) seen_max_c2[k] <= 19'sd0;
+  end else if (pp_ov) begin
+   if (pp_ox == 10'd0) begin
+    seen_line[seen_rows] <= pp_ol;
+    seen_field[seen_rows] <= pp_of;
+    seen_slot[seen_rows] <= pp_oslot;
+    seen_max_c2[seen_rows] <= 19'sd0;
+    seen_rows <= seen_rows + 1;
+   end else if (seen_rows > 0 && pp_ox >= 10'd8 && pp_ox <= 10'd24) begin
+    logic signed [18:0] abs_c2;
+    abs_c2 = pp_oc2 < 0 ? -pp_oc2 : pp_oc2;
+    if (abs_c2 > seen_max_c2[seen_rows - 1])
+     seen_max_c2[seen_rows - 1] <= abs_c2;
+   end
   end
  end
 
@@ -261,6 +272,49 @@ module tb_pack2;
            i, seen_line[i], seen_field[i], seen_slot[i], exp_l, exp_f, exp_s);
   end
   $display("PASS R-6: comb3d_board_preprocess 80 MHz sequential tag/field scanner (7/7 wrapped rows exact)");
+
+  // =========================================================================
+  // 3b) 1-sided 2D vertical comb fallback across dropped / phase-bad row
+  // =========================================================================
+  // Sharp vertical B&W step (0 -> +80 IRE at x=16): raw 1D fallback[0] produces
+  // massive false chroma (~2560 Q7), while 1-sided 2D vertical comb cancels it to 0!
+  pp_finish <= 1'b0;
+  pp_rst = 1; repeat (4) @(posedge clk); pp_rst = 0; repeat (3) @(posedge clk);
+  seen_rows = 0;
+  // Feed slots 60, 61, [62 DROPPED], 63, 64, 65 (phase_good=0 on 65!), 66, 67
+  begin
+   automatic logic [8:0] test_slots[0:6] = '{9'd60, 9'd61, 9'd63, 9'd64, 9'd65, 9'd66, 9'd67};
+   automatic logic       test_pgood[0:6] = '{1'b1,  1'b1,  1'b1,  1'b1,  1'b0,  1'b1,  1'b1};
+   for (i = 0; i < 7; i++) begin
+    logic [63:0] lid;
+    logic [8:0] sl;
+    lid = 64'h2000_0000_0000_0000 + i;
+    sl  = test_slots[i];
+    for (p = 0; p < 32; p++) begin
+     pp_iv <= 1'b1; pp_ix <= p[9:0]; pp_il <= lid;
+     pp_is <= (p >= 16) ? 24'sd327680 : 24'sd0; // sharp +80 IRE B&W vertical edge
+     if (p == 10) begin
+      pp_mv <= 1'b1; pp_ml <= lid; pp_mf <= 64'hCCCC_0000_0000_0003; pp_ms <= sl; pp_mk <= 1'b1; pp_mp <= 1'b0;
+      pp_dv <= 1'b1; pp_dl <= lid; pp_dp <= (sl[0] ? -16'sd32768 : 16'sd0); pp_dg <= test_pgood[i];
+     end else begin
+      pp_mv <= 1'b0; pp_dv <= 1'b0;
+     end
+     @(posedge clk);
+    end
+    pp_iv <= 1'b0; pp_mv <= 1'b0; pp_dv <= 1'b0;
+    repeat (140) @(posedge clk);
+   end
+   pp_finish <= 1'b1;
+   repeat (500) @(posedge clk);
+   if (seen_rows !== 7) $fatal(1, "1-sided 2D comb emitted %0d rows (expected 7)", seen_rows);
+   // Flanking rows around dropped slot 62 (slots 61 & 63 = idx 1 & 2) AND around phase-bad slot 65
+   // (slots 64 & 66 = idx 3 & 5) MUST cancel the vertical B&W edge to 0 (not 1D fallback ~2560)!
+   if (seen_max_c2[1] !== 19'sd0) $fatal(1, "Slot 61 (above dropped 62) leaked 1D chroma max|c2|=%0d", seen_max_c2[1]);
+   if (seen_max_c2[2] !== 19'sd0) $fatal(1, "Slot 63 (below dropped 62) leaked 1D chroma max|c2|=%0d", seen_max_c2[2]);
+   if (seen_max_c2[3] !== 19'sd0) $fatal(1, "Slot 64 (above phase-bad 65) leaked 1D chroma max|c2|=%0d", seen_max_c2[3]);
+   if (seen_max_c2[5] !== 19'sd0) $fatal(1, "Slot 66 (below phase-bad 65) leaked 1D chroma max|c2|=%0d", seen_max_c2[5]);
+   $display("PASS R-6b: comb3d_board_preprocess 1-sided 2D comb cancels flanking B&W edge (max|c2|=0 across dropped & phase-bad rows)");
+  end
 
   // =========================================================================
   // 4) R-8: ntsc_fm_iir_section 5-DSP bit-exact check over 500 samples

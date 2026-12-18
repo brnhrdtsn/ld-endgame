@@ -1327,13 +1327,14 @@ module comb3d_board_line #(
 
    // --- DOC Stage 0 @ t == 0 (lightweight decision + supp0_r / pair_ok_r; NO blend4_20!) ---
    if (t == 4'd0) begin
-    logic in_ap, use_1s_p, use_1s_n, sh_ok, sh_boost, sh_click, sh_snow, d_act;
+    logic in_ap, use_1s_p, use_1s_n, sh_ok, sh_boost, sh_click, sh_c_click, rep_c_click, sh_snow, d_act;
+    logic c_t2_valid, c_t2_achrom;
     logic signed [21:0] sp_pay;
     logic [6:0] doc_ag;
     logic [2:0] w2, w1, wy, wc;
-    logic signed [19:0] c_sp_q7, y_sp_q7, y_dn_q7, c_dn_q7;
-    logic signed [20:0] y_err_s, y_oth_s;
-    logic [20:0] y_err_abs, y_oth_abs;
+    logic signed [19:0] c_sp_q7, y_sp_q7, y_dn_q7, c_dn_q7, c_t2_q7;
+    logic signed [20:0] y_err_s, y_oth_s, c_err_s, c_pn_s, c_t2_err_s;
+    logic [20:0] y_err_abs, y_oth_abs, c_err_abs, c_pn_abs, c_t2_err_abs;
     logic [7:0]  y_err_half_q2;
     logic oth_ok, v_same_sign, v_corrob_clk, v_corrob_snw;
     logic supp0, supp5, supp6;
@@ -1354,11 +1355,12 @@ module comb3d_board_line #(
     wy = 3'd0; wc = 3'd0;
     c_sp_q7 = 20'($signed(sp_pay[21:2]));
     y_sp_q7 = 20'($signed(orig_x_r[23:5])) - c_sp_q7;
+    c_t2_q7 = 20'(-((20'(doc_cp) + 20'(doc_cn) + 20'sd1) >>> 1));
     y_dn_q7 = y_sp_q7; c_dn_q7 = c_sp_q7;
     if (w2 >= 3'd2) begin
      wy = w2; wc = (po_2_12_f && po_2_15_f) ? w2 : 3'd0;
      y_dn_q7 = 20'((21'(doc_yp) + 21'(doc_yn) + 21'sd1) >>> 1);
-     c_dn_q7 = 20'(-((20'(doc_cp) + 20'(doc_cn) + 20'sd1) >>> 1));
+     c_dn_q7 = c_t2_q7;
     end else if (doc_clean_cnt >= 4'd8 && (use_1s_p || use_1s_n) && (w1 != 3'd0)) begin
      wy = w1;
      if (use_1s_p) begin
@@ -1369,7 +1371,7 @@ module comb3d_board_line #(
     end else if (w2 != 3'd0) begin
      wy = w2; wc = (po_2_12_f && po_2_15_f) ? w2 : 3'd0;
      y_dn_q7 = 20'((21'(doc_yp) + 21'(doc_yn) + 21'sd1) >>> 1);
-     c_dn_q7 = 20'(-((20'(doc_cp) + 20'(doc_cn) + 20'sd1) >>> 1));
+     c_dn_q7 = c_t2_q7;
     end
 
     y_err_s       = 21'(y_sp_q7) - 21'(y_dn_q7);
@@ -1390,19 +1392,43 @@ module comb3d_board_line #(
     sh_click      = sh_ok && v_corrob_clk && (y_err_abs > 21'd512) &&
                     ((w2 >= 3'd2) || (doc_clean_cnt >= 4'd8 && (use_1s_p || use_1s_n) && (w1 >= 3'd3) &&
                                       (!oth_ok || y_oth_abs > 21'd512)));
+    c_err_s       = 21'(c_sp_q7) - 21'(c_dn_q7);
+    c_err_abs     = c_err_s[20] ? 21'(-c_err_s) : 21'(c_err_s);
+    c_pn_s        = 21'(doc_cp) - 21'(doc_cn);
+    c_pn_abs      = c_pn_s[20] ? 21'(-c_pn_s) : 21'(c_pn_s);
+    c_t2_err_s    = 21'(c_sp_q7) - 21'(c_t2_q7);
+    c_t2_err_abs  = c_t2_err_s[20] ? 21'(-c_t2_err_s) : 21'(c_t2_err_s);
+    c_t2_valid    = doc_p_ok && doc_n_ok && po_2_12_f && po_2_15_f && (c_pn_abs <= 21'd1024);
+    c_t2_achrom   = (doc_cp >= -19'sd768) && (doc_cp <= 19'sd768) &&
+                    (doc_cn >= -19'sd768) && (doc_cn <= 19'sd768);
+    // Shallow-fade chroma click: RF power dipped (< 19/32), both t+-2 donors are phase-opposite
+    // and agree in luma (w2 >= 3) and chroma (|doc_cp - doc_cn| <= 8 IRE), yet spatial chroma
+    // jumped by > 12 IRE (1536 Q7). Replaces corrupt chroma cleanly while preserving luma.
+    sh_c_click    = in_ap && orig_x_r[26] && !orig_x_r[25] && orig_x_r[24] &&
+                    (w2 >= 3'd3) && po_2_12_f && po_2_15_f &&
+                    (c_pn_abs <= 21'd1024) && (c_err_abs > 21'd1536);
+    // Moving-dropout chroma click:
+    //  - Deep dropout / 1-fsc bridged pixel (orig_x_r[25]==1) where motion left wc < 4, yet t+-2
+    //    donors agree in chroma (<= 8 IRE) while spatial chroma jumped > 12 IRE (1536 Q7).
+    //  - Moving shallow fade (orig_x_r[26]==1, w2 < 3) where t+-2 donors are near-achromatic
+    //    (|doc_cp|, |doc_cn| <= 6 IRE) while spatial chroma jumped > 16 IRE (2048 Q7).
+    // Replaces only corrupt chroma with c_t2_q7 (luma weight wy untouched -> zero motion ghosting).
+    rep_c_click   = in_ap && orig_x_r[24] && c_t2_valid && (
+                    (orig_x_r[25] && (wc < 3'd4) && (c_t2_err_abs > 21'd1536)) ||
+                    (orig_x_r[26] && !orig_x_r[25] && (w2 < 3'd3) && c_t2_achrom && (c_t2_err_abs > 21'd2048)));
     sh_snow       = sh_boost && v_corrob_snw && (y_err_abs > 21'd192) && !sh_click;
-    d_act     = in_ap && orig_x_r[24] && ((orig_x_r[25] && (wy != 3'd0)) || sh_click || sh_snow);
+    d_act     = in_ap && orig_x_r[24] && ((orig_x_r[25] && (wy != 3'd0)) || sh_click || sh_snow || sh_c_click || rep_c_click);
 
     doc_active_r    <= d_act;
-    shallow_click_r <= sh_click;
+    shallow_click_r <= sh_click || sh_c_click || rep_c_click;
     shallow_snow_r  <= sh_snow;
     shallow_boost_r <= sh_boost;
-    doc_wyeff_r     <= sh_snow ? 3'd2 : wy;
-    doc_wceff_r     <= sh_snow ? ((po_2_12_f && po_2_15_f) ? 3'd2 : 3'd0) : wc;
+    doc_wyeff_r     <= ((sh_c_click || rep_c_click) && !sh_click && !sh_snow && !(orig_x_r[25] && (wy != 3'd0))) ? 3'd0 : (sh_snow ? 3'd2 : wy);
+    doc_wceff_r     <= rep_c_click ? 3'd4 : (sh_snow ? ((po_2_12_f && po_2_15_f) ? 3'd2 : 3'd0) : wc);
     doc_ysp_r       <= y_sp_q7;
     doc_csp_r       <= c_sp_q7;
     doc_ydn_r       <= y_dn_q7;
-    doc_cdn_r       <= c_dn_q7;
+    doc_cdn_r       <= rep_c_click ? c_t2_q7 : c_dn_q7;
 
     supp0 = (cur_x >= 13'sd1 && cur_x < WIDTH - 1) &&
             c2_good_bits[0][u5(cur_x)] && c2_good_bits[0][u5(cur_x - 13'sd1)] && c2_good_bits[0][u5(cur_x + 13'sd1)] &&

@@ -300,7 +300,9 @@ module tb_fm_repair_1fsc_bridge;
         $display("PASS T4C: peak-white 14.5%% OTF stroke + 1-sample dip immune; real 5%% dropout caught");
 
         // ---------------------------------------------------------------------
-        // Test 5: Long scratch (140 RF samples > 96 -> clean causal 1-fsc fallback)
+        // Test 5: Long scratch (140 RF samples > MAX_BRIDGE=64) -> caps causal
+        // bridge at 64 samples so long radial scratches defer to 2D/3D DOC
+        // without smearing 300+ px black/white streaks!
         // ---------------------------------------------------------------------
         do_reset(1'b0);
         for (n = 0; n < 1000; n = n + 1) begin
@@ -313,16 +315,51 @@ module tb_fm_repair_1fsc_bridge;
         end
         drain_all();
         if (cap_n != 1000) $fatal(1, "FAIL T5: expected 1000 outputs, got %0d", cap_n);
+        rep_cnt = 0;
         max_err = 0.0;
-        for (n = 350; n < 490; n = n + 1) begin
-            if (!cap_rep[n]) $fatal(1, "FAIL T5: missed long scratch at n=%0d", n);
-            ref_val = chroma_sine(n, 50.0, 30.0);
-            err_ire = real'(cap_sample[n] - ref_val) / 4096.0;
-            if (err_ire < 0.0) err_ire = -err_ire;
-            if (err_ire > max_err) max_err = err_ire;
+        for (n = 340; n < 500; n = n + 1) begin
+            if (cap_rep[n]) begin
+                rep_cnt = rep_cnt + 1;
+                ref_val = chroma_sine(n, 50.0, 30.0);
+                err_ire = real'(cap_sample[n] - ref_val) / 4096.0;
+                if (err_ire < 0.0) err_ire = -err_ire;
+                if (err_ire > max_err) max_err = err_ire;
+            end
         end
-        if (max_err > 10.0) $fatal(1, "FAIL T5: long scratch causal error %.2f IRE (>10.0)", max_err);
-        $display("PASS T5: 140-sample long scratch causal 1-fsc fallback (max_err=%.2f IRE, fallback_cnt=%0d)", max_err, rejected_intervals);
+        if (rep_cnt != 64) $fatal(1, "FAIL T5: expected bridge capped at 64 samples, got %0d", rep_cnt);
+        if (max_err > 8.0) $fatal(1, "FAIL T5: bridged prefix error %.2f IRE (>8.0)", max_err);
+        if (rejected_intervals < 70) $fatal(1, "FAIL T5: expected rejected_intervals >= 70, got %0d", rejected_intervals);
+        $display("PASS T5: 140-sample long scratch capped at 64 samples (max_err=%.2f IRE, rejected=%0d)", max_err, rejected_intervals);
+
+        // ---------------------------------------------------------------------
+        // Test 7 (NOTLD HSYNC protection): 30 us (1200-sample) radial scratch
+        // starting in +50 IRE active video and straddling an intact -40 IRE
+        // 188-sample HSYNC pulse MUST preserve 100% of HSYNC and never smear
+        // -40 IRE sync tip forward into the 0 IRE back porch!
+        // ---------------------------------------------------------------------
+        do_reset(1'b0);
+        for (n = 0; n < 1800; n = n + 1) begin
+            if (n >= 420 && n < 608)
+                smp_v = -24'sd40 * 24'sd4096; // intact -40 IRE HSYNC (188 samples = 4.7 us)
+            else if (n >= 608 && n < 700)
+                smp_v = 24'sd0;               // 0 IRE back porch
+            else
+                smp_v = 24'sd50 * 24'sd4096;  // +50 IRE active video
+            // Radial scratch starts 20 samples before HSYNC and lasts 1000 samples (25 us)!
+            pwr_v = (n >= 400 && n < 1400) ? 18'd200 : 18'd4000;
+            send_sample(64'(n), smp_v, pwr_v, 1'b1, 1'b1, 1'b1);
+        end
+        drain_all();
+        if (cap_n != 1800) $fatal(1, "FAIL T7: expected 1800 outputs, got %0d", cap_n);
+        for (n = 420; n < 608; n = n + 1) begin
+            if (cap_rep[n] || cap_sample[n] !== (-24'sd40 * 24'sd4096))
+                $fatal(1, "FAIL T7: HSYNC corrupted at n=%0d (rep=%0d, val=%.1f IRE)", n, cap_rep[n], real'(cap_sample[n])/4096.0);
+        end
+        for (n = 608; n < 700; n = n + 1) begin
+            if (cap_rep[n] || cap_sample[n] !== 24'sd0)
+                $fatal(1, "FAIL T7: sync tip smeared into back porch at n=%0d (rep=%0d, val=%.1f IRE)", n, cap_rep[n], real'(cap_sample[n])/4096.0);
+        end
+        $display("PASS T7: NOTLD 25us radial scratch across HSYNC preserved 188/188 HSYNC samples & 0 back-porch smear");
 
         // ---------------------------------------------------------------------
         // Test 6: High-gain player (10x higher RF power = 40,000) + index discontinuity recovery

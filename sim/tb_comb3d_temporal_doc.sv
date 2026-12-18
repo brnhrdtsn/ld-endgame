@@ -24,11 +24,13 @@ module tb_comb3d_temporal_doc;
     logic [19:0] mem_c2[0:6][0:WIDTH-1];
     logic signed [5:0] mem_res[0:WIDTH-1];
     logic mem_rep[0:WIDTH-1];
+    logic mem_sh[0:WIDTH-1];
 
     logic [19:0] row_data[0:16];
     logic [19:0] cached_c2[0:6];
     logic signed [5:0] original_residual;
     logic original_repaired;
+    logic original_shallow;
     logic [16:0] row_valid = 17'h1ffff;
     logic [16:0] row_phase_good = 17'h1ffff;
     logic signed [15:0] row_phase[0:16];
@@ -40,6 +42,7 @@ module tb_comb3d_temporal_doc;
             for (int s = 0; s < 7; s++)  cached_c2[s] <= mem_c2[s][cache_x];
             original_residual <= mem_res[cache_x];
             original_repaired <= mem_rep[cache_x];
+            original_shallow  <= mem_sh[cache_x];
         end
     end
 
@@ -53,7 +56,7 @@ module tb_comb3d_temporal_doc;
         .fast_clk,
         .clk, .reset, .start, .ready,
         .row_data, .cached_c2, .row_valid, .row_phase_good, .row_phase,
-        .original_residual, .original_repaired, .scene_pair_good,
+        .original_residual, .original_repaired, .original_shallow, .scene_pair_good,
         .cache_read, .cache_x,
         .out_valid(line_valid), .out_ready(blend_ready),
         .out_y(line_y), .out_c(line_c), .out_good(line_good), .out_pixel(line_pixel),
@@ -116,6 +119,7 @@ module tb_comb3d_temporal_doc;
 
             mem_res[x] = 6'sd0;
             mem_rep[x] = 1'b0;
+            mem_sh[x]  = 1'b0;
         end
     endtask
 
@@ -234,6 +238,92 @@ module tb_comb3d_temporal_doc;
             $fatal(1, "Test 4 non-opposite phase DOC failed: Y=%.2f (exp 70), C=%.2f (exp 4)", out_y_ire[312], out_c_ire[312]);
         $display("[PASS] Test 4: Non-opposite phase restored luma Y=%.2f IRE while keeping safe spatial C=%.2f IRE",
                  out_y_ire[312], out_c_ire[312]);
+
+        // =====================================================================
+        // TEST 5: Shallow-fade chroma click (original_shallow=1, original_repaired=0):
+        //         Static B&W scene (Y=50 IRE, C=0 IRE in t+-2), current pixel has clean Y=50 IRE
+        //         but huge false 3.58 MHz chroma spike (C=40 IRE). MUST suppress chroma to ~0 IRE
+        //         while keeping clean Y=50 IRE!
+        // =====================================================================
+        clear_rows(50.0, 0.0, 50.0, 0.0, 50.0, 0.0, 1'b1, 1'b1);
+        for (x = 300; x <= 324; x++) begin
+            real ph_c;
+            ph_c = (x % 4 == 0) ? 1.0 : (x % 4 == 2) ? -1.0 : 0.0;
+            mem_row[2][x] = pack_q7(50.0 + 40.0 * ph_c);
+            mem_c2[0][x]  = pack_q7(40.0 * ph_c);
+            mem_sh[x]     = 1'b1;
+        end
+        run_one_line(1'b1);
+        err_y = (out_y_ire[312] > 50.0) ? (out_y_ire[312] - 50.0) : (50.0 - out_y_ire[312]);
+        err_c = (out_c_ire[312] > 0.0)  ?  out_c_ire[312]         : -out_c_ire[312];
+        if (err_y > 0.5 || err_c > 1.0)
+            $fatal(1, "Test 5 shallow chroma-click failed: Y=%.2f (exp 50), C=%.2f (exp 0)", out_y_ire[312], out_c_ire[312]);
+        $display("[PASS] Test 5: Shallow-fade chroma click suppressed (Y=%.2f IRE, C=%.2f IRE from +40 IRE spike)",
+                 out_y_ire[312], out_c_ire[312]);
+
+        // =====================================================================
+        // TEST 6: Clean saturated static color with shallow flag (Y=50, C=30 in t and t+-2):
+        //         MUST preserve full C=30 IRE with zero attenuation!
+        // =====================================================================
+        clear_rows(50.0, 30.0, 50.0, 30.0, 50.0, 30.0, 1'b1, 1'b1);
+        for (x = 300; x <= 324; x++) mem_sh[x] = 1'b1;
+        run_one_line(1'b1);
+        err_c = (out_c_ire[312] > 30.0) ? (out_c_ire[312] - 30.0) : (30.0 - out_c_ire[312]);
+        if (err_c > 0.5)
+            $fatal(1, "Test 6 clean saturated color attenuated! C=%.2f (exp 30.0)", out_c_ire[312]);
+        $display("[PASS] Test 6: Clean saturated color with shallow flag preserved intact (C=%.2f IRE)", out_c_ire[312]);
+
+        // =====================================================================
+        // TEST 7: Moving deep-dropout chroma click (mem_rep=1, w2==0 motion):
+        //         t-2=20 IRE, t=48 IRE, t+2=85 IRE (all B&W C=0), dropout injects +40 IRE chroma.
+        //         MUST preserve moving luma Y=48 IRE (zero ghosting) and suppress C to 0 IRE!
+        // =====================================================================
+        clear_rows(48.0, 0.0, 20.0, 0.0, 85.0, 0.0, 1'b1, 1'b1);
+        for (x = 300; x <= 324; x++) begin
+            real ph_c;
+            ph_c = (x % 4 == 0) ? 1.0 : (x % 4 == 2) ? -1.0 : 0.0;
+            mem_row[2][x] = pack_q7(48.0 + 40.0 * ph_c);
+            mem_c2[0][x]  = pack_q7(40.0 * ph_c);
+            mem_rep[x]    = 1'b1;
+        end
+        run_one_line(1'b1);
+        err_y = (out_y_ire[312] > 48.0) ? (out_y_ire[312] - 48.0) : (48.0 - out_y_ire[312]);
+        err_c = (out_c_ire[312] > 0.0)  ?  out_c_ire[312]         : -out_c_ire[312];
+        if (err_y > 0.5 || err_c > 1.0)
+            $fatal(1, "Test 7 moving deep-dropout chroma click failed: Y=%.2f (exp 48), C=%.2f (exp 0)", out_y_ire[312], out_c_ire[312]);
+        $display("[PASS] Test 7: Moving deep-dropout chroma click suppressed (Y=%.2f IRE preserved, C=%.2f IRE)", out_y_ire[312], out_c_ire[312]);
+
+        // =====================================================================
+        // TEST 8: Moving shallow-fade chroma click on B&W (mem_sh=1, mem_rep=0, w2==0 motion):
+        //         MUST preserve moving luma Y=48 IRE and suppress +40 IRE chroma spike to 0 IRE!
+        // =====================================================================
+        clear_rows(48.0, 0.0, 20.0, 0.0, 85.0, 0.0, 1'b1, 1'b1);
+        for (x = 300; x <= 324; x++) begin
+            real ph_c;
+            ph_c = (x % 4 == 0) ? 1.0 : (x % 4 == 2) ? -1.0 : 0.0;
+            mem_row[2][x] = pack_q7(48.0 + 40.0 * ph_c);
+            mem_c2[0][x]  = pack_q7(40.0 * ph_c);
+            mem_sh[x]     = 1'b1;
+        end
+        run_one_line(1'b1);
+        err_y = (out_y_ire[312] > 48.0) ? (out_y_ire[312] - 48.0) : (48.0 - out_y_ire[312]);
+        err_c = (out_c_ire[312] > 0.0)  ?  out_c_ire[312]         : -out_c_ire[312];
+        if (err_y > 0.5 || err_c > 1.0)
+            $fatal(1, "Test 8 moving shallow-fade chroma click failed: Y=%.2f (exp 48), C=%.2f (exp 0)", out_y_ire[312], out_c_ire[312]);
+        $display("[PASS] Test 8: Moving shallow-fade chroma click suppressed (Y=%.2f IRE preserved, C=%.2f IRE)", out_y_ire[312], out_c_ire[312]);
+
+        // =====================================================================
+        // TEST 9: Moving saturated color with shallow flag (mem_sh=1, t-2/t/t+2 C=25 IRE):
+        //         MUST preserve moving luma Y=48 IRE and full saturated C=25 IRE!
+        // =====================================================================
+        clear_rows(48.0, 25.0, 20.0, 25.0, 85.0, 25.0, 1'b1, 1'b1);
+        for (x = 300; x <= 324; x++) mem_sh[x] = 1'b1;
+        run_one_line(1'b1);
+        err_y = (out_y_ire[312] > 48.0) ? (out_y_ire[312] - 48.0) : (48.0 - out_y_ire[312]);
+        err_c = (out_c_ire[312] > 25.0) ? (out_c_ire[312] - 25.0) : (25.0 - out_c_ire[312]);
+        if (err_y > 0.5 || err_c > 0.5)
+            $fatal(1, "Test 9 moving saturated color attenuated! Y=%.2f (exp 48), C=%.2f (exp 25)", out_y_ire[312], out_c_ire[312]);
+        $display("[PASS] Test 9: Moving saturated color with shallow flag preserved (Y=%.2f IRE, C=%.2f IRE)", out_y_ire[312], out_c_ire[312]);
 
         $display("PASS ALL COMB3D TEMPORAL DOC CHECKS");
         $finish;

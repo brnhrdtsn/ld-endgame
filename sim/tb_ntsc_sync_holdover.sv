@@ -133,6 +133,30 @@ module tb_ntsc_sync_holdover;
    end
    if (fields != 5 || !parity_known || field_parity !== 1'b0 || field_start !== exp_start)
     $fatal(1, "Fix3 Case C (pos=16 blackout) failed: fields=%0d par=%0d start=%0d exp=%0d", fields, field_parity, field_start, exp_start);
+
+   // Case D: Mid-line 4.5 us (180-sample) RF dropout inside active video (line ~60, hd=1480 < 2422).
+   // Must be ignored (0 bogus pulses, line_locked stays 1, real HSYNC at hd=2542 locks with missed_lines=0).
+   send_h_lines(60, 1480 - 189);
+   in_strobe = 0; @(negedge clk); saved = pulses;
+   pulse(180); // spurious mid-line H-width dropout at hd=1480
+   in_strobe = 0; @(negedge clk);
+   if (!line_locked || pulses != saved)
+    $fatal(1, "Case D mid-line dropout broke line_locked or emitted pulse! locked=%0d pulses=%0d/%0d", line_locked, pulses, saved);
+   flat(2542 - 1480 - 181); // land on genuine HSYNC at hd=2542
+   pulse(188);
+   in_strobe = 0; @(negedge clk);
+   if (!line_locked || pulses != saved + 1 || missed_lines != 0)
+    $fatal(1, "Case D genuine HSYNC after mid-line dropout failed! locked=%0d pulses=%0d/%0d missed=%0d", line_locked, pulses, saved + 1, missed_lines);
+
+   // Case E: Genuine sudden phase shift (-1000 samples) during active video MUST still unlock on line 2!
+   flat(1542 - 189); // pulse 1 at hd=1542 (ignored once by h_midline_noise)
+   pulse(188);
+   flat(2353);       // pulse 2 at hd=1542+2542=4084 (>= 2422, multiple==0 -> MUST unlock!)
+   pulse(188);
+   in_strobe = 0; @(negedge clk);
+   if (line_locked)
+    $fatal(1, "Case E genuine phase shift failed to unlock!");
+   $display("PASS: Case D mid-line HSYNC noise rejection + Case E genuine phase-shift unlock");
   end
   $display("PASS: bounded sync holdover, recovery, budget, idle, discontinuity, pulse/field rejection, timeout, and Fix #3 VSYNC specks");
   $finish;

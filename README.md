@@ -77,12 +77,12 @@ Canonical project: [`fpga/audio_video_board.qpf`](fpga/audio_video_board.qpf) (Q
 
 | Metric | Measured | Device Limit | Status |
 |---|---|---|---|
-| ALMs | 43,474 | 46,800 (93%, 3,326 free) | PASS |
-| LABs | 4,643 | 4,680 | PASS |
+| ALMs | 43,910 | 46,800 (94%, 2,890 free) | PASS |
+| LABs | 4,634 | 4,680 | PASS |
 | M20K RAM blocks | 335 | 358 (94%, 23 free) | PASS |
 | Physical DSP Blocks Needed | 121 | 188 (64%, 67 free) | PASS |
 | IOPLLs | 7 | 11 (5/5 HVIO) | PASS |
-| Worst setup slack (`240 / 80 / 155 / 74.17 / 100 MHz`) | `+0.138 / +0.407 / +1.420 / +2.646 / +2.319 ns` | `≥ 0.000 ns` (`0.000 ns` TNS) | PASS |
+| Worst setup slack (`240 / 80 / 155 / 74.17 / 100 MHz`) | `+0.023 / +0.323 / +1.071 / +2.148 / +2.194 ns` | `≥ 0.000 ns` (`0.000 ns` TNS) | PASS |
 | Post-fit timing & CDC signoff (`signoff.tcl`) | `0` STA violations, `0` unconstrained paths, `0` async CDC High DRC | PASS | PASS |
 | Standalone QSPI cold boot (`MSEL=001` AS Fast) | `0xC0000089`, `fpga0=operating`, 4/4 services active | Zero errors | VERIFIED |
 

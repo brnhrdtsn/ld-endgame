@@ -38,7 +38,8 @@ module fm_repair_1fsc_bridge (
     output logic       [31:0] rejected_intervals,
     output wire               drained
 );
-    localparam integer PRE_DELAY = 31; // 11 (center tap) + 16 (precursor) + 4 (dilation)
+    localparam integer PRE_DELAY  = 31; // 11 (center tap) + 16 (precursor) + 4 (dilation)
+    localparam integer MAX_BRIDGE = 64; // 1.6 us causal bridge cap (~22 TBC px); long scratches use 2D/3D DOC
 
     // -------------------------------------------------------------------------
     // Stream continuity & global pipeline advance
@@ -163,6 +164,7 @@ module fm_repair_1fsc_bridge (
     (* ramstyle = "M20K,no_rw_check" *) logic signed [23:0] fwd_buf [0:15];
     logic [3:0]         fwd_wp, fwd_warm;
     logic signed [23:0] fwd_d11, fwd_d12;
+    logic [6:0]         bridge_run;
 
     wire [3:0] fwd_raddr = fwd_wp - 4'd10;
     wire signed [28:0] fwd_13  = (29'(fwd_d11) <<< 3) + (29'(fwd_d11) <<< 2) + 29'(fwd_d11);
@@ -170,7 +172,18 @@ module fm_repair_1fsc_bridge (
     wire signed [28:0] fwd_sum = fwd_13 + fwd_3 + 29'sd8;
     wire signed [23:0] fwd_pred = fwd_sum[27:4];
 
-    wire               s2_repaired = s2_bad && (fwd_warm >= 4'd12);
+    // Protect HSYNC/VSYNC/EQ sync tips (-40 IRE nominal, [-56..-24] IRE window) from
+    // being overwritten by pre-HSYNC active video during radial scratches, and never smear
+    // a sync tip (< -24 IRE) forward into active video. Cap causal bridging to MAX_BRIDGE
+    // samples so long multi-microsecond disc scratches never smear edge luma across 300+ px.
+    wire signed [11:0] s2_raw_ire   = s2_raw_sample[23:12];
+    wire signed [11:0] fwd_pred_ire = fwd_pred[23:12];
+    wire               raw_in_sync  = (s2_raw_ire >= -12'sd56) && (s2_raw_ire <= -12'sd24);
+    wire               pred_in_sync = (fwd_pred_ire < -12'sd24);
+    wire               sync_veto    = raw_in_sync || pred_in_sync;
+    wire               bridge_cap_ok = (bridge_run < MAX_BRIDGE[6:0]);
+
+    wire               s2_repaired = s2_bad && (fwd_warm >= 4'd12) && !sync_veto && bridge_cap_ok;
     wire signed [23:0] fwd_val = s2_repaired ? fwd_pred : s2_raw_sample;
 
     always_ff @(posedge clk) begin
@@ -220,6 +233,7 @@ module fm_repair_1fsc_bridge (
 
             fwd_wp <= 4'd0;
             fwd_warm <= 4'd0;
+            bridge_run <= 7'd0;
             out_idx_ctr <= 64'd0;
             have_out_base <= 1'b0;
 
@@ -308,6 +322,9 @@ module fm_repair_1fsc_bridge (
                 if (stage2_fire) begin
                     fwd_wp <= fwd_wp + 4'd1;
                     if (fwd_warm < 4'd12) fwd_warm <= fwd_warm + 4'd1;
+                    if (!s2_bad)          bridge_run <= 7'd0;
+                    else if (sync_veto)   bridge_run <= MAX_BRIDGE[6:0];
+                    else if (s2_repaired) bridge_run <= bridge_run + 7'd1;
                     out_sample        <= fwd_val;
                     out_good          <= s2_supported;
                     out_original_good <= s2_orig_good;
@@ -316,6 +333,8 @@ module fm_repair_1fsc_bridge (
                     out_idx_ctr       <= out_idx_ctr + 64'd1;
                     if (s2_repaired && repaired_intervals != 32'hffffffff)
                         repaired_intervals <= repaired_intervals + 32'd1;
+                    else if (s2_bad && !s2_repaired && rejected_intervals != 32'hffffffff)
+                        rejected_intervals <= rejected_intervals + 32'd1;
                 end
             end
         end

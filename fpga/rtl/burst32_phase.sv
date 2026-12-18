@@ -1,6 +1,7 @@
 module burst32_phase (
     input logic clk, reset, cancel,
     input logic sample_valid, sample_good, line_gap,
+    input logic sample_rf_bad_q = 1'b0,
     input logic signed [23:0] sample_data,
     input logic [9:0] pixel,
     input logic [63:0] sample_line,
@@ -51,32 +52,44 @@ module burst32_phase (
     endfunction
 
     // CORDIC vectoring produces gain * 16 * 4096 counts per IRE of burst.
-    // ceil(1.646760258 * 16 * 4096 * {1.25,8}).
+    // ceil(1.646760258 * 16 * 4096 * {1.25, 8, 36}).
     localparam logic signed [29:0] WEAK_MIN = 30'sd134903;
     localparam logic signed [29:0] STRONG_MIN = 30'sd863377;
+    localparam logic signed [29:0] STRONG_MAX = 30'sd3885192; // 36 IRE peak (72 IRE p-p = 1.8x nominal)
+    localparam logic signed [15:0] PHASE_OUTLIER = 16'sd1024; // +/-5.625 deg (matches comb3d opposite())
+    localparam logic [2:0] HOLD_MAX = 3'd4; // Up to 4 consecutive burst-corrupted lines
     logic previous_strong, previous_parity;
     logic [8:0] previous_slot;
     logic signed [15:0] previous_phase;
+    logic [2:0] hold_run;
+    logic rf_check_q;
+    logic captured_gap;
     wire signed [15:0] predicted = previous_phase ^ 16'sh8000;
     wire signed [15:0] phase_error = phase - predicted;
     wire adjacent = previous_strong && meta_known && meta_parity == previous_parity &&
                     {1'b0, meta_slot} == {1'b0, previous_slot} + 10'd1;
     wire supported = state == MEASURED && window_good && window_line == meta_line;
-    wire strong_burst = supported && x >= STRONG_MIN;
-    wire hold_weak = supported && x >= WEAK_MIN && meta_good && adjacent &&
+    // Allow bounded multi-line predicted-phase holdover (up to HOLD_MAX lines) when an RF
+    // dropout or radial scratch corrupts the burst window (window_good == 0 via sample_good
+    // or sample_rf_bad_q, or measured amplitude/phase outlier > STRONG_MAX / +/-5.625 deg).
+    // Once hold_run reaches HOLD_MAX, holdover stops so a genuine phase step re-locks cleanly
+    // and persistent burst loss never cascades indefinitely.
+    wire can_hold = adjacent && meta_good && !captured_gap && (hold_run < HOLD_MAX);
+    wire burst_amp_ok = (x >= STRONG_MIN) && (x <= STRONG_MAX);
+    wire phase_outlier = can_hold && (phase_error < -PHASE_OUTLIER || phase_error > PHASE_OUTLIER);
+    wire strong_burst = supported && burst_amp_ok && !phase_outlier;
+    wire hold_weak = can_hold && supported && x >= WEAK_MIN && x < STRONG_MIN &&
                      phase_error >= -16'sd10922 && phase_error <= 16'sd10922;
-    // Allow 1-line predicted-phase holdover if an RF dropout corrupts the burst window
-    // (window_good == 0) on an otherwise adjacent, gap-free line after a strong lock.
-    // previous_strong clears on holdover so holdover never cascades >1 line.
-    wire hold_dropout = state == MEASURED && !window_good && window_line == meta_line &&
-                        meta_good && adjacent;
-    wire hold_one = hold_weak || hold_dropout;
-    logic captured_gap;
+    wire hold_dropout = can_hold && state == MEASURED && !window_good && window_line == meta_line;
+    wire hold_outlier = can_hold && supported && (x > STRONG_MAX || (x >= STRONG_MIN && phase_outlier));
+    wire hold_one = hold_weak || hold_dropout || hold_outlier;
     always_ff @(posedge clk) begin
         out_valid <= 0;
         if (reset || cancel) begin
             state <= WAIT_WINDOW;
             previous_strong <= 0;
+            hold_run <= 3'd0;
+            rf_check_q <= 1'b0;
             out_good <= 0;
             out_strong <= 0;
             out_phase <= 0;
@@ -86,22 +99,39 @@ module burst32_phase (
             if (meta_valid) begin
                 out_valid <= 1;
                 out_line <= meta_line;
-                out_good <= strong_burst || (hold_one && !captured_gap);
+                out_good <= strong_burst || hold_one;
                 out_strong <= strong_burst;
-                out_phase <= strong_burst ? phase : (hold_one && !captured_gap ? predicted : 16'sd0);
+                out_phase <= strong_burst ? phase : (hold_one ? predicted : 16'sd0);
                 out_amp <= !strong_burst ? 8'd0 : core_amp8;
-                previous_strong <= strong_burst && meta_good && meta_known && !captured_gap;
+                if (strong_burst && meta_good && meta_known && !captured_gap) begin
+                    previous_strong <= 1'b1;
+                    hold_run <= 3'd0;
+                    previous_phase <= phase;
+                end else if (hold_one) begin
+                    previous_strong <= 1'b1;
+                    hold_run <= hold_run + 3'd1;
+                    previous_phase <= predicted;
+                end else begin
+                    previous_strong <= 1'b0;
+                    hold_run <= 3'd0;
+                    previous_phase <= phase;
+                end
                 previous_slot <= meta_slot;
                 previous_parity <= meta_parity;
-                previous_phase <= phase;
                 state <= WAIT_WINDOW;
+                rf_check_q <= 1'b0;
             end
             if (sample_valid && pixel == 0) begin
                 state <= WAIT_WINDOW;
-                if (line_gap) previous_strong <= 0;
+                rf_check_q <= 1'b0;
+                if (line_gap) begin
+                    previous_strong <= 0;
+                    hold_run <= 3'd0;
+                end
             end else if (sample_valid && pixel == 78) begin
                 // Reject rather than restart a window with a duplicate first coordinate.
                 window_good <= sample_good && state == WAIT_WINDOW;
+                rf_check_q <= 1'b1;
                 captured_gap <= line_gap;
                 window_line <= sample_line;
                 sum_i <= 0;
@@ -110,43 +140,49 @@ module burst32_phase (
                 core_q <= 0;
                 count <= 1;
                 state <= COLLECT;
-            end else if (!meta_valid) case (state)
-                COLLECT: if (sample_valid) begin
-                    window_good <= window_good && sample_good &&
-                                   pixel == 10'd78 + {5'b0,count} && sample_line == window_line;
-                    case (pixel[1:0])
-                        0: sum_q <= sum_q + sample_ext;
-                        1: sum_i <= sum_i + sample_ext;
-                        2: sum_q <= sum_q - sample_ext;
-                        3: sum_i <= sum_i - sample_ext;
-                    endcase
-                    if (pixel >= 10'd84 && pixel <= 10'd103) begin
+            end else if (!meta_valid) begin
+                rf_check_q <= 1'b0;
+                if (rf_check_q && sample_rf_bad_q)
+                    window_good <= 1'b0;
+                case (state)
+                    COLLECT: if (sample_valid) begin
+                        window_good <= window_good && !(rf_check_q && sample_rf_bad_q) && sample_good &&
+                                       pixel == 10'd78 + {5'b0,count} && sample_line == window_line;
+                        rf_check_q <= 1'b1;
                         case (pixel[1:0])
-                            0: core_q <= core_q + sample_ext;
-                            1: core_i <= core_i + sample_ext;
-                            2: core_q <= core_q - sample_ext;
-                            3: core_i <= core_i - sample_ext;
+                            0: sum_q <= sum_q + sample_ext;
+                            1: sum_i <= sum_i + sample_ext;
+                            2: sum_q <= sum_q - sample_ext;
+                            3: sum_i <= sum_i - sample_ext;
                         endcase
+                        if (pixel >= 10'd84 && pixel <= 10'd103) begin
+                            case (pixel[1:0])
+                                0: core_q <= core_q + sample_ext;
+                                1: core_i <= core_i + sample_ext;
+                                2: core_q <= core_q - sample_ext;
+                                3: core_i <= core_i - sample_ext;
+                            endcase
+                        end
+                        count <= count + 1'b1;
+                        if (count == 31) state <= INITIALIZE;
                     end
-                    count <= count + 1'b1;
-                    if (count == 31) state <= INITIALIZE;
-                end
-                INITIALIZE: begin
-                    x <= sum_i < 0 ? -30'($signed(sum_i)) : 30'($signed(sum_i));
-                    y <= sum_i < 0 ? -30'($signed(sum_q)) : 30'($signed(sum_q));
-                    phase <= sum_i < 0 ? 16'sh8000 : 16'd0;
-                    iteration <= 0;
-                    state <= ROTATE;
-                end
-                ROTATE: begin
-                    x <= y >= 0 ? x + (y >>> iteration) : x - (y >>> iteration);
-                    y <= y >= 0 ? y - (x >>> iteration) : y + (x >>> iteration);
-                    phase <= y >= 0 ? phase + angle(iteration) : phase - angle(iteration);
-                    iteration <= iteration + 1'b1;
-                    if (iteration == 15) state <= MEASURED;
-                end
-                default: ;
-            endcase
+                    INITIALIZE: begin
+                        x <= sum_i < 0 ? -30'($signed(sum_i)) : 30'($signed(sum_i));
+                        y <= sum_i < 0 ? -30'($signed(sum_q)) : 30'($signed(sum_q));
+                        phase <= sum_i < 0 ? 16'sh8000 : 16'd0;
+                        iteration <= 0;
+                        state <= ROTATE;
+                    end
+                    ROTATE: begin
+                        x <= y >= 0 ? x + (y >>> iteration) : x - (y >>> iteration);
+                        y <= y >= 0 ? y - (x >>> iteration) : y + (x >>> iteration);
+                        phase <= y >= 0 ? phase + angle(iteration) : phase - angle(iteration);
+                        iteration <= iteration + 1'b1;
+                        if (iteration == 15) state <= MEASURED;
+                    end
+                    default: ;
+                endcase
+            end
         end
     end
 endmodule

@@ -180,6 +180,13 @@ module ntsc_sync #(
         !v_skip_used && full_line_spacing && (position <= 5'd15) && (kind == expected_skip);
     wire v_bridged_last_eq = (SHORT_GAP_SAMPLES > 0) && (position == 5'd16) && expected_vertical_base &&
         !v_skip_used && (kind == 2'd1) && full_line_spacing;
+    // Reject mid-line spurious H-width RF dropouts (< 1 line after last_h) while firmly
+    // line-locked inside active picture (lines 20..250, where no half-line pulses exist).
+    // Preserves last_h/line_locked so the real HSYNC at multiple==1 locks with 0 dropped lines,
+    // while a genuine phase jump still unlocks on the very next line (hd >= 2422).
+    wire h_midline_noise = (SHORT_GAP_SAMPLES > 0) && (kind == 2'd1) &&
+        line_locked && parity_known && (position == 5'd0) && fd_active &&
+        h_delta_small && (hd < 14'd2422);
 
     always_ff @(posedge clk) begin
         pulse_valid <= 0;
@@ -257,7 +264,7 @@ module ntsc_sync #(
                 armed <= 1;
                 low <= 0;
                 if (low) begin
-                    if (kind != 0) begin
+                    if (kind != 0 && !h_midline_noise) begin
                         pulse_valid <= 1;
                         pulse_kind <= kind;
                         pulse_start <= rescue?predicted_start:low_start;

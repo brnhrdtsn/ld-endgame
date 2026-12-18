@@ -3,7 +3,7 @@
 //  1) PQ-2: fm_repair_eligibility accepts next-line lagged interior + bottom lines (up to 645k)
 //  2) PQ-3a: tbc_line_level centers [y-1, y, y+1] with [1, 2, 1]/4 and boundary [1, 1]/2
 //  3) PQ-5: bwdif_component rounds (+4096 >>> 13) with zero -0.5 LSB truncation bias
-//  4) PQ-6: burst32_phase 1-line dropout holdover (window_good==0) without cascading >1 line
+//  4) PQ-6: burst32_phase bounded 4-line dropout/RF-mask/phase-amp outlier holdover + re-lock
 //  5) ivtc_metric_reader: zero-stall 256-bit AXI read burst + tile repeat_peak accuracy
 module tb_pack1_pq_fixes;
  logic clk = 0;
@@ -53,21 +53,22 @@ module tb_pack1_pq_fixes;
  );
 
  // --- 4. PQ-6: burst32_phase ---
- logic bp_rst = 1, bp_sv = 0, bp_sg = 1, bp_gap = 0, bp_mv = 0, bp_mg = 1, bp_mk = 1, bp_mp = 0;
+ logic bp_rst = 1, bp_sv = 0, bp_sg = 1, bp_rfbad_q = 0, bp_gap = 0, bp_mv = 0, bp_mg = 1, bp_mk = 1, bp_mp = 0;
  logic [9:0] bp_px = 0;
  logic [63:0] bp_sl = 0, bp_ml = 0;
  logic [8:0] bp_ms = 0;
  logic signed [23:0] bp_s = 0;
- wire bp_ov, bp_og;
+ wire bp_ov, bp_og, bp_os;
  wire signed [15:0] bp_oph;
+ wire [7:0] bp_oamp;
  wire [63:0] bp_ol;
  burst32_phase u_bp(
   .clk, .reset(bp_rst), .cancel(1'b0),
-  .sample_valid(bp_sv), .sample_good(bp_sg), .line_gap(bp_gap),
+  .sample_valid(bp_sv), .sample_good(bp_sg), .sample_rf_bad_q(bp_rfbad_q), .line_gap(bp_gap),
   .pixel(bp_px), .sample_line(bp_sl), .sample_data(bp_s),
   .meta_valid(bp_mv), .meta_good(bp_mg), .meta_known(bp_mk), .meta_parity(bp_mp),
   .meta_slot(bp_ms), .meta_line(bp_ml),
-  .out_valid(bp_ov), .out_good(bp_og), .out_phase(bp_oph), .out_line(bp_ol)
+  .out_valid(bp_ov), .out_good(bp_og), .out_strong(bp_os), .out_phase(bp_oph), .out_amp(bp_oamp), .out_line(bp_ol)
  );
 
  // --- 5. R-1: ivtc_metric_reader ---
@@ -137,29 +138,39 @@ module tb_pack1_pq_fixes;
   end
  end
 
- task automatic feed_burst_line(input logic [63:0] lno, input logic [8:0] slot, input bit good_win, input bit is_strong);
-  for (int x = 0; x <= 110; x++) begin
+ task automatic feed_burst_line_ex(
+  input logic [63:0] lno, input logic [8:0] slot, input bit good_win,
+  input int amp_q12, input real deg_shift, input int rf_bad_px
+ );
+  real rad, phase0, s_val;
+  rad = deg_shift * 3.141592653589793 / 180.0;
+  for (int x = 0; x <= 111; x++) begin
    @(negedge clk);
-   bp_sv = 1; bp_px = x[9:0]; bp_sl = lno; bp_gap = 0;
-   bp_sg = (x >= 78 && x <= 109) ? good_win : 1'b1;
-   // 4fsc burst at +/-20 IRE (20*4096 = 81920) on strong, 0 on weak/dropout
-   if (is_strong && x >= 78 && x <= 109) begin
-    case ((x + int'(lno[0])*2) & 3)
-     0: bp_s = 24'sd81920;
-     1: bp_s = 24'sd0;
-     2: bp_s = -24'sd81920;
-     default: bp_s = 24'sd0;
-    endcase
-   end else bp_s = 24'sd0;
+   bp_rfbad_q = (rf_bad_px >= 0 && x == rf_bad_px + 1);
+   if (x <= 110) begin
+    bp_sv = 1; bp_px = x[9:0]; bp_sl = lno; bp_gap = 0;
+    bp_sg = (x >= 78 && x <= 109) ? good_win : 1'b1;
+    if (amp_q12 != 0 && x >= 78 && x <= 109) begin
+     phase0 = (real'((x + int'(lno[0])*2) & 3)) * 1.5707963267948966 + rad;
+     s_val = $cos(phase0) * real'(amp_q12);
+     bp_s = 24'($rtoi(s_val));
+    end else bp_s = 24'sd0;
+   end else begin
+    bp_sv = 0;
+   end
    @(posedge clk);
   end
-  @(negedge clk); bp_sv = 0;
+  @(negedge clk); bp_sv = 0; bp_rfbad_q = 0;
   repeat (25) @(posedge clk); // let CORDIC finish
   @(negedge clk);
   bp_mv = 1; bp_mg = 1; bp_mk = 1; bp_mp = 0; bp_ms = slot; bp_ml = lno;
   @(posedge clk);
   @(negedge clk); bp_mv = 0;
   #1;
+ endtask
+
+ task automatic feed_burst_line(input logic [63:0] lno, input logic [8:0] slot, input bit good_win, input bit is_strong);
+  feed_burst_line_ex(lno, slot, good_win, is_strong ? 81920 : 0, 0.0, -1);
  endtask
 
  task automatic cap_level_row(input logic [2:0] page, input logic [8:0] slot, input logic [2:0] fid, input int sync_ire_q7, input int porch_ire_q7);
@@ -218,21 +229,57 @@ module tb_pack1_pq_fixes;
   if (bw_px !== 8'd101) $fatal(1, "PQ-5 FAIL: BWDIF 100.5 expected 101 (rounded), got %0d", bw_px);
   $display("PASS PQ-5: bwdif_component unbiased +0.5 LSB rounding");
 
-  // 3) Test PQ-6: burst32_phase 1-line dropout holdover without cascading >1 line
+  // 3) Test PQ-6: burst32_phase bounded 4-line dropout / RF-mask / outlier holdover & re-lock
   feed_burst_line(64'd10, 9'd40, 1'b1, 1'b1);
-  if (!bp_og) $fatal(1, "PQ-6 FAIL: strong line 10 did not lock!");
+  if (!bp_og || !bp_os) $fatal(1, "PQ-6 FAIL: strong line 10 did not lock!");
   begin
-   logic signed [15:0] ph10;
+   logic signed [15:0] ph10, ph_exp;
    ph10 = bp_oph;
-   // Line 11: RF dropout in burst window (window_good=0) -> MUST hold predicted phase (ph10 ^ 0x8000)!
-   feed_burst_line(64'd11, 9'd41, 1'b0, 1'b0);
-   if (!bp_og || bp_oph !== (ph10 ^ 16'sh8000))
-    $fatal(1, "PQ-6 FAIL: 1-line burst dropout did not hold over! og=%0d ph=%04x exp=%04x", bp_og, bp_oph, ph10 ^ 16'sh8000);
-   // Line 12: second consecutive dropout -> MUST NOT cascade holdover!
-   feed_burst_line(64'd12, 9'd42, 1'b0, 1'b0);
-   if (bp_og) $fatal(1, "PQ-6 FAIL: burst dropout holdover cascaded to 2nd line!");
+   // Lines 11..14: 4 consecutive burst dropouts (window_good=0) -> MUST hold alternating predicted phase!
+   for (int k = 1; k <= 4; k++) begin
+    ph_exp = (k & 1) ? (ph10 ^ 16'sh8000) : ph10;
+    feed_burst_line(64'd10 + 64'(k), 9'd40 + 9'(k), 1'b0, 1'b0);
+    if (!bp_og || bp_os || bp_oamp !== 8'd0 || bp_oph !== ph_exp)
+     $fatal(1, "PQ-6 FAIL: dropout hold line +%0d bad! og=%0d os=%0d amp=%0d ph=%04x exp=%04x",
+            k, bp_og, bp_os, bp_oamp, bp_oph, ph_exp);
+   end
+   // Line 15: 5th consecutive dropout -> MUST stop cascading!
+   feed_burst_line(64'd15, 9'd45, 1'b0, 1'b0);
+   if (bp_og) $fatal(1, "PQ-6 FAIL: burst dropout holdover cascaded past 4 lines!");
+
+   // Line 16: clean strong re-lock; Line 17: sample_rf_bad_q asserted on last burst pixel (x=109)
+   feed_burst_line(64'd16, 9'd46, 1'b1, 1'b1);
+   if (!bp_og || !bp_os) $fatal(1, "PQ-6 FAIL: line 16 did not re-lock!");
+   ph10 = bp_oph;
+   feed_burst_line_ex(64'd17, 9'd47, 1'b1, 81920, 20.0, 109);
+   if (!bp_og || bp_os || bp_oamp !== 8'd0 || bp_oph !== (ph10 ^ 16'sh8000))
+    $fatal(1, "PQ-6 FAIL: sample_rf_bad_q on x=109 did not trigger holdover! og=%0d os=%0d ph=%04x exp=%04x",
+           bp_og, bp_os, bp_oph, ph10 ^ 16'sh8000);
+
+   // Lines 18..20: multi-line NOTLD-style radial scratch (2.5x amp spike, +15 deg, -22 deg, sample_rf_bad_q=0)
+   feed_burst_line_ex(64'd18, 9'd48, 1'b1, 204800, 0.0, -1); // 2.5x amp spike
+   if (!bp_og || bp_os || bp_oamp !== 8'd0 || bp_oph !== ph10)
+    $fatal(1, "PQ-6 FAIL: 2.5x amp spike not rejected! og=%0d os=%0d amp=%0d ph=%04x", bp_og, bp_os, bp_oamp, bp_oph);
+   feed_burst_line_ex(64'd19, 9'd49, 1'b1, 81920, 15.0, -1); // +15 deg outlier
+   if (!bp_og || bp_os || bp_oamp !== 8'd0 || bp_oph !== (ph10 ^ 16'sh8000))
+    $fatal(1, "PQ-6 FAIL: +15 deg outlier not rejected! og=%0d os=%0d ph=%04x", bp_og, bp_os, bp_oph);
+   feed_burst_line_ex(64'd20, 9'd50, 1'b1, 81920, -22.0, -1); // -22 deg outlier (4th consecutive held line)
+   if (!bp_og || bp_os || bp_oamp !== 8'd0 || bp_oph !== ph10)
+    $fatal(1, "PQ-6 FAIL: -22 deg outlier not rejected! og=%0d os=%0d ph=%04x", bp_og, bp_os, bp_oph);
+
+   // Line 21: clean strong burst resumes -> immediate strong lock (hold_run resets)
+   feed_burst_line(64'd21, 9'd51, 1'b1, 1'b1);
+   if (!bp_og || !bp_os) $fatal(1, "PQ-6 FAIL: clean line 21 after 4 held lines did not re-lock!");
+
+   // Lines 22..26: sustained genuine +45 deg phase step -> holds 4 lines, re-locks on 5th line!
+   for (int k = 1; k <= 4; k++) begin
+    feed_burst_line_ex(64'd21 + 64'(k), 9'd51 + 9'(k), 1'b1, 81920, 45.0, -1);
+    if (!bp_og || bp_os) $fatal(1, "PQ-6 FAIL: phase step line +%0d should hold!", k);
+   end
+   feed_burst_line_ex(64'd26, 9'd56, 1'b1, 81920, 45.0, -1);
+   if (!bp_og || !bp_os) $fatal(1, "PQ-6 FAIL: sustained +45 deg step failed to re-lock on line 5!");
   end
-  $display("PASS PQ-6: burst32_phase 1-line dropout holdover (no cascade)");
+  $display("PASS PQ-6: burst32_phase bounded 4-line RF-mask/phase-amp outlier holdover & re-lock");
 
   // 4) Test PQ-3a: tbc_line_level centered [y-1, y, y+1]
   // Establish baseline of 0 on field 1 (240 lines), then inject impulse ONLY on slot 50 of field 2!

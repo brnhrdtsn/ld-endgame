@@ -145,7 +145,7 @@ module comb3d_board_preprocess #(
    !repaired[repair_page]&&(meta_seen[repair_page]||age[repair_page]>=DESCRIPTOR_TIMEOUT||flush)&&
    (future_metadata||flush);
  wire needs_repair=dirty[repair_page]&&known[repair_page]&&slots[repair_page]>=21&&slots[repair_page]<=260;
- logic [1:0] same_picture; logic [2:0] donor[0:1];logic [1:0] donor_valid;
+ logic [1:0] same_picture, donor_pic; logic [2:0] donor[0:1];logic [1:0] donor_valid;
  logic [2:0] mask_bits;
  // Row identity is inspected once per damaged row. One descriptor read and
  // comparator suffice for all six pages; the results are held through the scan.
@@ -158,14 +158,14 @@ module comb3d_board_preprocess #(
  wire [2:0] prev_repair=preceding(repair_page);
  always_ff @(posedge clk)begin
   if(begin_repair&&needs_repair)begin
-   scan_page<=0;donor_valid<=0;wanted_field<=field_key[repair_page];wanted_parity<=parities[repair_page];
+   scan_page<=0;donor_valid<=0;donor_pic<=0;wanted_field<=field_key[repair_page];wanted_parity<=parities[repair_page];
    wanted_above<={1'b0,slots[repair_page]}-10'd2;wanted_below<={1'b0,slots[repair_page]}+10'd2;
   end else if(repair_state==FIND_DONORS)begin
    if(same_identity && slots[scan_page]>=21 && slots[scan_page]<=260)begin
     if((scan_page==prev_repair || scan_page==preceding(prev_repair)) && slots[scan_page]==wanted_above)
-     begin donor[0]<=scan_page;same_picture[0]<=contains_picture[scan_page]==contains_picture[repair_page];donor_valid[0]<=1;end
+     begin donor[0]<=scan_page;same_picture[0]<=contains_picture[scan_page]==contains_picture[repair_page];donor_pic[0]<=contains_picture[scan_page];donor_valid[0]<=1;end
     if((scan_page==next_repair || scan_page==future_page) && slots[scan_page]==wanted_below)
-     begin donor[1]<=scan_page;same_picture[1]<=contains_picture[scan_page]==contains_picture[repair_page];donor_valid[1]<=1;end
+     begin donor[1]<=scan_page;same_picture[1]<=contains_picture[scan_page]==contains_picture[repair_page];donor_pic[1]<=contains_picture[scan_page];donor_valid[1]<=1;end
    end
    scan_page<=scan_page+3'd1;
   end
@@ -190,22 +190,32 @@ module comb3d_board_preprocess #(
  // surviving same-picture vertical donor or horizontal 4*fsc donor on top/bottom
  // active rows and letterbox edges.
  wire rf_only = !mask_bits[0] && centre_raw[24] && centre_raw[26];
- wire above_ok=donor_valid[0]&&!mask_bits[1]&&!above_raw[26]&&above_raw[24]&&(!rf_only||same_picture[0]);
- wire below_ok=donor_valid[1]&&!mask_bits[2]&&!below_raw[26]&&below_raw[24]&&(!rf_only||same_picture[1]);
+ // If both slot-2 and slot+2 donors contain picture, repair_page cannot be a top/bottom
+ // letterbox border (its bright pixels were simply hidden by rf_bad on a dark scene).
+ wire both_donors_pic = donor_valid[0] && donor_valid[1] && donor_pic[0] && donor_pic[1];
+ wire above_pic_ok = same_picture[0] || both_donors_pic;
+ wire below_pic_ok = same_picture[1] || both_donors_pic;
+ wire above_ok=donor_valid[0]&&!mask_bits[1]&&!above_raw[26]&&above_raw[24]&&(!rf_only||above_pic_ok);
+ wire below_ok=donor_valid[1]&&!mask_bits[2]&&!below_raw[26]&&below_raw[24]&&(!rf_only||below_pic_ok);
+ // Multi-line radial scratch fallback: slot-2 (donor[0]) was already repaired two lines
+ // earlier from an in-phase (2H = 0 deg) ancestor, so when both clean vertical donors are
+ // damaged, reuse repaired above_raw rather than leaving pixels >32 px unrepaired.
+ wire above_rep_ok=!above_ok&&!below_ok&&donor_valid[0]&&above_raw[24]&&(!rf_only||above_pic_ok);
+ wire above_use=above_ok||above_rep_ok;
  wire [24:0] fixed_sample;
- // 4-phase (4*fsc) horizontal donor cache for multi-line scratches where both
- // slot +/-2 vertical donors are damaged. Bounded to 8 subcarrier cycles (32 px).
+ // 4-phase (4*fsc) horizontal donor cache for top-of-field multi-line scratches where
+ // even repaired slot-2 donor is unavailable. Bounded to 8 subcarrier cycles (32 px).
  logic [24:0] h_donor[0:3];
  logic [3:0] h_donor_valid;
  logic [3:0] h_donor_age[0:3];
  wire [1:0] h_phase = repair_x[1:0];
  wire h_ok = h_donor_valid[h_phase] && (h_donor_age[h_phase] < 4'd8);
- wire centre_bad = mask_bits[0] || (centre_raw[26] && (above_ok || below_ok || h_ok));
+ wire centre_bad = mask_bits[0] || (centre_raw[26] && (above_use || below_ok || h_ok));
  tbc_pixel_repair pixel(.enable(1'b1),.centre(centre_raw[24:0]),.above(above_raw[24:0]),.below(below_raw[24:0]),
    .centre_mask(centre_bad),.above_mask(1'b0),.below_mask(1'b0),
-   .above_present(above_ok),.below_present(below_ok),
+   .above_present(above_use),.below_present(below_ok),
    .left(h_donor[h_phase]),.left_present(h_ok),.result(fixed_sample));
- wire writeback=repair_state==APPLY_REPAIR&&!write_sample&&!restart&&(centre_bad||!centre_raw[24])&&(above_ok||below_ok||h_ok);
+ wire writeback=repair_state==APPLY_REPAIR&&!write_sample&&!restart&&(centre_bad||!centre_raw[24])&&(above_use||below_ok||h_ok);
  wire repair_read=repair_state==MASK_READ||repair_state==RAW_READ;
  wire [9:0] read_x=repair_state==MASK_READ?repair_x+10'd16:repair_read?repair_x:column[9:0];
  // All six pages read the same column. Each write belongs to one page.
@@ -253,7 +263,7 @@ module comb3d_board_preprocess #(
       h_donor[h_phase]<=centre_raw[24:0];
       h_donor_valid[h_phase]<=1'b1;
       h_donor_age[h_phase]<=4'd0;
-     end else if(above_ok||below_ok)begin
+     end else if(above_use||below_ok)begin
       h_donor[h_phase]<=fixed_sample;
       h_donor_valid[h_phase]<=1'b1;
       h_donor_age[h_phase]<=4'd0;
@@ -282,10 +292,13 @@ module comb3d_board_preprocess #(
  function automatic logic opposite(input logic signed [15:0] a,b);
   logic signed [15:0] d;d=b-a-16'sh8000;return d>=-1024&&d<=1024;
  endfunction
- logic previous_good,next_good,spatial_phase_good;
+ logic previous_good,next_good,prev_phase_ok,next_phase_ok;
  logic signed [18:0] history[0:2][0:3];logic [3:0] history_good[0:2];
+ logic [3:0] history_clean[0:1];
  logic signed [20:0] bands[0:2],left_bands[0:2];logic [2:0] bands_good,left_good;
+ logic [1:0] bands_clean,left_clean;
  logic signed [20:0] band_now[0:2];logic [2:0] good_now,band_good_now;
+ logic [1:0] clean_now,band_clean_now;
  logic signed [18:0] sample_now[0:2];
  wire [2:0] pages[0:2]='{prev_page,rp,next_page};
  wire [2:0] page_good={next_good,1'b1,previous_good};
@@ -300,12 +313,31 @@ module comb3d_board_preprocess #(
       {slots[pages[r]],parities[pages[r]]}<FIRST_LINE||{slots[pages[r]],parities[pages[r]]}>=LAST_LINE)band_now[r]=0;
    band_good_now[r]=good_now[r]&&(&history_good[r]);
   end
+  clean_now[0]=column<WIDTH&&previous_good&&!selected_word[0][26];
+  clean_now[1]=column<WIDTH&&next_good&&!selected_word[2][26];
+  band_clean_now[0]=clean_now[0]&&(&history_clean[0]);
+  band_clean_now[1]=clean_now[1]&&(&history_clean[1]);
  end
  wire spatial_out_valid,spatial_ready;wire signed [21:0] spatial_c;wire [31:0] spatial_tag;
- wire [31:0] tag_in={spatial_phase_good&&(&bands_good)&&(&left_good),bands_good[1],18'd0,vector_x};
+ // 1-sided 2D vertical comb fallback: if one vertical neighbor is dropped, phase-bad, or
+ // dropout-repaired while the opposite-phase neighbor on the other side is clean, mirror the
+ // surviving clean neighbor into both p and n so comb3d_shared_difference yields exact (b - valid)/2
+ // instead of dumping raw 1D horizontal bandpass (fallback[0]) onto flanking rows.
+ wire prev_band_ok  = prev_phase_ok && bands_good[0] && left_good[0];
+ wire next_band_ok  = next_phase_ok && bands_good[2] && left_good[2];
+ wire prev_clean_ok = prev_band_ok  && bands_clean[0] && left_clean[0];
+ wire next_clean_ok = next_band_ok  && bands_clean[1] && left_clean[1];
+ wire use_prev      = prev_clean_ok || (prev_band_ok && !next_clean_ok);
+ wire use_next      = next_clean_ok || (next_band_ok && !prev_clean_ok);
+ wire signed [20:0] comb_p  = use_prev ? bands[0]      : bands[2];
+ wire signed [20:0] comb_n  = use_next ? bands[2]      : bands[0];
+ wire signed [20:0] comb_pl = use_prev ? left_bands[0] : left_bands[2];
+ wire signed [20:0] comb_nl = use_next ? left_bands[2] : left_bands[0];
+ wire spatial_ok = bands_good[1] && left_good[1] && (prev_band_ok || next_band_ok);
+ wire [31:0] tag_in={spatial_ok,bands_good[1],18'd0,vector_x};
  comb3d_shared_difference spatial(.fast_clk,.clk,.reset(restart||launch),.enable(advance),
   .in_valid(busy&&feeding&&!micro&&vector_valid&&vector_x>=0&&vector_x<WIDTH),.in_ready(spatial_ready),
-  .b(bands[1]),.p(bands[0]),.n(bands[2]),.bl(left_bands[1]),.pl(left_bands[0]),.nl(left_bands[2]),
+  .b(bands[1]),.p(comb_p),.n(comb_n),.bl(left_bands[1]),.pl(comb_pl),.nl(comb_nl),
   .in_tag(tag_in),.out_valid(spatial_out_valid),.out_ready(advance),.out_c(spatial_c),.out_tag(spatial_tag));
  wire [4:0] address[0:0];assign address[0]=spatial_tag[4:0];
  wire [26:0] original[0:0];wire [20:0] fallback[0:0];
@@ -407,8 +439,9 @@ module comb3d_board_preprocess #(
    wp<=0;rp<=0;cap_page<=0;cap<=0;
    busy<=0;feeding<=0;micro<=0;column<=0;flush<=0;expected_x<=0;
    later_completed<=0;dropped_lines<=0;vector_valid<=0;vector_x<=0;
-   previous_good<=0;next_good<=0;spatial_phase_good<=0;bands_good<=0;left_good<=0;
+   previous_good<=0;next_good<=0;prev_phase_ok<=0;next_phase_ok<=0;bands_good<=0;left_good<=0;bands_clean<=0;left_clean<=0;
    for(int r=0;r<3;r++)history_good[r]<=0;
+   for(int r=0;r<2;r++)history_clean[r]<=0;
    scan_st<=S_IDLE;scan_idx<=0;m_pend<=0;d_pend<=0;m_hit<=0;field_init<=0;f_hit_valid<=0;f_hit_key<=0;
    out_line_r<=0;out_field_r<=0;
   end else begin
@@ -540,14 +573,18 @@ module comb3d_board_preprocess #(
     if(dropped_lines!=32'hffffffff)dropped_lines<=dropped_lines+1;
    end
    if(launch)begin
+    logic prev_adj_w, next_adj_w;
+    prev_adj_w = occupied[prev_page]&&meta_seen[prev_page]&&known[prev_page]&&field_key[prev_page]==field_key[rp]&&parities[prev_page]==parities[rp]&&{1'b0,slots[prev_page]}+10'd1=={1'b0,slots[rp]};
+    next_adj_w = complete[next_page]&&meta_seen[next_page]&&known[next_page]&&field_key[next_page]==field_key[rp]&&parities[next_page]==parities[rp]&&{1'b0,slots[rp]}+10'd1=={1'b0,slots[next_page]};
     for(int p=0;p<6;p++)if(complete[p]&&(p==rp||p==prev_page||p==next_page))locked[p]<=1;
     output_phase<=phases[rp];output_phase_good<=phase_good[rp]&&phase_seen[rp];
-    busy<=1;feeding<=1;micro<=0;column<=0;vector_valid<=0;bands_good<=0;left_good<=0;
-    previous_good<=occupied[prev_page]&&meta_seen[prev_page]&&known[prev_page]&&field_key[prev_page]==field_key[rp]&&parities[prev_page]==parities[rp]&&{1'b0,slots[prev_page]}+10'd1=={1'b0,slots[rp]};
-    next_good<=complete[next_page]&&meta_seen[next_page]&&known[next_page]&&field_key[next_page]==field_key[rp]&&parities[next_page]==parities[rp]&&{1'b0,slots[rp]}+10'd1=={1'b0,slots[next_page]};
-    spatial_phase_good<=(&{phase_seen[rp],phase_seen[prev_page],phase_seen[next_page]})&&phase_good[rp]&&phase_good[prev_page]&&phase_good[next_page]&&
-     opposite(phases[rp],phases[prev_page])&&opposite(phases[rp],phases[next_page]);
+    busy<=1;feeding<=1;micro<=0;column<=0;vector_valid<=0;bands_good<=0;left_good<=0;bands_clean<=0;left_clean<=0;
+    previous_good<=prev_adj_w;
+    next_good<=next_adj_w;
+    prev_phase_ok<=prev_adj_w&&phase_seen[rp]&&phase_seen[prev_page]&&phase_good[rp]&&phase_good[prev_page]&&opposite(phases[rp],phases[prev_page]);
+    next_phase_ok<=next_adj_w&&phase_seen[rp]&&phase_seen[next_page]&&phase_good[rp]&&phase_good[next_page]&&opposite(phases[rp],phases[next_page]);
     for(int r=0;r<3;r++)begin history_good[r]<=0;for(int j=0;j<4;j++)history[r][j]<=0;bands[r]<=0;left_bands[r]<=0;end
+    for(int r=0;r<2;r++)history_clean[r]<=0;
    end else if(busy&&advance)begin
     if(feeding)begin
      micro<=!micro;
@@ -555,11 +592,14 @@ module comb3d_board_preprocess #(
       column<=column+12'd1;vector_valid<=1;vector_x<=12'(column)-12'sd2;
       if(column==WIDTH+2)feeding<=0;
       bands_good<=band_good_now;left_good<=bands_good;
+      bands_clean<=band_clean_now;left_clean<=bands_clean;
       for(int r=0;r<3;r++)begin
        left_bands[r]<=bands[r];bands[r]<=band_now[r];
        for(int j=3;j>0;j--)history[r][j]<=history[r][j-1];history[r][0]<=sample_now[r];
        history_good[r]<={history_good[r][2:0],good_now[r]};
       end
+      history_clean[0]<={history_clean[0][2:0],clean_now[0]};
+      history_clean[1]<={history_clean[1][2:0],clean_now[1]};
      end
     end
     if(out_valid&&out_ready&&out_pixel==WIDTH-1)begin
