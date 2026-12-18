@@ -76,22 +76,22 @@ Frame-synced and spatially aligned side-by-side clips comparing live **`ld-endga
 #### Light Years Ahead — Crimson & Gold Silk Kimono (`60i`)
 *Intricate gold embroidery, diagonal woven texture, and deep crimson saturation — 3D comb separation and 60i motion.*
 
-https://github.com/user-attachments/assets/19225d57-df70-4dce-9d65-9c3d8cf525cc
+https://github.com/user-attachments/assets/583f5794-3e09-4db3-932f-12f63cc89fc0
 
 #### The Endless Summer II — Sunset Opening & Title (`24p IVTC`)
 *Blazing red sunset and serif title cards over breaking waves — 2:3 film weave, clean gradients, and zero title checkerboard.*
 
-https://github.com/user-attachments/assets/a14181e8-8784-4e9b-af5d-f9981c61674f
+https://github.com/user-attachments/assets/232f13d2-0a56-4a92-9d33-721a963892cb
 
 #### The Endless Summer II — Hawaii Surfing & Pipeline Barrel (`24p IVTC`)
 *Sunlit stand-up surfing, foaming whitewater spray, mid-air flip, and golden-hour barrel tube ride.*
 
-https://github.com/user-attachments/assets/f9ef1b51-b000-46a7-bf4b-44b4f026590a
+https://github.com/user-attachments/assets/9083c5a7-9a48-4639-863c-fa308ceaee87
 
 #### Terminator 2 — Dyson Study & Laser Sight (`24p IVTC`)
 *Signature blue night lighting, CRT monitor glow, red laser sight, and high-contrast edges with De-Halo High.*
 
-https://github.com/user-attachments/assets/3fbf5e3d-838e-4079-b141-1ccf65fd783d
+https://github.com/user-attachments/assets/68a0417c-e8cb-4f61-bffb-548222989d4e
 
 ---
 
