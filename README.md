@@ -46,7 +46,7 @@ Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-
 
 ## Picture Quality Comparisons
 
-All **`ld-endgame`** frames below are live 720p59.94 HDMI captures from the DE25-Nano FPGA, frame-matched and pixel-aligned against **`ld-decode`** (`ntsc3d` + dropout correction, NR off), **`museld`** (`--nr off` and `--nr low`), and (where captured from the same player) the **LaserDisc player's composite output**. Both **raw (`DNR Off`)** and **DNR-enabled** outputs are shown side by side for apples-to-apples comparison.
+All **`ld-endgame`** frames and videos below are live 720p59.94 HDMI captures from the DE25-Nano FPGA (captured via a **Hama USB3 HDMI capture stick**, calibrated against SMPTE color bars), frame-matched and pixel-aligned against **`ld-decode`** (`ntsc3d` + dropout correction, NR off), **`museld`** (`--nr off` and `--nr low`), and (where captured simultaneously from the same player) the **LaserDisc player's composite output** (captured via an **Osprey-260e**). Both **raw (`DNR Off`)** and **DNR-enabled** outputs are shown side by side for apples-to-apples comparison.
 
 ### LightYears Reference Patterns (SMPTE Color Bars, Multiburst & Crosshatch — All NR Off)
 *Pure raw decoder comparison (`DNR Off` on all three decoders): live `ld-endgame` delivers clean SMPTE bar transitions with zero dot crawl, resolves the 4.2 MHz multiburst packet cleanly with minimal cross-color rainbowing, and holds `0.0044 px` RMS vertical line straightness on the crosshatch pattern (archival `.ldf` RF capture; no composite output).*
@@ -69,27 +69,27 @@ All **`ld-endgame`** frames below are live 720p59.94 HDMI captures from the DE25
   <img src="docs/images/cmp-t2-sarah.png" alt="6-panel raw and DNR comparison on Terminator 2 Sarah's arm: ld-endgame with De-Halo High, ld-decode ntsc3d, museld, and LD Player Composite" width="900">
 </p>
 
-### Synchronized 3-Way Video Comparisons (`59.94p`)
+### Synchronized Video Comparisons (`59.94p`)
 
-Frame-synced and spatially aligned side-by-side clips comparing live **`ld-endgame` v1.0.2** (DE25-Nano FPGA, shipping defaults `Y=Low, C=Med, De-Halo=High, CTI=Med`), **`ld-decode`** (`ntsc3d` + dropout correction, cleanly deinterlaced via `bwdif` for 60i / `fieldmatch + bwdif` for 24p film), and **`museld`** (`NTSC RF · NR Low`), all from the exact same 40 MSPS RF captures with synced stereo audio.
+Frame-synced and spatially aligned clips comparing live **`ld-endgame` v1.0.2** (DE25-Nano FPGA via **Hama USB3 HDMI stick**, shipping defaults `Y=Low, C=Med, De-Halo=High, CTI=Med`), **`ld-decode`** (`ntsc3d` + dropout correction, deinterlaced via `bwdif` for 60i / `fieldmatch + bwdif` for 24p film), **`museld`** (`NTSC RF · NR Low`), and — where captured simultaneously — the **LaserDisc player's composite output** (**Osprey-260e**, shown in a 2×2 4-way grid), all from the same 40 MSPS RF captures with synced stereo audio.
 
-#### Light Years Ahead — Crimson & Gold Silk Kimono (`60i`)
-*Intricate gold embroidery, diagonal woven texture, and deep crimson saturation — 3D comb separation and 60i motion.*
+#### Light Years Ahead — Crimson & Gold Silk Kimono (`60i` · 3-Way)
+*Intricate gold embroidery, diagonal woven texture, and deep crimson saturation — 3D comb separation and 60i motion (archival `.ldf` RF capture; no composite).*
 
 https://github.com/user-attachments/assets/583f5794-3e09-4db3-932f-12f63cc89fc0
 
-#### The Endless Summer II — Sunset Opening & Title (`24p IVTC`)
-*Blazing red sunset and serif title cards over breaking waves — 2:3 film weave, clean gradients, and zero title checkerboard.*
+#### The Endless Summer II — Sunset Opening & Title (`24p IVTC` · 2×2 4-Way w/ Composite)
+*Blazing red sunset and serif title cards over breaking waves — 2:3 film weave, clean gradients, and zero title checkerboard (`ld-endgame` | `ld-decode` / `museld` | `LD Player Composite`).*
 
-https://github.com/user-attachments/assets/232f13d2-0a56-4a92-9d33-721a963892cb
+https://github.com/user-attachments/assets/612b6546-6b34-4c28-b524-c2655f6eec93
 
-#### The Endless Summer II — Hawaii Surfing & Pipeline Barrel (`24p IVTC`)
-*Sunlit stand-up surfing, foaming whitewater spray, mid-air flip, and golden-hour barrel tube ride.*
+#### The Endless Summer II — Pipeline Surfing & Barrel Ride (`24p IVTC` · 2×2 4-Way w/ Composite)
+*Sunlit stand-up surfing down towering Pipeline wave faces and deep foaming barrel carving (`ld-endgame` | `ld-decode` / `museld` | `LD Player Composite`).*
 
-https://github.com/user-attachments/assets/9083c5a7-9a48-4639-863c-fa308ceaee87
+https://github.com/user-attachments/assets/0d42a0a9-2225-47de-9cd3-5cc31fdc6cf8
 
-#### Terminator 2 — Dyson Study & Laser Sight (`24p IVTC`)
-*Signature blue night lighting, CRT monitor glow, red laser sight, and high-contrast edges with De-Halo High.*
+#### Terminator 2 — Dyson Study & Laser Sight (`24p IVTC` · 3-Way)
+*Signature blue night lighting, CRT monitor glow, red laser sight, and high-contrast edges with De-Halo High (RF-only capture; no composite).*
 
 https://github.com/user-attachments/assets/68a0417c-e8cb-4f61-bffb-548222989d4e
 
