@@ -69,6 +69,30 @@ All **`ld-endgame`** frames below are live 720p59.94 HDMI captures from the DE25
   <img src="docs/images/cmp-t2-sarah.png" alt="6-panel raw and DNR comparison on Terminator 2 Sarah's arm: ld-endgame with De-Halo High, ld-decode ntsc3d, museld, and LD Player Composite" width="900">
 </p>
 
+### Synchronized 3-Way Video Comparisons (`59.94p`)
+
+Frame-synced and spatially aligned side-by-side clips comparing live **`ld-endgame` v1.0.2** (DE25-Nano FPGA, shipping defaults `Y=Low, C=Med, De-Halo=High, CTI=Med`), **`ld-decode`** (`ntsc3d` + dropout correction, cleanly deinterlaced via `bwdif` for 60i / `fieldmatch + bwdif` for 24p film), and **`museld`** (`NTSC RF · NR Low`), all from the exact same 40 MSPS RF captures with synced stereo audio.
+
+#### Light Years Ahead — Crimson & Gold Silk Kimono (`60i`)
+*Intricate gold embroidery, diagonal woven texture, and deep crimson saturation — 3D comb separation and 60i motion.*
+
+https://github.com/user-attachments/assets/19225d57-df70-4dce-9d65-9c3d8cf525cc
+
+#### The Endless Summer II — Sunset Opening & Title (`24p IVTC`)
+*Blazing red sunset and serif title cards over breaking waves — 2:3 film weave, clean gradients, and zero title checkerboard.*
+
+https://github.com/user-attachments/assets/a14181e8-8784-4e9b-af5d-f9981c61674f
+
+#### The Endless Summer II — Hawaii Surfing & Pipeline Barrel (`24p IVTC`)
+*Sunlit stand-up surfing, foaming whitewater spray, mid-air flip, and golden-hour barrel tube ride.*
+
+https://github.com/user-attachments/assets/f9ef1b51-b000-46a7-bf4b-44b4f026590a
+
+#### Terminator 2 — Dyson Study & Laser Sight (`24p IVTC`)
+*Signature blue night lighting, CRT monitor glow, red laser sight, and high-contrast edges with De-Halo High.*
+
+https://github.com/user-attachments/assets/3fbf5e3d-838e-4079-b141-1ccf65fd783d
+
 ---
 
 ## Verified FPGA Fit & Signoff (2026-12-16)
