@@ -8,7 +8,9 @@ module neural_memory_output #(
 
  parameter integer WIDTH=752,ROWS=240,H_ACTIVE=640,H_FRONT=16,H_SYNC=96,H_BACK=48,
 
- parameter integer V_FRONT=10,V_SYNC=2,V_BACK=33,STALE_FRAMES=3
+ parameter integer V_FRONT=10,V_SYNC=2,V_BACK=33,STALE_FRAMES=3,
+ parameter integer PX_BITS=8,
+ parameter bit     YCBCR10=1'b0
 
 )(
 
@@ -19,7 +21,7 @@ module neural_memory_output #(
 
  input logic pixel_valid,input logic [9:0] pixel_x,input logic [8:0] pixel_row,
 
- input logic [25:0] pixel_data,input logic end_valid,
+ input logic [1+3*PX_BITS:0] pixel_data,input logic end_valid,
 
  output logic [23:0] out_rgb,output logic out_de,out_hsync_n,out_vsync_n,out_good,out_colour_good,
 
@@ -71,9 +73,11 @@ module neural_memory_output #(
 
  wire film_mode;
 
+ localparam integer PIX_W = 2 + 3*PX_BITS;
+
  logic line_valid,line_ready,write_valid,write_ready,abort_line,seal_valid,seal_ready,seal_done,seal_good,seal_ack;
 
- logic [3:0] line_bank;logic [7:0] line_row;logic [25:0] write_data;
+ logic [3:0] line_bank;logic [7:0] line_row;logic [PIX_W-1:0] write_data;
 
  logic commit_valid,commit_ready,capture_busy,free_valid;logic [3:0] free_bank,commit_bank;
 
@@ -204,7 +208,7 @@ wire [1:0] fill_bresp;
 wire [6:0] fill_bid;
 wire fill_bvalid;
 wire fill_bready;
- bwdif_pair #(.WIDTH(WIDTH),.ROWS(ROWS)) pair(.clk,.reset(cr),.cancel(window_cancel),
+ bwdif_pair #(.WIDTH(WIDTH),.ROWS(ROWS),.PX_BITS(PX_BITS)) pair(.clk,.reset(cr),.cancel(window_cancel),
  .memory_ready,.job_valid(window_valid),.job_ready(window_ready),.banks(window_banks),.parity(window_parity),
  .single(1'b0),.bypass_filter,.single_filter,.filter_second,.first_time(window_time),.second_time(second_time),.done(pair_done),
  .good(),.fault(pair_fault),.picture_valid,.picture_ready,.picture_bank,.picture_parity,.picture_time(),.araddr(pair_araddr),.arlen(pair_arlen),.arvalid(pair_arvalid),.arready(pair_arready),.rdata(pair_rdata),.rresp(pair_rresp),.rid(pair_rid),.rvalid(pair_rvalid),.rlast(pair_rlast),.rready(pair_rready),
@@ -254,7 +258,7 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
  assign fields_dropped=total_dropped[32]?32'hffffffff:total_dropped[31:0];
 
- neural_field_capture #(.WIDTH(WIDTH),.ROWS(ROWS)) capture(
+ neural_field_capture #(.WIDTH(WIDTH),.ROWS(ROWS),.PX_BITS(PX_BITS)) capture(
 
   .clk(clk),.reset(cr),.enabled(memory_ready&&!fault),.free_valid(free_valid),.free_bank(free_bank),
 
@@ -286,11 +290,11 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
  wire [2:0] video_pixel_flags,video_flags_sync;
 
- logic cache_read,cache_valid;logic [1:0] cache_slot;logic [9:0] cache_x;logic [85:0] cache_data;
+ logic cache_read,cache_valid;logic [1:0] cache_slot;logic [9:0] cache_x;logic [2*PIX_W-1:0] cache_data;
 
  neural_cached_raster #(.BOB(BOB),.WIDTH(WIDTH),.ROWS(ROWS),.H_ACTIVE(H_ACTIVE),.H_FRONT(H_FRONT),.H_SYNC(H_SYNC),.H_BACK(H_BACK),
 
-  .V_FRONT(V_FRONT),.V_SYNC(V_SYNC),.V_BACK(V_BACK),.STALE_FRAMES(STALE_FRAMES)) raster(.film_request,.film_mode,
+  .V_FRONT(V_FRONT),.V_SYNC(V_SYNC),.V_BACK(V_BACK),.STALE_FRAMES(STALE_FRAMES),.PX_BITS(PX_BITS),.YCBCR10(YCBCR10)) raster(.film_request,.film_mode,
 
   .video_pixel_flags,.pixel_clk(pixel_clk),.reset(pr),.command(command),.command_valid(command_valid),.command_take(command_take),
 
@@ -368,7 +372,7 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
  wire [0:0] d_bready;
 
- neural_memory_lines #(.WIDTH(WIDTH),.ROWS(ROWS)) transport(
+ neural_memory_lines #(.WIDTH(WIDTH),.ROWS(ROWS),.PX_BITS(PX_BITS),.YCBCR10(YCBCR10)) transport(
 
   .clk(clk),.pixel_clk(pixel_clk),.reset(cr),.pixel_reset(pr),.memory_ready(memory_ready),.quiesce(fault),
 
@@ -659,7 +663,7 @@ logic [15:0] diagnostic_complete,diagnostic_partial,diagnostic_bad_input;
 
    if(cap_commit&&!(&cap_rows)&&diagnostic_partial!=65535)diagnostic_partial<=diagnostic_partial+16'd1;
 
-   if(pixel_valid&&pixel_x>=16&&pixel_x<784&&!pixel_data[25]&&diagnostic_bad_input!=65535)diagnostic_bad_input<=diagnostic_bad_input+16'd1;
+   if(pixel_valid&&pixel_x>=16&&pixel_x<784&&!pixel_data[PIX_W-1]&&diagnostic_bad_input!=65535)diagnostic_bad_input<=diagnostic_bad_input+16'd1;
 
   end
 

@@ -20,7 +20,7 @@
 // Every 240 MHz stage is cleanly pipelined (<=2-3 LUT levels, DSP-to-FF,
 // registered pipe_en_f) for clean 0.000 ns TNS timing closure.
 // 100% bit-exact (0-LSB diff) vs the original 80 MHz unrolled implementation.
-module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0)(
+module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OUTPUT_YCBCR10 = 0)(
  input logic clk,
  input wire  fast_clk,
  input logic reset, setup_75,
@@ -40,6 +40,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0)(
  input logic [8:0] in_slot, input logic [9:0] in_pixel,
  output logic out_valid, input logic out_ready,
  output logic [23:0] out_rgb,
+ output logic [29:0] out_ycbcr10,
  output logic out_good, out_colour_good, out_parity,
  output logic [63:0] out_field_start, out_line_index,
  output logic [9:0] out_x, output logic [8:0] out_y,
@@ -170,6 +171,12 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0)(
    4'h8: bayer4x4 = 4'd3;  4'h9: bayer4x4 = 4'd11; 4'hA: bayer4x4 = 4'd1;  4'hB: bayer4x4 = 4'd9;
    4'hC: bayer4x4 = 4'd15; 4'hD: bayer4x4 = 4'd7;  4'hE: bayer4x4 = 4'd13; default: bayer4x4 = 4'd5;
   endcase
+ endfunction
+
+ function automatic logic [9:0] clamp10_s28(input logic signed [27:0] s);
+  if (s <= 28'sd0)         clamp10_s28 = 10'd0;
+  else if (s >= 28'sd1023) clamp10_s28 = 10'd1023;
+  else                     clamp10_s28 = s[9:0];
  endfunction
 
  function automatic logic [7:0] clamp8_dither(input logic signed [27:0] v, input logic [3:0] b);
@@ -314,6 +321,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0)(
 
  logic out_tog_240, out_tog_80, out_tog_80_f;
  logic [23:0] out_xfer_rgb;
+ logic [29:0] out_xfer_ycbcr;
  logic out_xfer_good, out_xfer_cgood;
  logic [9:0] out_xfer_x;
 
@@ -383,7 +391,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0)(
    fwd_y_q8 <= 16'sd0; fwd_i_q8 <= 16'sd0; fwd_q_q8 <= 16'sd0;
    fwd_prev_y <= 12'sd0; fwd_prev_lg <= 1'b0; fwd_prev_cg <= 1'b0;
    out_tog_80 <= 1'b0;
-   out_valid <= 1'b0; out_rgb <= 24'd0; out_good <= 1'b0; out_colour_good <= 1'b0;
+   out_valid <= 1'b0; out_rgb <= 24'd0; out_ycbcr10 <= {10'd0, 10'd512, 10'd512}; out_good <= 1'b0; out_colour_good <= 1'b0;
    out_parity <= 1'b0; out_field_start <= 64'd0; out_line_index <= 64'd0;
    out_x <= 10'd0; out_y <= 9'd0; line_rejected <= 1'b0;
   end else begin
@@ -433,6 +441,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0)(
     if (out_tog_240 != out_tog_80) begin
      out_valid       <= 1'b1;
      out_rgb         <= out_xfer_rgb;
+     out_ycbcr10     <= out_xfer_ycbcr;
      out_good        <= out_xfer_good;
      out_colour_good <= out_xfer_cgood;
      out_parity      <= e_parity;
@@ -579,6 +588,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0)(
  // use a 1-entry skid register (s7_skid_v) right before out_xfer -> pipe_en_f_r is a PURE FF!
  logic s7_skid_v;
  logic [23:0] s7_skid_rgb;
+ logic [29:0] s7_skid_ycbcr;
  logic s7_skid_lg, s7_skid_cg;
  logic [9:0] s7_skid_x;
  logic pipe_en_f;
@@ -1322,6 +1332,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0)(
  logic s7b_lg, s7b_cg;
  logic signed [27:0] s7b_sum;
  logic [7:0] rgb_r_hold, rgb_g_hold;
+ logic [9:0] y10_hold, cr10_hold;
 
  wire fast_pipe_empty = !s0b_v && !s0c_v && !s0d_v && !s0e_v && !s0f_v && !s0g_v &&
                         !s1_v && !s2_v && !s4_v &&
@@ -1345,8 +1356,8 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0)(
    job_start_tog_240 <= 1'b0; job_done_tog_240 <= 1'b0;
    w240_tog <= 1'b0; f240_tog <= 1'b0;
    out_tog_240 <= 1'b0;
-   out_xfer_rgb <= 24'd0; out_xfer_good <= 1'b0; out_xfer_cgood <= 1'b0; out_xfer_x <= 10'd0;
-   s7_skid_v <= 1'b0; s7_skid_rgb <= 24'd0; s7_skid_lg <= 1'b0; s7_skid_cg <= 1'b0; s7_skid_x <= 10'd0;
+   out_xfer_rgb <= 24'd0; out_xfer_ycbcr <= {10'd0, 10'd512, 10'd512}; out_xfer_good <= 1'b0; out_xfer_cgood <= 1'b0; out_xfer_x <= 10'd0;
+   s7_skid_v <= 1'b0; s7_skid_rgb <= 24'd0; s7_skid_ycbcr <= {10'd0, 10'd512, 10'd512}; s7_skid_lg <= 1'b0; s7_skid_cg <= 1'b0; s7_skid_x <= 10'd0;
    pipe_en_f <= 1'b1;
 
    f_top_bank <= 2'd0; f_mid_bank <= 2'd0; f_bot_bank <= 2'd0; f_bwd_bank <= 2'd0;
@@ -1410,6 +1421,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0)(
    jb_ws_r <= 9'd16; jb_ni_r <= 22'sd0; jb_nq_r <= 22'sd0; jb_g_rng_r <= 5'd0;
    s6_v <= 1'b0; s6_step <= 3'd0; s7m_v <= 1'b0; s7m2_v <= 1'b0; s7_v <= 1'b0; s7b_v <= 1'b0;
    rgb_r_hold <= 8'd0; rgb_g_hold <= 8'd0;
+   y10_hold   <= 10'd0; cr10_hold <= 10'd512;
   end else begin
    // Track 80 MHz toggle handshakes unconditionally
    if (w80_tog != w240_tog) w240_tog <= w80_tog;
@@ -1418,6 +1430,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0)(
    // Drain 1-entry skid buffer to 80 MHz out_xfer whenever out_xfer is free!
    if (s7_skid_v && !out_buf_full_f) begin
     out_xfer_rgb   <= s7_skid_rgb;
+    out_xfer_ycbcr <= s7_skid_ycbcr;
     out_xfer_good  <= s7_skid_lg;
     out_xfer_cgood <= s7_skid_cg;
     out_xfer_x     <= s7_skid_x;
@@ -2618,17 +2631,30 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0)(
      // -----------------------------------------------------------------------
      s7m_v <= s6_v; s7m_step <= s6_step; s7m_x <= s6_x; s7m_lg <= s6_lg; s7m_cg <= s6_cg;
      if (s6_v) begin
-      case (s6_step)
-       3'd0: begin s7_ma_r <= 14'(s6_y); s7_mb_r <= cal_cy;  end
-       3'd1: begin s7_ma_r <= 14'(s6_i); s7_mb_r <= cal_cir; end
-       3'd2: begin s7_ma_r <= 14'(s6_q); s7_mb_r <= cal_cqr; end
-       3'd3: begin s7_ma_r <= 14'(s6_i); s7_mb_r <= cal_cig; end
-       3'd4: begin s7_ma_r <= 14'(s6_q); s7_mb_r <= cal_cqg; end
-       3'd5: begin s7_ma_r <= 14'(s6_i); s7_mb_r <= cal_cib; end
-       default: begin s7_ma_r <= 14'(s6_q); s7_mb_r <= cal_cqb; end
-      endcase
-      if (s6_step == 3'd6) begin s6_v <= 1'b0; s6_step <= 3'd0; end
-      else s6_step <= s6_step + 3'd1;
+      if (OUTPUT_YCBCR10) begin
+       // C4: 5-step direct AGC-normalized Y10/Cr10/Cb10 (skips G row & 240 MHz Bayer dither!)
+       case (s6_step)
+        3'd0: begin s7_ma_r <= 14'(s6_y); s7_mb_r <= cal_cy;  end
+        3'd1: begin s7_ma_r <= 14'(s6_i); s7_mb_r <= cal_cir; end
+        3'd2: begin s7_ma_r <= 14'(s6_q); s7_mb_r <= cal_cqr; end
+        3'd3: begin s7_ma_r <= 14'(s6_i); s7_mb_r <= cal_cib; end
+        default: begin s7_ma_r <= 14'(s6_q); s7_mb_r <= cal_cqb; end
+       endcase
+       if (s6_step == 3'd4) begin s6_v <= 1'b0; s6_step <= 3'd0; end
+       else s6_step <= s6_step + 3'd1;
+      end else begin
+       case (s6_step)
+        3'd0: begin s7_ma_r <= 14'(s6_y); s7_mb_r <= cal_cy;  end
+        3'd1: begin s7_ma_r <= 14'(s6_i); s7_mb_r <= cal_cir; end
+        3'd2: begin s7_ma_r <= 14'(s6_q); s7_mb_r <= cal_cqr; end
+        3'd3: begin s7_ma_r <= 14'(s6_i); s7_mb_r <= cal_cig; end
+        3'd4: begin s7_ma_r <= 14'(s6_q); s7_mb_r <= cal_cqg; end
+        3'd5: begin s7_ma_r <= 14'(s6_i); s7_mb_r <= cal_cib; end
+        default: begin s7_ma_r <= 14'(s6_q); s7_mb_r <= cal_cqb; end
+       endcase
+       if (s6_step == 3'd6) begin s6_v <= 1'b0; s6_step <= 3'd0; end
+       else s6_step <= s6_step + 3'd1;
+      end
      end
 
      // Dedicated unconditional (pipe_en_f-only) DSP input & output registers -> packs 100% inside hard Agilex 5 DSP!
@@ -2643,35 +2669,64 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0)(
      if (s7_v) begin
       logic signed [26:0] s7p_s;
       s7p_s = $signed(s7_prod_r[26:0]);
-      case (s7_step)
-       3'd0: s7_y_term <= s7p_s;
-       3'd1: s7_acc    <= s7_y_term + s7p_s;
-       3'd2: begin s7b_v <= 1'b1; s7b_ch <= 2'd0; s7b_sum <= 28'(s7_acc) + 28'(s7p_s); s7b_x <= s7_x; s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
-       3'd3: s7_acc    <= s7_y_term + s7p_s;
-       3'd4: begin s7b_v <= 1'b1; s7b_ch <= 2'd1; s7b_sum <= 28'(s7_acc) + 28'(s7p_s); s7b_x <= s7_x; s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
-       3'd5: s7_acc    <= s7_y_term + s7p_s;
-       default: begin s7b_v <= 1'b1; s7b_ch <= 2'd2; s7b_sum <= 28'(s7_acc) + 28'(s7p_s); s7b_x <= s7_x; s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
-      endcase
+      if (OUTPUT_YCBCR10) begin
+       case (s7_step)
+        3'd0: begin s7b_v <= 1'b1; s7b_ch <= 2'd0; s7b_sum <= 28'(s7p_s); s7b_x <= s7_x; s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
+        3'd1: s7_acc <= s7p_s;
+        3'd2: begin s7b_v <= 1'b1; s7b_ch <= 2'd1; s7b_sum <= 28'(s7_acc) + 28'(s7p_s); s7b_x <= s7_x; s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
+        3'd3: s7_acc <= s7p_s;
+        default: begin s7b_v <= 1'b1; s7b_ch <= 2'd2; s7b_sum <= 28'(s7_acc) + 28'(s7p_s); s7b_x <= s7_x; s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
+       endcase
+      end else begin
+       case (s7_step)
+        3'd0: s7_y_term <= s7p_s;
+        3'd1: s7_acc    <= s7_y_term + s7p_s;
+        3'd2: begin s7b_v <= 1'b1; s7b_ch <= 2'd0; s7b_sum <= 28'(s7_acc) + 28'(s7p_s); s7b_x <= s7_x; s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
+        3'd3: s7_acc    <= s7_y_term + s7p_s;
+        3'd4: begin s7b_v <= 1'b1; s7b_ch <= 2'd1; s7b_sum <= 28'(s7_acc) + 28'(s7p_s); s7b_x <= s7_x; s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
+        3'd5: s7_acc    <= s7_y_term + s7p_s;
+        default: begin s7b_v <= 1'b1; s7b_ch <= 2'd2; s7b_sum <= 28'(s7_acc) + 28'(s7p_s); s7b_x <= s7_x; s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
+       endcase
+      end
      end
 
-     // Stage S7B: Bayer dither + clamp8 ONLY (<= 2.0 ns!) -> s7_skid (or directly to out_xfer!)
+     // Stage S7B: 10-bit YCbCr clamp (C4) or Bayer dither + clamp8 (legacy RGB8) -> s7_skid
      if (s7b_v) begin
-      logic [3:0] b_idx;
-      logic [7:0] ch8;
-      b_idx = bayer4x4({~f_slot[0], f_parity}, s7b_x[1:0]);
-      ch8   = clamp8_dither(s7b_sum, b_idx);
-      case (s7b_ch)
-       2'd0: rgb_r_hold <= ch8;
-       2'd1: rgb_g_hold <= ch8;
-       default: begin
-        // Push to 1-entry skid buffer (drained above on next cycle if out_xfer free, else holds pipe_en_f!)
-        s7_skid_v   <= 1'b1;
-        s7_skid_rgb <= s7b_lg ? {rgb_r_hold, rgb_g_hold, ch8} : 24'd0;
-        s7_skid_lg  <= s7b_lg;
-        s7_skid_cg  <= s7b_cg;
-        s7_skid_x   <= s7b_x;
-       end
-      endcase
+      if (OUTPUT_YCBCR10) begin
+       logic [9:0] ch10;
+       ch10 = (s7b_ch == 2'd0)
+              ? clamp10_s28((s7b_sum + 28'sd2048) >>> 12)
+              : clamp10_s28(28'sd512 + ((s7b_sum + 28'sd4096) >>> 13));
+       case (s7b_ch)
+        2'd0: y10_hold  <= ch10;
+        2'd1: cr10_hold <= ch10;
+        default: begin
+         s7_skid_v     <= 1'b1;
+         s7_skid_rgb   <= 24'd0;
+         s7_skid_ycbcr <= s7b_lg ? {y10_hold, cr10_hold, ch10} : {10'd0, 10'd512, 10'd512};
+         s7_skid_lg    <= s7b_lg;
+         s7_skid_cg    <= s7b_cg;
+         s7_skid_x     <= s7b_x;
+        end
+       endcase
+      end else begin
+       logic [3:0] b_idx;
+       logic [7:0] ch8;
+       b_idx = bayer4x4({~f_slot[0], f_parity}, s7b_x[1:0]);
+       ch8   = clamp8_dither(s7b_sum, b_idx);
+       case (s7b_ch)
+        2'd0: rgb_r_hold <= ch8;
+        2'd1: rgb_g_hold <= ch8;
+        default: begin
+         s7_skid_v     <= 1'b1;
+         s7_skid_rgb   <= s7b_lg ? {rgb_r_hold, rgb_g_hold, ch8} : 24'd0;
+         s7_skid_ycbcr <= {10'd0, 10'd512, 10'd512};
+         s7_skid_lg    <= s7b_lg;
+         s7_skid_cg    <= s7b_cg;
+         s7_skid_x     <= s7b_x;
+        end
+       endcase
+      end
      end
     end
    end

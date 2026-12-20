@@ -22,7 +22,7 @@ module tb_comb3d_ingest_scene_gate;
  logic [2:0]  in_job_bank [0:5];
  logic [5:0]  in_job_reference_valid = 0;
  wire         in_job_ready, out_job_valid, idle;
- wire [1:0]   out_scene_pair_good;
+ wire [1:0]   out_scene_pair_good, out_dup_prev, out_dup_next;
  wire [3:0]   out_scene_gain_even, out_scene_gain_odd;
 
  comb3d_ingest_scene_gate dut (.*);
@@ -131,8 +131,8 @@ module tb_comb3d_ingest_scene_gate;
   write_field(3'd2, 50.0, 50.0, 0, 30, 1'b1, 1'b0); // t0
   write_field(3'd4, 50.0, 50.0, 0, 30, 1'b1, 1'b1); // t+2 (inverted chroma)
   run_job(3'd0, 3'd1, 3'd2, 3'd3, 3'd4, 3'd5, 6'b010101, pg, ge, go);
-  if (pg !== 2'b01 || ge !== 4'd8 || go !== 4'd0)
-   $fatal(1, "Test 1 failed: pg=%b ge=%0d go=%0d", pg, ge, go);
+  if (pg !== 2'b01 || ge !== 4'd8 || go !== 4'd0 || out_dup_prev !== 2'b00 || out_dup_next !== 2'b00)
+   $fatal(1, "Test 1 failed: pg=%b ge=%0d go=%0d dp=%b dn=%b", pg, ge, go, out_dup_prev, out_dup_next);
   $display("PASS [1/7] Static 4fsc chroma-cancelled field -> gain=8, pair_good=1");
 
   // Test 2: Exact 9-level ramp (2.0..3.0 IRE): mix `split_r` rows of +5.0 IRE diff and `30-split_r` rows of 0 IRE
@@ -170,17 +170,17 @@ module tb_comb3d_ingest_scene_gate;
   write_field(3'd2, 50.0, 50.0, 0, 30, 1'b0, 1'b0);
   write_field(3'd4, 75.0, 75.0, 0, 30, 1'b0, 1'b0);
   run_job(3'd0, 3'd1, 3'd2, 3'd3, 3'd4, 3'd5, 6'b010101, pg, ge, go);
-  if (pg[0] !== 1'b0 || ge !== 4'd0)
-   $fatal(1, "Test 4 hard cut failed: pg=%b ge=%0d", pg, ge);
-  $display("PASS [4/7] Hard 1-sided scene cut -> gain=0");
+  if (pg[0] !== 1'b0 || ge !== 4'd0 || out_dup_prev[0] !== 1'b1 || out_dup_next[0] !== 1'b0)
+   $fatal(1, "Test 4 hard cut failed: pg=%b ge=%0d dp=%b dn=%b", pg, ge, out_dup_prev, out_dup_next);
+  $display("PASS [4/7] Hard 1-sided scene cut -> gain=0, B1 dup_prev=1");
 
   // Test 5: Letterboxed 2-sided flash (9 rows static black bars, 21 rows flash +20 IRE on BOTH sides) -> <50% static -> fallback all -> gain=0
   write_field(3'd0, 70.0,  0.0, 9, 30, 1'b0, 1'b0);
   write_field(3'd2, 50.0,  0.0, 9, 30, 1'b0, 1'b0);
   write_field(3'd4, 70.0,  0.0, 9, 30, 1'b0, 1'b0);
   run_job(3'd0, 3'd1, 3'd2, 3'd3, 3'd4, 3'd5, 6'b010101, pg, ge, go);
-  if (pg[0] !== 1'b0 || ge !== 4'd0)
-   $fatal(1, "Test 5 letterbox flash failed: pg=%b ge=%0d", pg, ge);
+  if (pg[0] !== 1'b0 || ge !== 4'd0 || out_dup_prev[0] !== 1'b0 || out_dup_next[0] !== 1'b0)
+   $fatal(1, "Test 5 letterbox flash failed: pg=%b ge=%0d dp=%b dn=%b", pg, ge, out_dup_prev, out_dup_next);
   $display("PASS [5/7] Letterboxed 2-sided flash triggers >=50%% fallback -> gain=0");
 
   // Test 6: Dropped-row stale-bank guard: recycle bank 4 with only 10 of 30 rows (<480 valid pts) -> veto gain=0
@@ -221,6 +221,20 @@ module tb_comb3d_ingest_scene_gate;
   if (pg !== 2'b01 || ge !== 4'd8 || go !== 4'd0)
    $fatal(1, "Test 7 post-restart recovery failed: pg=%b ge=%0d go=%0d", pg, ge, go);
   $display("PASS [7/7] Dual-field even/odd job + source_restart abort & recovery");
+
+  // Test 8 (B1): 2:3 film pan where next2 is noisy repeat twin (+1.0 IRE) & prev2 moved (+18 IRE) -> dup_next=1;
+  // then inject 10% moving foreground (+12 IRE) into next2 -> outlier guard vetoes dup_next=0.
+  write_field(3'd0, 68.0, 68.0, 0, 30, 1'b0, 1'b0); // t-2 moved +18 IRE
+  write_field(3'd2, 50.0, 50.0, 0, 30, 1'b0, 1'b0); // t0
+  write_field(3'd4, 51.0, 51.0, 0, 30, 1'b0, 1'b0); // t+2 noisy twin (+1.0 IRE)
+  run_job(3'd0, 3'd1, 3'd2, 3'd3, 3'd4, 3'd5, 6'b010101, pg, ge, go);
+  if (pg[0] !== 1'b0 || out_dup_prev[0] !== 1'b0 || out_dup_next[0] !== 1'b1)
+   $fatal(1, "Test 8a B1 next2 twin failed: pg=%b dp=%b dn=%b", pg, out_dup_prev, out_dup_next);
+  write_field(3'd4, 50.0, 62.0, 3, 30, 1'b0, 1'b0); // 3/30 = 10% rows > 6 IRE -> veto!
+  run_job(3'd0, 3'd1, 3'd2, 3'd3, 3'd4, 3'd5, 6'b010101, pg, ge, go);
+  if (pg[0] !== 1'b0 || out_dup_prev[0] !== 1'b0 || out_dup_next[0] !== 1'b0)
+   $fatal(1, "Test 8b B1 outlier veto failed: pg=%b dp=%b dn=%b", pg, out_dup_prev, out_dup_next);
+  $display("PASS [8/8] B1 2:3 repeat-twin lock + 6.25%% outlier veto verified");
   $display("PASS ALL COMB3D INGEST SCENE GATE CHECKS");
   $finish;
  end

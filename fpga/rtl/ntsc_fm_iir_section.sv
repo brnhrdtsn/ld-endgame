@@ -2,30 +2,46 @@
 // 2 * signed(value[27:1]) + value[0]. The high parts fit the 27x27 DSPs.
 module ntsc_fm_iir_section #(
     parameter signed [18:0] B0=19'sd26495, A1=19'sd37127, A2=-19'sd62218,
-    parameter bit MIDDLE_RESIDUAL=1
+    parameter bit MIDDLE_RESIDUAL=1,
+    parameter signed [18:0] B0_WB=19'sd12871, A1_WB=-19'sd100524, A2_WB=19'sd20936,
+    parameter bit MIDDLE_RESIDUAL_WB=0
 )(
     input wire clk, reset, en, in_valid, in_bad,
+    input wire wideband = 1'b0,
     input wire signed [27:0] in_sample,
     output logic out_valid, out_bad,
     output logic signed [27:0] out_sample
 );
-    localparam logic signed [26:0] B = 27'(B0);
-    localparam logic signed [26:0] MIDDLE = 2*B + 27'({1'b0,MIDDLE_RESIDUAL});
-    localparam logic signed [26:0] FEEDBACK1 = -27'(A1), FEEDBACK2 = -27'(A2);
+    localparam logic signed [26:0] B_STD = 27'(B0);
+    localparam logic signed [26:0] MIDDLE_STD = 2*B_STD + 27'({1'b0,MIDDLE_RESIDUAL});
+    localparam logic signed [26:0] FB1_STD = -27'(A1), FB2_STD = -27'(A2);
+
+    localparam logic signed [26:0] B_WB = 27'(B0_WB);
+    localparam logic signed [26:0] MIDDLE_WB = 2*B_WB + 27'({1'b0,MIDDLE_RESIDUAL_WB});
+    localparam logic signed [26:0] FB1_WB = -27'(A1_WB), FB2_WB = -27'(A2_WB);
+
+    wire signed [26:0] B         = wideband ? B_WB      : B_STD;
+    wire signed [26:0] MIDDLE    = wideband ? MIDDLE_WB : MIDDLE_STD;
+    wire signed [26:0] FEEDBACK1 = wideband ? FB1_WB    : FB1_STD;
+    wire signed [26:0] FEEDBACK2 = wideband ? FB2_WB    : FB2_STD;
 
     logic signed [27:0] x1, x2, y2;
     logic [2:0] x_low;
     logic pending, pending_bad;
     wire accept = en && !reset && in_valid;
     // Include the round-to-nearest bias once, before the final arithmetic shift.
-    // This small constant ROM accounts for all five low bits without a
-    // run-time multiplier or a wide fabric adder in the recurrence.
-    wire signed [26:0] adjustment[32];
+    // Separate constant ROMs per mode selected by wideband keep zero runtime multipliers.
+    wire signed [26:0] adj_std[32], adj_wb[32];
     for (genvar n=0; n<32; n++) begin: remainder_table
-        assign adjustment[n] = 27'sd65536 + ((n&16) ? B : 0) +
-            ((n&8) ? MIDDLE : 0) + ((n&4) ? B : 0) +
-            ((n&2) ? FEEDBACK1 : 0) + ((n&1) ? FEEDBACK2 : 0);
+        assign adj_std[n] = 27'sd65536 + ((n&16) ? B_STD : 0) +
+            ((n&8) ? MIDDLE_STD : 0) + ((n&4) ? B_STD : 0) +
+            ((n&2) ? FB1_STD : 0) + ((n&1) ? FB2_STD : 0);
+        assign adj_wb[n] = 27'sd65536 + ((n&16) ? B_WB : 0) +
+            ((n&8) ? MIDDLE_WB : 0) + ((n&4) ? B_WB : 0) +
+            ((n&2) ? FB1_WB : 0) + ((n&1) ? FB2_WB : 0);
     end
+    wire [4:0] rem_idx = {x_low, out_sample[0], y2[0]};
+    wire signed [26:0] adj_sel = wideband ? adj_wb[rem_idx] : adj_std[rem_idx];
     wire signed [26:0] operand[5], coefficient[5];
     assign operand[0]=x2[27:1], operand[1]=x1[27:1], operand[2]=in_sample[27:1];
     assign coefficient[0]=2*B, coefficient[1]=2*MIDDLE, coefficient[2]=2*B;
@@ -47,7 +63,7 @@ module ntsc_fm_iir_section #(
         if (k==4) assign full_sum=result;
     end
 
-    wire signed [49:0] acc = $signed(full_sum[49:0]) + 50'(adjustment[{x_low,out_sample[0],y2[0]}]);
+    wire signed [49:0] acc = $signed(full_sum[49:0]) + 50'(adj_sel);
     wire signed [32:0] rounded = acc[49:17];
     wire overflow = rounded[32:27] != {6{rounded[27]}};
     wire signed [27:0] result = overflow ?

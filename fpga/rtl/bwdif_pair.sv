@@ -1,6 +1,6 @@
 // Accept one sealed six-field window, publish two progressive field pictures
 // after AXI write acknowledgement, and retain all source pins until handoff.
-module bwdif_pair #(parameter integer WIDTH=800,ROWS=240)(
+module bwdif_pair #(parameter integer WIDTH=800,ROWS=240,PX_BITS=8)(
  input wire clk,reset,cancel,memory_ready,job_valid,output wire job_ready,
  input wire [23:0] banks,input wire parity,single,bypass_filter,single_filter,filter_second,input wire [63:0] first_time,second_time,
  output logic done,good,output wire fault,
@@ -26,20 +26,21 @@ module bwdif_pair #(parameter integer WIDTH=800,ROWS=240)(
  wire start=accept&&!bypass_filter;
  wire filter_one=single||single_filter;
  wire [23:0] filter_banks=filter_second?{4'd0,banks[23:4]}:banks;
+ localparam integer PIX_W = 2 + 3*PX_BITS;
  wire row_valid,row_ready,tile_valid,tile_ready;
  wire [2:0] tile_plane;wire [7:0] tile_row;wire [6:0] tile_xbeat;wire [3:0] tile_offset;
- wire [207:0] tile_pixels;
- bwdif_field_reader #(.WIDTH(WIDTH),.ROWS(ROWS)) reader(.clk,.reset,.cancel(stopping),
+ wire [8*PIX_W-1:0] tile_pixels;
+ bwdif_field_reader #(.WIDTH(WIDTH),.ROWS(ROWS),.PX_BITS(PX_BITS)) reader(.clk,.reset,.cancel(stopping),
   .memory_ready,.job_valid(start),.job_ready(reader_ready),.banks(filter_banks),.single(filter_one),.done(read_done),.good(read_good),
   .fault(read_fault),.done_ready(1'b1),.row_valid,.row_ready,.tile_valid,.tile_ready,.tile_plane,
   .tile_row,.tile_xbeat,.tile_offset,.tile_pixels,.araddr,.arlen,.arvalid,.arready,
   .rdata,.rresp,.rid,.rvalid,.rlast,.rready);
- wire valid,ready,next_picture;wire [25:0] pixel;wire [7:0] row_index;wire [9:0] x;
- bwdif_stripe #(.WIDTH(WIDTH),.ROWS(ROWS)) stripe(.clk,.reset(reset||stopping),.start,
+ wire valid,ready,next_picture;wire [PIX_W-1:0] pixel;wire [7:0] row_index;wire [9:0] x;
+ bwdif_stripe #(.WIDTH(WIDTH),.ROWS(ROWS),.PX_BITS(PX_BITS)) stripe(.clk,.reset(reset||stopping),.start,
   .pair_parity(parity^filter_second),.single(filter_one),.row_valid,.row_ready,.tile_valid,.tile_ready,.tile_plane,.tile_row,
   .tile_xbeat,.tile_offset,.tile_pixels,.out_valid(valid),.out_ready(ready),.out_pixel(pixel),
   .out_second(next_picture),.out_row(row_index),.out_x(x),.complete());
- bwdif_missing_writer #(.WIDTH(WIDTH),.ROWS(ROWS)) writer(.clk,.reset,.cancel(stopping),.memory_ready,
+ bwdif_missing_writer #(.WIDTH(WIDTH),.ROWS(ROWS),.PX_BITS(PX_BITS)) writer(.clk,.reset,.cancel(stopping),.memory_ready,
   .start,.single(filter_one),.left_bank(filter_banks[11:8]),.right_bank(banks[15:12]),.valid,.ready,.second(next_picture),
   .row_index,.x,.pixel,.done(write_done),.good(write_good),.fault(write_fault),.done_ready(1'b1),
   .awaddr,.awlen,.awvalid,.awready,.wdata,.wvalid,.wlast,.wready,.bresp,.bid,.bvalid,.bready);

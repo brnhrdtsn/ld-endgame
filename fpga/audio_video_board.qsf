@@ -452,7 +452,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE "rtl/audio_video_board.sv"
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/reset_sync.sv"
 set_global_assignment -name SDC_FILE "constraints/hdmi_board.sdc"
 set_global_assignment -name SDC_FILE "constraints/hps_analog_stream_cdc.sdc"
-set_global_assignment -name SEED 13
+set_global_assignment -name SEED 16
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/qsys_top.sv"
 set_global_assignment -name QSYS_FILE "ip/hps_subsys/hps_subsys.qsys"
 set_global_assignment -name IP_FILE "ip/hps_subsys/ip/hps_subsys/agilex_hps.ip"
@@ -660,7 +660,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ivtc_metric_reader.sv"
 # Area candidate: retain core/HDMI/audio diagnostics, omit picture observer.
 set_parameter -name PICTURE_DIAGNOSTICS 0
 
-set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 1.0
+set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 2.0
 set_global_assignment -name OPTIMIZATION_MODE AGGRESSIVE_AREA
 set_global_assignment -name DONT_MERGE_REGISTER -entity ipm_cdc_async_rst ON
 set_global_assignment -name DONT_MERGE_REGISTER -entity ipm_cdc_1clk_sync ON
@@ -744,3 +744,8 @@ set_global_assignment -name SYSTEMVERILOG_FILE "rtl/reconstructed_pixel.sv"
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/axi4_replay_payload_bridge.sv"
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/axi4_lwhps_csr_bridge.sv"
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/axi4_f2sdram_write_arb.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_rf_eq7.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_rf_burst_telemetry.sv"
+set_global_assignment -name MISC_FILE "data/burst_dft67.hex"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ycbcr10_to_rgb8_dither.sv"
+

@@ -4,14 +4,16 @@ module neural_cached_raster #(
  parameter bit BOB=0,
  parameter integer WIDTH=752,ROWS=240,H_ACTIVE=640,H_FRONT=16,H_SYNC=96,H_BACK=48,
  parameter integer V_FRONT=10,V_SYNC=2,V_BACK=33,STALE_FRAMES=3,
- parameter bit LIMITED_RANGE=1'b1
+ parameter bit LIMITED_RANGE=1'b1,
+ parameter integer PX_BITS=8,
+ parameter bit YCBCR10=1'b0
 )(
  input logic pixel_clk,reset,film_request,
  output wire film_mode,
  input logic [103:0] command,input logic command_valid,output wire command_take,
  output logic [42:0] event_data,output logic event_valid,input logic event_ready,
  output logic cache_read,output logic [1:0] cache_slot,output logic [9:0] cache_x,
- input logic cache_valid,input logic [85:0] cache_data,
+ input logic cache_valid,input logic [2*(2+3*PX_BITS)-1:0] cache_data,
  output logic [23:0] out_rgb,output logic out_de,out_hsync_n,out_vsync_n,out_good,out_colour_good,
  output logic out_frame_start,out_parity,output logic [63:0] out_field,
  output logic [10:0] out_x,out_y,
@@ -20,6 +22,8 @@ module neural_cached_raster #(
  output logic signal_lost,event_overflow
 );
  localparam HT=1650,VT=750;
+ localparam integer PIX_W = 2 + 3*PX_BITS;
+ localparam integer META_DEPTH = YCBCR10 ? 6 : 4;
  // synthesis translate_off
  initial if(WIDTH!=800||ROWS!=240)$fatal(1,"direct720 requires 800x240 storage");
  // synthesis translate_on
@@ -44,17 +48,17 @@ module neural_cached_raster #(
  assign cache_slot=make_row[2:1];assign cache_x=load_x;
  logic [9:0] request_x;
  always_ff @(posedge pixel_clk)if(cache_read)request_x<=load_x;
- wire [23:0] pre_rgb;wire pre_de,pre_good,pre_colour;wire [9:0] pre_x;
- reconstructed_pixel reconstruction(.clk(pixel_clk),.reset,
+ wire [3*PX_BITS-1:0] pre_rgb;wire pre_de,pre_good,pre_colour;wire [9:0] pre_x;
+ reconstructed_pixel #(.PX_BITS(PX_BITS),.YCBCR10(YCBCR10)) reconstruction(.clk(pixel_clk),.reset,
   .native_line(make_row[0]==parity),.de(cache_valid),.valid(cache_valid&&source_good),
   .x(request_x),.data(cache_data),.rgb(pre_rgb),.out_de(pre_de),.good(pre_good),
   .colour_good(pre_colour),.out_x(pre_x));
  logic [9:0] base;logic [5:0] phase;
- logic [25:0] sample_q[0:3];logic [1:0] low_q;logic hvalid_q;
+ logic [PIX_W-1:0] sample_q[0:3];logic [1:0] low_q;logic hvalid_q;
  wire issue=state==FILTER&&!reset;
  // Four interleaved source banks supply four adjacent samples per clock.
  for(genvar b=0;b<4;b++)begin: source_banks
-  (* ramstyle="M20K" *) logic [25:0] data[0:255];
+  (* ramstyle="M20K" *) logic [PIX_W-1:0] data[0:255];
   wire [9:0] first=base-10'd1;
   always_ff @(posedge pixel_clk)begin
    if(pre_de&&pre_x[1:0]==2'(b))data[pre_x[9:2]]<={pre_good,pre_colour,pre_rgb};
@@ -63,15 +67,15 @@ module neural_cached_raster #(
  end
  (* ramstyle="M20K" *) logic [51:0] hc[0:63];
  initial $readmemh("scale_h.hex",hc);
- logic [51:0] hcoeff;logic [103:0] hsamples;
+ logic [51:0] hcoeff;logic [4*PIX_W-1:0] hsamples;
  always_ff @(posedge pixel_clk)begin
   hvalid_q<=!reset&&issue;
   if(issue)begin low_q<=2'(base-1'b1);hcoeff<=hc[phase];end
  end
- for(genvar t=0;t<4;t++)assign hsamples[t*26+:26]=sample_q[2'(low_q+t)];
+ for(genvar t=0;t<4;t++)assign hsamples[t*PIX_W+:PIX_W]=sample_q[2'(low_q+t)];
  wire hdone;wire [31:0] hpixel;
- // Preserve 10-bit Q2 RGB between H and V scalers inside the same 10 filtered_rows M20Ks (32 <= 40 bits).
- scale_rgb4_pairs #(.IN_BITS(8),.OUT_BITS(10),.DITHER(1'b0)) horizontal(.clk(pixel_clk),.reset,.valid(hvalid_q),.samples(hsamples),.coefficients(hcoeff),.dither_xy(4'd0),.out_valid(hdone),.result(hpixel));
+ // Preserve 10-bit Q2 RGB or YCbCr10 between H and V scalers inside the same 10 filtered_rows M20Ks (32 <= 40 bits).
+ scale_rgb4_pairs #(.IN_BITS(PX_BITS),.OUT_BITS(10),.DITHER(1'b0)) horizontal(.clk(pixel_clk),.reset,.valid(hvalid_q),.samples(hsamples),.coefficients(hcoeff),.dither_xy(4'd0),.out_valid(hdone),.result(hpixel));
  logic [9:0] hx_pipe[0:3];
  always_ff @(posedge pixel_clk)begin
   hx_pipe[0]<=hx;for(integer i=1;i<4;i++)hx_pipe[i]<=hx_pipe[i-1];
@@ -130,17 +134,41 @@ module neural_cached_raster #(
  end
  for(genvar t=0;t<4;t++)assign vsamples[t*32+:32]=vertical_q[mod5_9(taps_q[t])];
  wire vdone;wire [25:0] vpixel;
- scale_rgb4_pairs #(.IN_BITS(10),.OUT_BITS(8),.DITHER(1'b1),.LIMITED_RANGE(LIMITED_RANGE)) vertical(.clk(pixel_clk),.reset,.valid(vvalid_q),.samples(vsamples),.coefficients(vcoeff),.dither_xy(vdither_q),.out_valid(vdone),.result(vpixel));
- logic [91:0] meta[0:3];
+ generate
+  if (YCBCR10) begin : gen_ycbcr10_out
+   wire vdone10;
+   wire [31:0] vpixel10;
+   logic [3:0] vdither_p0, vdither_p1, vdither_p2;
+   always_ff @(posedge pixel_clk) begin
+    if (reset) begin vdither_p0 <= 4'd0; vdither_p1 <= 4'd0; vdither_p2 <= 4'd0; end
+    else begin vdither_p0 <= vdither_q; vdither_p1 <= vdither_p0; vdither_p2 <= vdither_p1; end
+   end
+   scale_rgb4_pairs #(.IN_BITS(10),.OUT_BITS(10),.DITHER(1'b0),.LIMITED_RANGE(1'b0)) vertical(
+    .clk(pixel_clk),.reset,.valid(vvalid_q),.samples(vsamples),.coefficients(vcoeff),
+    .dither_xy(4'd0),.out_valid(vdone10),.result(vpixel10));
+   wire y2r_good, y2r_cgood;
+   wire [23:0] y2r_rgb;
+   ycbcr10_to_rgb8_dither #(.LIMITED_RANGE(LIMITED_RANGE),.DITHER(1'b1)) y2r_dither(
+    .clk(pixel_clk),.reset,.in_valid(vdone10),.in_good(vpixel10[31]),.in_cgood(vpixel10[30]),
+    .in_y10(vpixel10[29:20]),.in_cr10(vpixel10[19:10]),.in_cb10(vpixel10[9:0]),
+    .dither_xy(vdither_p2),.out_valid(vdone),.out_good(y2r_good),.out_cgood(y2r_cgood),.out_rgb(y2r_rgb));
+   assign vpixel = {y2r_good, y2r_cgood, y2r_rgb};
+  end else begin : gen_rgb8_out
+   scale_rgb4_pairs #(.IN_BITS(10),.OUT_BITS(8),.DITHER(1'b1),.LIMITED_RANGE(LIMITED_RANGE)) vertical(
+    .clk(pixel_clk),.reset,.valid(vvalid_q),.samples(vsamples),.coefficients(vcoeff),
+    .dither_xy(vdither_q),.out_valid(vdone),.result(vpixel));
+  end
+ endgenerate
+ logic [91:0] meta[0:META_DEPTH-1];
  wire [91:0] incoming={h<1280&&v<720,h>=1390&&h<1430,((v==724&&h>=1390)||(v>724&&v<729)||(v==729&&h<1390)),h==0&&v==0,parity,field_id,h[10:0],v[9:0],picture,1'b0};
  wire picture_out,unused;
- assign {out_de,out_hsync_n,out_vsync_n,out_frame_start,out_parity,out_field,out_x,out_y[9:0],picture_out,unused}=meta[3];
+ assign {out_de,out_hsync_n,out_vsync_n,out_frame_start,out_parity,out_field,out_x,out_y[9:0],picture_out,unused}=meta[META_DEPTH-1];
  assign out_y[10]=0;
  assign out_good=out_de&&(!picture_out||(vdone&&vpixel[25]));
  assign out_colour_good=out_de&&(!picture_out||(vdone&&vpixel[25]&&vpixel[24]));
  assign out_rgb=picture_out&&vdone&&vpixel[25]?vpixel[23:0]:(LIMITED_RANGE?24'h101010:24'd0);
  always_ff @(posedge pixel_clk)begin
-  for(integer i=0;i<4;i++)begin
+  for(integer i=0;i<META_DEPTH;i++)begin
    if(reset)meta[i]<=0;else if(i==0)meta[i]<=incoming;else meta[i]<=meta[i-1];
   end
  end

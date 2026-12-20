@@ -12,6 +12,7 @@ try {
     $suites = @(
         # Active DE25 HPS dashboard, audio ownership, EFM/RF streaming & ETHADC tests
         'hps.test_audio_web',
+        'hps.test_rf_eq_solver',
         'hps.test_audio_selection',
         'hps.test_vbi_decoder',
         'hps.test_audio_playback_owner',

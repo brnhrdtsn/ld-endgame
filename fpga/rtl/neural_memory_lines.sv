@@ -3,12 +3,13 @@
 // reset/pixel_reset are locally synchronous releases of a coordinated cold
 // reset of this block AND its AXI subordinate. They are not runtime flushes.
 module neural_memory_lines #(
- parameter integer WIDTH=752,ROWS=240
+ parameter integer WIDTH=752,ROWS=240,PX_BITS=8,
+ parameter bit     YCBCR10=1'b0
 )(
  input logic clk,pixel_clk,reset,pixel_reset,memory_ready,quiesce,
  input wire save_luma,input logic line_valid,output logic line_ready,
  input logic [3:0] line_bank,input logic [7:0] line_row,
- input logic pixel_valid,output logic pixel_ready,input logic [25:0] pixel_data,
+ input logic pixel_valid,output logic pixel_ready,input logic [1+3*PX_BITS:0] pixel_data,
  input logic abort_line,
  input logic seal_valid,output logic seal_ready,
  output logic seal_done,seal_good,input logic seal_ack,
@@ -23,7 +24,7 @@ module neural_memory_lines #(
  input logic release_valid,input logic [1:0] release_slot,
  output logic [3:0] cache_owned,
  input logic cache_read,input logic [1:0] cache_slot,input logic [9:0] cache_x,
- output logic cache_valid,output logic [85:0] cache_data,
+ output logic cache_valid,output logic [2*(2+3*PX_BITS)-1:0] cache_data,
  output logic [29:0] awaddr,output logic [7:0] awlen,
  output wire [2:0] awsize,output wire [1:0] awburst,output wire [6:0] awid,
  output logic awvalid,input logic awready,
@@ -37,6 +38,7 @@ module neural_memory_lines #(
  input logic rlast,rvalid,output logic rready
 );
  localparam integer BEATS=WIDTH/8;
+ localparam integer PIX_W=2+3*PX_BITS;
  assign awsize=5;assign arsize=5;assign awburst=1;assign arburst=1;
  assign awid=0;assign arid=0;assign wstrb='1;
  // synthesis translate_off
@@ -61,9 +63,6 @@ module neural_memory_lines #(
  logic [1:0] role;logic [3:0] raw_bank,opposite_bank;logic neural,neighbour_good;
  logic [7:0] row,neighbour_row;
  wire [6:0] role_beats=7'(BEATS);
- wire [6:0] offset_beat=read_offset+read_beat;
- wire [8:0] alpha_address={read_slot,7'(offset_beat+2)};
- wire [63:0] alpha_bytes=rdata[row[1:0]*64+:64];
  function automatic [29:0] base_address(input logic[1:0] r);
   case(r)
    0:base_address={6'd0,raw_bank,row,12'd0};
@@ -79,15 +78,17 @@ module neural_memory_lines #(
  assign field_luma_good = (field_bad_pixels <= 9'd256);
  always_ff @(posedge clk)begin
   if(reset||(seal_done&&seal_ack))field_bad_pixels<=9'd0;
-  else if(capture_accept&&capture_x>=16&&int'(capture_x)<WIDTH-16&&!pixel_data[25]&&field_bad_pixels<=9'd256)
+  else if(capture_accept&&capture_x>=16&&int'(capture_x)<WIDTH-16&&!pixel_data[PIX_W-1]&&field_bad_pixels<=9'd256)
    field_bad_pixels<=field_bad_pixels+9'd1;
  end
- // 800 raw RGB/flag words occupy 3200 bytes. Append 800 luma bytes
+ // 800 raw pixel/flag words occupy 3200 bytes. Append 800 luma bytes
  // in the existing row and existing capture RAM. A different lane can
  // accept a packed four-pixel word while the native pixel is written.
  wire [6:0] capture_beats=save_luma?7'(BEATS+WIDTH/32):7'(BEATS);
- wire [7:0] capture_y=8'(({2'd0,pixel_data[23:16]}+{1'b0,pixel_data[15:8],1'b0}+
-                          {2'd0,pixel_data[7:0]}+10'd2)>>2);
+ wire [7:0] capture_y=YCBCR10
+  ? pixel_data[3*PX_BITS-1 -: 8]
+  : 8'(({2'd0,pixel_data[23:16]}+{1'b0,pixel_data[15:8],1'b0}+
+        {2'd0,pixel_data[7:0]}+10'd2)>>2);
  logic [23:0] recent_luma;
  logic [31:0] luma_word;
  logic [8:0] luma_address;
@@ -117,25 +118,21 @@ module neural_memory_lines #(
   wire write_rgb=capture_accept&&capture_x[2:0]==3'(lane);
   wire write_y=emit_luma&&luma_lane==3'(lane);
   wire [8:0] lane_address=write_y?luma_address:capture_address;
-  wire [31:0] lane_data=write_y?luma_word:{6'd0,pixel_data};
+  wire [31:0] lane_data=write_y?luma_word:32'(pixel_data);
   always_ff @(posedge clk) begin
    if(write_rgb||write_y)capture_ram[lane][lane_address]<=lane_data;
    if(ws==W_LOAD) write_q[lane*32+:32]<=capture_ram[lane][write_address];
   end
  end
  wire display_write=rs==R_DATA&&rvalid&&rready&&read_beat<read_count;
- wire [207:0] raw_pixels;
- for(genvar lane=0;lane<8;lane++)assign raw_pixels[lane*26+:26]=rdata[lane*32+:26];
- for(genvar plane=0;plane<3;plane++)begin: display_planes
-  neural_cache_ram #(.BITS(26)) storage(.clk,.pixel_clk,
+ wire [8*PIX_W-1:0] raw_pixels;
+ for(genvar lane=0;lane<8;lane++)assign raw_pixels[lane*PIX_W+:PIX_W]=rdata[lane*32+:PIX_W];
+ for(genvar plane=0;plane<2;plane++)begin: display_planes
+  neural_cache_ram #(.BITS(PIX_W)) storage(.clk,.pixel_clk,
    .write(display_write&&role==2'(plane)),.write_address(display_address),
    .write_data(raw_pixels),
-   .read(cache_read),.read_address({cache_slot,cache_x}),.q(cache_data[plane*26+:26]));
+   .read(cache_read),.read_address({cache_slot,cache_x}),.q(cache_data[plane*PIX_W+:PIX_W]));
  end
- neural_cache_ram #(.BITS(8)) alpha_storage(.clk,.pixel_clk,
-  .write(display_write&&(role==0||role==3)),.write_address(role==3?alpha_address:display_address),
-  .write_data(role==3?alpha_bytes:64'd0),
-  .read(cache_read),.read_address({cache_slot,cache_x}),.q(cache_data[85:78]));
  always_ff @(posedge pixel_clk)cache_valid<=!pixel_reset&&cache_read;
  assign line_ready=!reset&&memory_ready&&!quiesce&&!fault&&!seal_valid&&!sealing&&!seal_done&&!collecting&&!queued[tail];
  assign pixel_ready=!reset&&collecting&&!abort_line;

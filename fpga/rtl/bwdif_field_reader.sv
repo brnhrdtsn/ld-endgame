@@ -1,14 +1,14 @@
 // Walk sealed raw fields in vertical stripes. Loading each row once lets
 // the stencil reuse its vertical neighbours in on-chip storage. Address and
 // response ownership stay live across cancellation until RLAST.
-module bwdif_field_reader #(parameter integer WIDTH=800, ROWS=240, PLANES=6)(
+module bwdif_field_reader #(parameter integer WIDTH=800, ROWS=240, PLANES=6, PX_BITS=8)(
  input wire clk,reset,memory_ready,cancel,
  input wire job_valid,output wire job_ready,input wire [PLANES*4-1:0] banks,input wire single,
  output logic done,good,fault,input wire done_ready,
  output wire row_valid,input wire row_ready,output wire tile_valid,input wire tile_ready,
  output wire [2:0] tile_plane,output wire [7:0] tile_row,
  output wire [6:0] tile_xbeat,output wire [3:0] tile_offset,
- output wire [207:0] tile_pixels,
+ output wire [8*(2+3*PX_BITS)-1:0] tile_pixels,
  output wire [29:0] araddr,output wire [7:0] arlen,output wire arvalid,input wire arready,
  input wire [255:0] rdata,input wire [1:0] rresp,input wire [6:0] rid,
  input wire rvalid,rlast,output wire rready
@@ -41,8 +41,9 @@ module bwdif_field_reader #(parameter integer WIDTH=800, ROWS=240, PLANES=6)(
  assign tile_row=row_index;
  assign tile_xbeat=first_beat;
  assign tile_offset=offset;
+ localparam integer PIX_W = 2 + 3*PX_BITS;
  for(genvar lane=0;lane<8;lane++)
-  assign tile_pixels[lane*26+:26]=rdata[lane*32+:26];
+  assign tile_pixels[lane*PIX_W+:PIX_W]=rdata[lane*32+:PIX_W];
  always_ff @(posedge clk)begin
   if(reset)begin state<=IDLE;done<=0;good<=0;fault<=0;abandoned<=0;end
   else begin

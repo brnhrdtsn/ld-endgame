@@ -17,6 +17,8 @@ module comb3d_board_line #(
  input wire original_repaired=1'b0,
  input wire original_shallow=1'b0,
  input wire scene_pair_good,
+ input wire dup_prev=1'b0,
+ input wire dup_next=1'b0,
  output wire cache_read,output wire [9:0] cache_x,
  output wire out_valid,input wire out_ready,
  output wire signed [25:0] out_y,output wire signed [24:0] out_c,
@@ -183,7 +185,7 @@ module comb3d_board_line #(
  logic pair_phase_ok_r;
  logic [6:0] ref_phase_s;
  logic [16:0] row_valid_r;
- logic scene_pair_good_r;
+ logic scene_pair_good_r, dup_prev_r, dup_next_r;
 
  wire local_reset = reset || (start && ready);
  wire advance     = !skid_v && (!out_reg_v || out_ready);
@@ -214,7 +216,7 @@ module comb3d_board_line #(
  logic po_2_1_f, po_2_3_f, po_2_6_f, po_2_9_f, po_2_12_f, po_2_15_f;
  logic ps_2_6_f, ps_2_9_f, ps_2_12_f, ps_2_15_f;
  logic po_12_11_f, po_12_13_f, po_15_14_f, po_15_16_f;
- logic pair_phase_ok_f, scene_pair_good_f;
+ logic pair_phase_ok_f, scene_pair_good_f, dup_prev_f, dup_next_f;
  logic [6:0] ref_phase_s_f;
  logic [16:0] row_valid_f;
 
@@ -243,6 +245,8 @@ module comb3d_board_line #(
    ref_phase_s_f     <= ref_phase_s;
    row_valid_f       <= row_valid_r;
    scene_pair_good_f <= scene_pair_good_r;
+   dup_prev_f        <= dup_prev_r;
+   dup_next_f        <= dup_next_r;
   end else if (f_en_r && (t == 4'd11)) begin
    f_col_r      <= f_col_r + 12'd1;
    f_col_in_w_r <= (f_col_r < 12'(WIDTH - 1));
@@ -1610,7 +1614,7 @@ module comb3d_board_line #(
     logic [20:0] abs_c, abs_b;
     logic signed [21:0] sum_cb;
     logic [21:0] abs_sum, abs_tot;
-    logic suppk, low_flat, c_flat, h_ok;
+    logic suppk, low_flat, c_flat, h_ok, is_dup_k;
     logic [19:0] dc_env_k;
 
     if (c1_k == 3'd3) low2_x_r <= low_q;
@@ -1663,10 +1667,11 @@ module comb3d_board_line #(
     c2_cand_b  <= rb;
 
     suppk      = c1_supp && band_q[21] && low_q[21];
+    is_dup_k   = ((c1_k == 3'd6) && dup_prev_f) || ((c1_k == 3'd7) && dup_next_f);
     low_diff_k = vlp_f_x ? vlp_d_x : magnitude(24'(c1_cur_in_w ? $signed(low0_x_r[20:0]) : 21'sd0) - 24'(rl));
-    low_flat   = low_diff_k <= ((c1_k < 3'd2) ? 24'd1024 : (c1_k >= 3'd6) ? 24'd384 : 24'd2048);
+    low_flat   = low_diff_k <= (is_dup_k ? 24'd3072 : (c1_k < 3'd2) ? 24'd1024 : (c1_k >= 3'd6) ? 24'd384 : 24'd2048);
     dc_env_k   = {3'd0, diff_q[18:2]} + c_sum_a;
-    c_flat     = (c1_k < 3'd4) || ((c1_k >= 3'd6) && (dc_env_k <= 20'd192));
+    c_flat     = (c1_k < 3'd4) || ((c1_k >= 3'd6) && (dc_env_k <= (is_dup_k ? 20'd1536 : 20'd192)));
 
     abs_c   = cb[20] ? 21'(-cb) : 21'(cb);
     abs_b   = rb[20] ? 21'(-rb) : 21'(rb);
@@ -1686,7 +1691,9 @@ module comb3d_board_line #(
    // Stage c4 -> c5: score sum ONLY (no compare on this cycle!).
    c5_k <= c4_k; c5_single_ok <= c4_single_ok; c5_cand_b <= c4_cand_b;
    if (c4_v) begin
-    c5_sc_r <= c4_ref_ok ? ($signed(dsp0_p_r[36:0]) + $signed(dsp1_p_r[36:0]) - 37'({1'b0, c4_k[2:1]}) * 37'sd1986000) : 37'sd993000000;
+    logic c4_dup_twin;
+    c4_dup_twin = c4_single_ok && (((c4_k == 3'd6) && dup_prev_f) || ((c4_k == 3'd7) && dup_next_f));
+    c5_sc_r <= c4_ref_ok ? ($signed(dsp0_p_r[36:0]) + $signed(dsp1_p_r[36:0]) - 37'({1'b0, c4_k[2:1]}) * 37'sd1986000 - (c4_dup_twin ? 37'sd32000000 : 37'sd0)) : 37'sd993000000;
     if (c4_k == 3'd7) begin
      logic in_ap_x;
      logic signed [23:0] orig_in;
@@ -2228,6 +2235,8 @@ module comb3d_board_line #(
    };
    row_valid_r       <= row_valid;
    scene_pair_good_r <= scene_pair_good;
+   dup_prev_r        <= dup_prev;
+   dup_next_r        <= dup_next;
   end else begin
    done <= 1'b0;
    if (busy) elapsed_clocks <= elapsed_clocks + 32'd1;

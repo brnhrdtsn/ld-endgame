@@ -22,6 +22,7 @@ try {
     if (Test-Path $prodDir) { Remove-Item -Recurse -Force $prodDir }
     New-Item -ItemType Directory -Force -Path $prodDir | Out-Null
     Copy-Item (Join-Path $projectRoot 'fpga/data/osd_font_8x16.hex') $prodDir
+    Copy-Item (Join-Path $projectRoot 'fpga/data/burst_dft67.hex') $prodDir
     Push-Location $prodDir
     try {
         $prodSuites = @(
@@ -475,6 +476,50 @@ try {
                 Top    = 'tb_axil_driver_calibration'
                 Args   = @()
                 Marker = 'PASS AXIL_DRIVER_CALIBRATION'
+            },
+            @{
+                Name   = 'a1_rf_eq7'
+                Files  = @(
+                    '../../../fpga/rtl/rf_native_mac.v',
+                    '../../../fpga/rtl/ntsc_rf_eq7.sv',
+                    '../../../fpga/rtl/ntsc_rf_burst_telemetry.sv',
+                    '../../../sim/tb_a1_rf_eq7.sv'
+                )
+                Top    = 'tb_a1_rf_eq7'
+                Args   = @('-L', 'tennm_ver')
+                Marker = 'PASS ALL A1 RF EQ7 + BURST TELEMETRY CHECKS'
+            },
+            @{
+                Name   = 'd1_wideband_iir_and_csr'
+                Files  = @(
+                    $ipmSync,
+                    '../../../fpga/rtl/rf_native_mac.v',
+                    '../../../fpga/rtl/ntsc_fm_iir_section.sv',
+                    '../../../fpga/rtl/ntsc_fm_iir_block_pass.sv',
+                    '../../../fpga/rtl/ntsc_fm_iir_local.sv',
+                    '../../../fpga/rtl/ntsc_fm_iir_stream.sv',
+                    '../../../fpga/rtl/yiq_dnr_csr.sv',
+                    '../../../fpga/rtl/vbi_philips_csr.sv',
+                    '../../../sim/tb_d1_wideband_iir_and_csr.sv'
+                )
+                Top    = 'tb_d1_wideband_iir_and_csr'
+                Args   = @('-L', 'tennm_ver')
+                Marker = 'PASS ALL D1 WIDEBAND IIR + A1 CSR CHECKS'
+            },
+            @{
+                Name   = 'c4_yiq10_ddr_path'
+                Files  = @(
+                    '../../../fpga/rtl/rf_native_mac.v',
+                    '../../../fpga/rtl/ntsc_yiq_dnr_preview.sv',
+                    '../../../fpga/rtl/bwdif_component.sv',
+                    '../../../fpga/rtl/reconstructed_pixel.sv',
+                    '../../../fpga/rtl/scale_rgb4_pairs.sv',
+                    '../../../fpga/rtl/ycbcr10_to_rgb8_dither.sv',
+                    '../../../sim/tb_c4_yiq10_ddr_path.sv'
+                )
+                Top    = 'tb_c4_yiq10_ddr_path'
+                Args   = @('-L', 'tennm_ver')
+                Marker = 'ALL PASS: tb_c4_yiq10_ddr_path (0 errors)'
             }
         )
         foreach ($suite in $prodSuites) {

@@ -27,6 +27,8 @@ module comb3d_ingest_scene_gate (
  output logic [1:0]  out_scene_pair_good,
  output logic [3:0]  out_scene_gain_even,
  output logic [3:0]  out_scene_gain_odd,
+ output logic [1:0]  out_dup_prev,
+ output logic [1:0]  out_dup_next,
  output wire         idle
 );
  // 8 banks x 1024 slots x 10 bits = 81,920 bits -> exactly 4 M20Ks (SDP).
@@ -134,17 +136,21 @@ module comb3d_ingest_scene_gate (
 
  logic               c_ok_r, p_ok_r;
  logic signed [8:0]  c_val_r, p_val_r;
- logic [9:0]         all_cnt, fg_cnt;
+ logic [9:0]         all_cnt, fg_cnt, hi_p_cnt, hi_n_cnt;
  logic [19:0]        all_sum_p, all_sum_n, fg_sum_p, fg_sum_n;
 
  // Combinational 9-level gain calculation in S_FINISH (exact 2.0..3.0 IRE ramp in Q3)
+ // plus B1 2:3 repeat-twin detection (one side zero-motion twin while the other side moves).
  logic [3:0] computed_gain;
  logic       computed_good;
+ logic       computed_dup_prev, computed_dup_next;
  always_comb begin
   logic        use_fg;
   logic [9:0]  use_cnt;
   logic [19:0] use_sp, use_sn, use_max_q1;
   logic [21:0] use_max_q3, base_q3, max_lim_q3;
+  logic [21:0] sp_q3, sn_q3, twin_lo_q3, twin_move_q3;
+  logic [9:0]  hi_lim;
   logic [13:0] r0, r1, r2, c1, c2, c4;
   logic [2:0]  q;
   use_fg     = ({fg_cnt, 1'b0} >= {1'b0, all_cnt});
@@ -172,6 +178,19 @@ module comb3d_ingest_scene_gate (
    computed_gain = 4'd7 - {1'b0, q};
   end
   computed_good = (computed_gain != 4'd0);
+
+  // B1: 2:3 repeat-twin (or 1-sided scene cut): globally non-static (!computed_good),
+  // strictly one side has mean |LP7| <= 1.75 IRE (14*cnt in Q3) with <= 6.25% outliers (>6 IRE)
+  // while the opposite side has true scene motion >= 3.50 IRE (28*cnt in Q3).
+  sp_q3        = {all_sum_p, 2'b00};
+  sn_q3        = {all_sum_n, 2'b00};
+  twin_lo_q3   = {8'd0, all_cnt, 4'd0} - {11'd0, all_cnt, 1'b0}; // 14 * all_cnt (1.750 IRE in Q3)
+  twin_move_q3 = {twin_lo_q3[20:0], 1'b0};                        // 28 * all_cnt (3.500 IRE in Q3)
+  hi_lim       = {4'd0, all_cnt[9:4]};                            // all_cnt / 16 (6.25% outlier cap)
+  computed_dup_prev = (all_cnt >= 10'd480) && !computed_good &&
+                      (sp_q3 <= twin_lo_q3) && (hi_p_cnt <= hi_lim) && (sn_q3 >= twin_move_q3);
+  computed_dup_next = (all_cnt >= 10'd480) && !computed_good &&
+                      (sn_q3 <= twin_lo_q3) && (hi_n_cnt <= hi_lim) && (sp_q3 >= twin_move_q3);
  end
 
  wire abort_eval = source_restart || job_cancel;
@@ -197,6 +216,8 @@ module comb3d_ingest_scene_gate (
    p_val_r             <= 9'sd0;
    all_cnt             <= 10'd0;
    fg_cnt              <= 10'd0;
+   hi_p_cnt            <= 10'd0;
+   hi_n_cnt            <= 10'd0;
    all_sum_p           <= 20'd0;
    all_sum_n           <= 20'd0;
    fg_sum_p            <= 20'd0;
@@ -204,6 +225,8 @@ module comb3d_ingest_scene_gate (
    out_scene_pair_good <= 2'b00;
    out_scene_gain_even <= 4'd0;
    out_scene_gain_odd  <= 4'd0;
+   out_dup_prev        <= 2'b00;
+   out_dup_next        <= 2'b00;
    for (int p = 0; p < 2; p++) begin
     b_c[p] <= 3'd0; b_p[p] <= 3'd0; b_n[p] <= 3'd0;
    end
@@ -229,8 +252,12 @@ module comb3d_ingest_scene_gate (
       out_scene_pair_good <= 2'b00;
       out_scene_gain_even <= 4'd0;
       out_scene_gain_odd  <= 4'd0;
+      out_dup_prev        <= 2'b00;
+      out_dup_next        <= 2'b00;
       all_cnt             <= 10'd0;
       fg_cnt              <= 10'd0;
+      hi_p_cnt            <= 10'd0;
+      hi_n_cnt            <= 10'd0;
       all_sum_p           <= 20'd0;
       all_sum_n           <= 20'd0;
       fg_sum_p            <= 20'd0;
@@ -292,6 +319,8 @@ module comb3d_ingest_scene_gate (
         all_cnt   <= all_cnt + 10'd1;
         all_sum_p <= all_sum_p + 20'(dp);
         all_sum_n <= all_sum_n + 20'(dn);
+        if (dp > 10'd12) hi_p_cnt <= hi_p_cnt + 10'd1; // > 6.0 IRE in Q1
+        if (dn > 10'd12) hi_n_cnt <= hi_n_cnt + 10'd1;
        end
        if (keep) begin
         fg_cnt   <= fg_cnt + 10'd1;
@@ -308,6 +337,8 @@ module comb3d_ingest_scene_gate (
      if (!pass) begin
       out_scene_pair_good[0] <= computed_good;
       out_scene_gain_even    <= computed_gain;
+      out_dup_prev[0]        <= computed_dup_prev;
+      out_dup_next[0]        <= computed_dup_next;
       if (pass_en[1]) begin
        pass         <= 1'b1;
        idx          <= 10'd0;
@@ -315,6 +346,8 @@ module comb3d_ingest_scene_gate (
        issue_active <= 1'b1;
        all_cnt      <= 10'd0;
        fg_cnt       <= 10'd0;
+       hi_p_cnt     <= 10'd0;
+       hi_n_cnt     <= 10'd0;
        all_sum_p    <= 20'd0;
        all_sum_n    <= 20'd0;
        fg_sum_p     <= 20'd0;
@@ -326,6 +359,8 @@ module comb3d_ingest_scene_gate (
      end else begin
       out_scene_pair_good[1] <= computed_good;
       out_scene_gain_odd     <= computed_gain;
+      out_dup_prev[1]        <= computed_dup_prev;
+      out_dup_next[1]        <= computed_dup_next;
       state                  <= S_HOLD;
      end
     end

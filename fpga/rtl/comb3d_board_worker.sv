@@ -9,6 +9,7 @@ module comb3d_board_worker #(
  input wire [2:0] job_bank[0:5],output wire [2:0] lookup_bank,input wire [63:0] lookup_field,input wire [31:0] lookup_sequence,job_epoch,
  input wire [1:0] job_scene_pair_good,input wire [5:0] job_reference_valid,input wire job_cancel,
  input wire [3:0] job_scene_gain_even=4'd8,input wire [3:0] job_scene_gain_odd=4'd8,
+ input wire [1:0] job_dup_prev=2'b00,input wire [1:0] job_dup_next=2'b00,
  output logic job_done,output wire idle,fault,
  output wire out_valid,input wire out_ready,
  output wire signed [25:0] out_y,output wire signed [24:0] out_c,
@@ -31,7 +32,7 @@ module comb3d_board_worker #(
  // Fetch both centre field IDs at startup. Row fetches subsequently
  // share the single synchronous descriptor port with no wide job mux.
  logic [63:0] centre_even,centre_odd;
- logic [1:0] scenes;
+ logic [1:0] scenes,dup_prev_r,dup_next_r;
  logic [3:0] scene_gains[0:1];
  logic lookup_loaded;
  logic parity;logic [5:0] references;logic [8:0] row;
@@ -110,6 +111,7 @@ module comb3d_board_worker #(
  for(genvar i=0;i<7;i++)assign cached_c2[i]={cache_q[map[CENTRE[i]]][39]&&slot_good[map[CENTRE[i]]],cache_q[map[CENTRE[i]]][38:20]};
  comb3d_board_line line_engine(.fast_clk,.clk,.reset(reset||job_cancel),.start(state==START_LINE&&line_ready&&!job_cancel),.ready(line_ready),
   .cached_c2,.row_data,.row_valid,.row_phase_good,.row_phase,.original_residual,.original_repaired,.original_shallow,.scene_pair_good(scenes[parity]),
+  .dup_prev(dup_prev_r[parity]),.dup_next(dup_next_r[parity]),
   .out_decision,.out_difference_previous,.out_difference_next,.out_scene_region,.out_hd_delta,
   .cache_read,.cache_x,.out_valid,.out_ready,.out_y,.out_c,.out_good,.out_pixel,.done(line_done),.fault(line_fault),.elapsed_clocks);
  assign out_slot=row;assign out_parity=parity;assign out_field=parity?centre_odd:centre_even;
@@ -122,7 +124,7 @@ module comb3d_board_worker #(
  always_ff @(posedge clk)begin
   if(reset)begin
    lookup_loaded<=0;state<=IDLE;references<=0;parity<=0;row<=9'(FIRST_SLOT);loading<=0;waiting<=0;load_mode<=0;load_index<=0;
-   prefetch_complete<=0;line_finished<=0;slot_good<=0;slot_phase_good<=0;slot_setup<=0;scenes<=0;scene_gains[0]<=4'd0;scene_gains[1]<=4'd0;job_done<=0;
+   prefetch_complete<=0;line_finished<=0;slot_good<=0;slot_phase_good<=0;slot_setup<=0;scenes<=0;dup_prev_r<=2'b00;dup_next_r<=2'b00;scene_gains[0]<=4'd0;scene_gains[1]<=4'd0;job_done<=0;
    for(int j=0;j<5;j++)heads[j]<=0;
    for(int j=0;j<12;j++)slot_phase[j]<=0;
    for(int j=0;j<4;j++)slot_line[j]<=0;
@@ -144,7 +146,7 @@ module comb3d_board_worker #(
    end
    case(state)
     IDLE:if(job_valid&&job_ready)begin
-     scenes<=job_scene_pair_good;scene_gains[0]<=job_scene_gain_even;scene_gains[1]<=job_scene_gain_odd;references<=job_reference_valid;parity<=!job_reference_valid[2];row<=9'(FIRST_SLOT);slot_good<=0;slot_phase_good<=0;
+     scenes<=job_scene_pair_good;dup_prev_r<=job_dup_prev;dup_next_r<=job_dup_next;scene_gains[0]<=job_scene_gain_even;scene_gains[1]<=job_scene_gain_odd;references<=job_reference_valid;parity<=!job_reference_valid[2];row<=9'(FIRST_SLOT);slot_good<=0;slot_phase_good<=0;
      for(int j=0;j<5;j++)heads[j]<=0;
      loading<=0;waiting<=0;load_mode<=0;load_index<=0;state<=READ_EVEN;
     end

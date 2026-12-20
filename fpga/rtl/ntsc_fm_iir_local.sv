@@ -8,14 +8,16 @@ module ntsc_fm_iir_local(
  input wire [63:0] capture_index,
  output logic out_valid,input wire out_ready,output wire signed [27:0] out_data,
  output wire out_good,output logic [63:0] out_index,
- output logic fault,output wire [8:0] history_level
+ output logic fault,output wire [8:0] history_level,
+ input wire wideband=1'b0,
+ output logic wideband_applied
 );
  localparam logic [9:0] CORE=10'd320,N=10'd512;
  localparam integer GUARD=96;
  localparam logic [63:0] LAST_BASE=64'hffffffffffffffff-64'(N);
  typedef enum logic[2:0]{FREE,FILL,FULL,REVERSE,READY,OUTPUT} bank_state;
  bank_state state[0:2];
- logic [2:0] good;
+ logic [2:0] good, bank_wb;
  logic [1:0] fs,rs,os;
  logic fa,ra,oa,armed;
  logic [31:0] ftag,rtag;
@@ -64,12 +66,12 @@ module ntsc_fm_iir_local(
  assign epoch_ready=!reset&&!armed&&!fault;
  assign history_level=used;assign out_data=q[os];assign out_good=good[os];
  ntsc_fm_iir_block_pass forward_pass(
-  .clk(clk),.reset(reset),.start_valid(fstart),.start_ready(fsready),.start_count(13'(N)),.start_tag(ftag),.start_good(1'b1),
+  .clk(clk),.reset(reset),.start_valid(fstart),.start_ready(fsready),.start_count(13'(N)),.start_tag(ftag),.start_good(1'b1),.start_wideband(wideband),
   .in_valid(fv),.in_ready(fready),.in_sample({{4{raw_q[23]}},raw_q[23:0]}),.in_good(raw_q[24]),.in_last(fi==N),.in_tag(ftag),
   .out_valid(fov),.out_ready(1'b1),.out_sample(fdata),.out_offset(foffset),.out_tag(fotag),
   .done_valid(fdv),.done_ready(1'b1),.done_good(fdg),.done_tag(fdtag),.fault(ffault));
  ntsc_fm_iir_block_pass #(.REVERSE(1)) reverse_pass(
-  .clk(clk),.reset(reset),.start_valid(rstart),.start_ready(rsready),.start_count(13'(N)),.start_tag(rtag),.start_good(good[rs]),
+  .clk(clk),.reset(reset),.start_valid(rstart),.start_ready(rsready),.start_count(13'(N)),.start_tag(rtag),.start_good(good[rs]),.start_wideband(bank_wb[rs]),
   .in_valid(rv),.in_ready(rready),.in_sample(q[rs]),.in_good(1'b1),.in_last(rl),.in_tag(rtag),
   .out_valid(rov),.out_ready(1'b1),.out_sample(rdata),.out_offset(roffset),.out_tag(rotag),
   .done_valid(rdv),.done_ready(1'b1),.done_good(rdg),.done_tag(rdtag),.fault(rfault));
@@ -79,7 +81,7 @@ module ntsc_fm_iir_local(
   if(ffetch)raw_q<=history[raw_addr];
   if(reset)begin
    for(int k=0;k<3;k++)state[k]<=FREE;
-   good<=0;fs<=0;rs<=0;os<=0;fa<=0;ra<=0;oa<=0;armed<=0;
+   good<=0;bank_wb<=3'd0;wideband_applied<=1'b0;fs<=0;rs<=0;os<=0;fa<=0;ra<=0;oa<=0;armed<=0;
    ftag<=0;rtag<=0;expected<=0;base<=0;wp<=0;bp<=0;used<=0;
    fi<=0;ri<=0;oi<=0;fv<=0;rv<=0;rl<=0;out_valid<=0;out_index<=0;fault<=0;
   end else begin
@@ -94,7 +96,7 @@ module ntsc_fm_iir_local(
     2'b01:used<=used-1'b1;
     default:begin end
    endcase
-   if(fstart_fire)begin fa<=1;state[fs]<=FILL;fi<=0;end
+   if(fstart_fire)begin fa<=1;state[fs]<=FILL;bank_wb[fs]<=wideband;wideband_applied<=wideband;fi<=0;end
    if(fv&&fready)fv<=0;
    if(ffetch)begin fv<=1;fi<=fi+1'b1;end
    if(fdv)begin

@@ -1,13 +1,13 @@
 // Convert the existing line-repeat preview stream into field transactions.
 // Keep even rows only: the raster reader performs line doubling at its clock.
-module ntsc_preview_field_ingest #(parameter integer IDLE_CLOCKS=2000000)(
+module ntsc_preview_field_ingest #(parameter integer IDLE_CLOCKS=2000000, parameter integer PX_W=24)(
  input logic clk,reset,in_valid,output logic in_ready,
- input logic [23:0] in_rgb,input logic in_good,in_colour_good,in_parity,
+ input logic [PX_W-1:0] in_rgb,input logic in_good,in_colour_good,in_parity,
  input logic [63:0] in_field,input logic [9:0] in_x,input logic [8:0] in_y,
  output logic start_valid,input logic start_ready,
  output logic [63:0] start_field,output logic start_parity,
  output logic pixel_valid,input logic pixel_ready,
- output logic [23:0] pixel_rgb,output logic pixel_good,pixel_colour_good,
+ output logic [PX_W-1:0] pixel_rgb,output logic pixel_good,pixel_colour_good,
  output logic [9:0] pixel_x,output logic [8:0] pixel_row,
  output logic end_valid
 , output wire drain_idle

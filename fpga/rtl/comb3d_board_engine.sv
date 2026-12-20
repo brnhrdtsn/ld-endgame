@@ -50,7 +50,7 @@ module comb3d_board_engine #(parameter integer FIRST_SLOT=11,LAST_SLOT=260)(
  wire capture_fault,capture_idle,worker_fault,worker_idle,scene_gate_idle;
  wire cap_scene_new_field,cap_scene_valid,cap_scene_good;
  wire [2:0] cap_scene_bank;wire [8:0] cap_scene_slot;wire [9:0] cap_scene_pixel;wire signed [23:0] cap_scene_sample;
- wire [1:0] sg_pair_good;wire [3:0] sg_gain_even,sg_gain_odd;
+ wire [1:0] sg_pair_good, sg_dup_prev, sg_dup_next;wire [3:0] sg_gain_even,sg_gain_odd;
  wire p_parity;
 
  // Capture owns AXI write (AW/W/B) exclusively; worker owns AXI read (AR/R) exclusively.
@@ -69,6 +69,7 @@ module comb3d_board_engine #(parameter integer FIRST_SLOT=11,LAST_SLOT=260)(
   .in_job_bank(job_bank),.in_job_reference_valid(job_reference_valid),.job_cancel,
   .out_job_valid(worker_job_valid),.out_job_ready(worker_job_ready),
   .out_scene_pair_good(sg_pair_good),.out_scene_gain_even(sg_gain_even),.out_scene_gain_odd(sg_gain_odd),
+  .out_dup_prev(sg_dup_prev),.out_dup_next(sg_dup_next),
   .idle(scene_gate_idle)
  );
 
@@ -84,6 +85,7 @@ module comb3d_board_engine #(parameter integer FIRST_SLOT=11,LAST_SLOT=260)(
   .status_observe(observe_worker),
   .job_valid(worker_job_valid),.job_ready(worker_job_ready),
   .job_scene_pair_good(sg_pair_good),.job_scene_gain_even(sg_gain_even),.job_scene_gain_odd(sg_gain_odd),
+  .job_dup_prev(sg_dup_prev),.job_dup_next(sg_dup_next),
   .idle(worker_idle),.fault(worker_fault),
   .out_valid(p_valid),.out_ready(p_ready),.out_y(p_y),.out_c(p_c),.out_good(p_good),
   .out_pixel(p_pixel),.out_slot(p_slot),.out_parity(p_parity),.out_setup(p_setup),.out_field(p_field),.out_line(p_line),

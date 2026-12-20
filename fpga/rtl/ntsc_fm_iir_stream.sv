@@ -8,7 +8,9 @@ module ntsc_fm_iir_stream(
  output logic out_valid,input wire out_ready,
  output wire signed [23:0] out_sample,
  output wire out_good,out_original_good,out_repaired,
- output wire [63:0] out_index,output wire drain_idle,output wire fault
+ output wire [63:0] out_index,output wire drain_idle,output wire fault,
+ input wire wideband=1'b0,
+ output wire wideband_applied
 );
  logic booted,have_source,finishing,complete,broken;
  logic [6:0] prefix,source_count;
@@ -53,7 +55,8 @@ module ntsc_fm_iir_stream(
  wire [8:0] output_mod=source_mod>=9'd64 ? source_mod-9'd64 : source_mod+9'd256;
  ntsc_fm_iir_local engine(.clk,.reset(engine_reset),.epoch_valid(!booted&&!complete),.epoch_ready,.epoch_index(64'd0),
   .capture_valid(capture),.capture_data(sample_data),.capture_good(1'b1),.capture_index(capture_seq),
-  .out_valid(engine_valid),.out_ready(engine_ready),.out_data(engine_data),.out_good(engine_good),.out_index(engine_index),.fault(engine_fault),.history_level);
+  .out_valid(engine_valid),.out_ready(engine_ready),.out_data(engine_data),.out_good(engine_good),.out_index(engine_index),.fault(engine_fault),.history_level,
+  .wideband,.wideband_applied);
  always_ff @(posedge clk)begin
   if(capture&&capture_seq>=96)metadata[capture_seq[10:0]-11'd96]<=support;
   if(pull)metadata_q<=metadata[engine_index[10:0]];

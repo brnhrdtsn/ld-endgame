@@ -14,8 +14,10 @@ module ntsc_rf_memory_av #(parameter bit NATIVE_SD=0,BOB=0,RESTARTABLE=0,paramet
  input logic setup_75,input logic [1:0] mode,
  input logic [1:0] dnr_y_mode=2'd0,dnr_c_mode=2'd0,dehalo_mode=2'd0,cti_mode=2'd0,
  input logic rf_mtf_mode=1'b0,
+ input logic [23:0] rf_eq_ctrl_bus=24'd0,
  output logic [1:0] dnr_y_applied,dnr_c_applied,dehalo_applied,cti_applied,
  output logic rf_mtf_applied,
+ output wire [137:0] rf_eq_tel_bus,
  output logic ire0_applied,
 
  input logic in_valid,output logic in_ready,input logic in_good,
@@ -141,15 +143,19 @@ wire comb_rready;
 
  wire [47:0] status_observe;wire [127:0] memory_video_observe;
 
- wire pv,pr,pg,pc,pp;wire [23:0] rgb;wire [63:0] field_id;
+ localparam integer DDR_PX_BITS = ENABLE_DNR ? 10 : 8;
+ localparam integer DDR_PX_W    = 3 * DDR_PX_BITS;
+ localparam integer DDR_WORD_W  = 2 + DDR_PX_W;
+
+ wire pv,pr,pg,pc,pp;wire [23:0] rgb;wire [29:0] ycbcr10;wire [63:0] field_id;
 
  wire [9:0] x;wire [8:0] y;
 
- ntsc_rf_preview_av #(.RF_FILTER(1),.RF_POWER_MIN(RF_POWER_MIN),.FM_REPAIR(FM_REPAIR),.ENABLE_DNR(ENABLE_DNR)) decoder(.sync_fast_clk,.status_observe,.core_cold_reset(comb_cold_reset),.source_restart(comb_restart),.memory_ready(comb_memory_ready),.comb_awaddr(comb_awaddr),.comb_awlen(comb_awlen),.comb_awsize(comb_awsize),.comb_awburst(comb_awburst),.comb_awid(comb_awid),.comb_awvalid(comb_awvalid),.comb_awready(comb_awready),.comb_wdata(comb_wdata),.comb_wstrb(comb_wstrb),.comb_wlast(comb_wlast),.comb_wvalid(comb_wvalid),.comb_wready(comb_wready),.comb_bresp(comb_bresp),.comb_bid(comb_bid),.comb_bvalid(comb_bvalid),.comb_bready(comb_bready),.comb_araddr(comb_araddr),.comb_arlen(comb_arlen),.comb_arsize(comb_arsize),.comb_arburst(comb_arburst),.comb_arid(comb_arid),.comb_arvalid(comb_arvalid),.comb_arready(comb_arready),.comb_rdata(comb_rdata),.comb_rresp(comb_rresp),.comb_rid(comb_rid),.comb_rlast(comb_rlast),.comb_rvalid(comb_rvalid),.comb_rready(comb_rready),.finish(input_ended),.drain_idle(d_decoder),.audio_sync_bus,.vbi_bus,.clk,.reset(cr),.setup_75,.mode,.dnr_y_mode,.dnr_c_mode,.dehalo_mode,.cti_mode,.rf_mtf_mode,.dnr_y_applied,.dnr_c_applied,.dehalo_applied,.cti_applied,.rf_mtf_applied,.ire0_applied,
+ ntsc_rf_preview_av #(.RF_FILTER(1),.RF_POWER_MIN(RF_POWER_MIN),.FM_REPAIR(FM_REPAIR),.ENABLE_DNR(ENABLE_DNR),.OUTPUT_YCBCR10(ENABLE_DNR)) decoder(.sync_fast_clk,.status_observe,.core_cold_reset(comb_cold_reset),.source_restart(comb_restart),.memory_ready(comb_memory_ready),.comb_awaddr(comb_awaddr),.comb_awlen(comb_awlen),.comb_awsize(comb_awsize),.comb_awburst(comb_awburst),.comb_awid(comb_awid),.comb_awvalid(comb_awvalid),.comb_awready(comb_awready),.comb_wdata(comb_wdata),.comb_wstrb(comb_wstrb),.comb_wlast(comb_wlast),.comb_wvalid(comb_wvalid),.comb_wready(comb_wready),.comb_bresp(comb_bresp),.comb_bid(comb_bid),.comb_bvalid(comb_bvalid),.comb_bready(comb_bready),.comb_araddr(comb_araddr),.comb_arlen(comb_arlen),.comb_arsize(comb_arsize),.comb_arburst(comb_arburst),.comb_arid(comb_arid),.comb_arvalid(comb_arvalid),.comb_arready(comb_arready),.comb_rdata(comb_rdata),.comb_rresp(comb_rresp),.comb_rid(comb_rid),.comb_rlast(comb_rlast),.comb_rvalid(comb_rvalid),.comb_rready(comb_rready),.finish(input_ended),.drain_idle(d_decoder),.audio_sync_bus,.vbi_bus,.clk,.reset(cr),.setup_75,.mode,.dnr_y_mode,.dnr_c_mode,.dehalo_mode,.cti_mode,.rf_mtf_mode,.rf_eq_ctrl_bus,.dnr_y_applied,.dnr_c_applied,.dehalo_applied,.cti_applied,.rf_mtf_applied,.rf_eq_tel_bus,.ire0_applied,
 
   .in_valid,.in_ready,.in_good,.in_sample,.in_index,
 
-  .out_valid(pv),.out_ready(pr),.out_rgb(rgb),.out_good(pg),.out_colour_good(pc),
+  .out_valid(pv),.out_ready(pr),.out_rgb(rgb),.out_ycbcr10(ycbcr10),.out_good(pg),.out_colour_good(pc),
 
   .out_parity(pp),.out_field_start(field_id),.out_line_index(),.out_x(x),.out_y(y),
 
@@ -163,23 +169,25 @@ wire comb_rready;
 
  wire [63:0] start_field;wire [9:0] pixel_x;wire [8:0] pixel_row;
 
- wire [23:0] pixel_rgb;wire pixel_good,pixel_colour_good;
+ wire [DDR_PX_W-1:0] pixel_rgb;wire pixel_good,pixel_colour_good;
 
- wire [25:0] pixel_data={pixel_good,pixel_colour_good,pixel_rgb};
+ wire [DDR_WORD_W-1:0] pixel_data={pixel_good,pixel_colour_good,pixel_rgb};
 
  // Never stall RF for external-memory service: the scheduler drops whole fields
 
  // when capture cannot keep up. Preserve the absolute RF field timestamp.
 
- ntsc_preview_field_ingest ingest(.drain_idle(d_ingest),.clk,.reset(cr),.in_valid(pv),.in_ready(pr),
+ wire [29:0] ingest_pix_pad = ENABLE_DNR ? ycbcr10 : {6'd0, rgb};
 
-  .in_rgb(rgb),.in_good(pg),.in_colour_good(pc),.in_parity(pp),.in_field(field_id),.in_x(x),.in_y(y),
+ ntsc_preview_field_ingest #(.PX_W(DDR_PX_W)) ingest(.drain_idle(d_ingest),.clk,.reset(cr),.in_valid(pv),.in_ready(pr),
+
+  .in_rgb(ingest_pix_pad[DDR_PX_W-1:0]),.in_good(pg),.in_colour_good(pc),.in_parity(pp),.in_field(field_id),.in_x(x),.in_y(y),
 
   .start_valid,.start_ready(1'b1),.start_field,.start_parity,
 
   .pixel_valid,.pixel_ready(1'b1),.pixel_rgb,.pixel_good,.pixel_colour_good,.pixel_x,.pixel_row,.end_valid(ingest_end));
 
- video_memory_emif #(.WIDTH(800),.BOB(BOB),.H_ACTIVE(NATIVE_SD?720:640),.H_FRONT(NATIVE_SD?16:16),
+ video_memory_emif #(.WIDTH(800),.BOB(BOB),.PX_BITS(DDR_PX_BITS),.YCBCR10(ENABLE_DNR),.H_ACTIVE(NATIVE_SD?720:640),.H_FRONT(NATIVE_SD?16:16),
 
   .H_SYNC(NATIVE_SD?62:96),.H_BACK(NATIVE_SD?60:48),
 

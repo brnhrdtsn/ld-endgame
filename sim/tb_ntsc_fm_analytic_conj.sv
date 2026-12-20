@@ -65,6 +65,28 @@ module tb_ntsc_fm_analytic_conj;
   .drain_idle(s_drain)
  );
 
+ // ---- Standalone DUT 2c: ntsc_fm_conj_phase with A3 ML-EWCD enabled ----
+ logic e_reset = 1, e_en = 1, e_in_valid = 0, e_in_good = 0;
+ logic signed [17:0] e_in_i = 0, e_in_q = 0;
+ logic [63:0] e_in_index = 0;
+ wire e_valid, e_good, e_supp, e_drain;
+ wire [23:0] e_delta;
+ wire [36:0] e_power;
+ wire [63:0] e_index;
+
+ ntsc_fm_conj_phase #(
+  .RF_POWER_MIN(37'd6028210),
+  .INV_TABLE_FILE("../../../fpga/data/fm_inv_pwl.hex"),
+  .ATAN_TABLE_FILE("../../../fpga/data/fm_atan_pwl.hex"),
+  .ENABLE_ML_EWCD(1'b1)
+ ) dut_conj_ewcd (
+  .clk, .reset(e_reset), .en(e_en),
+  .in_valid(e_in_valid), .in_good(e_in_good),
+  .in_i(e_in_i), .in_q(e_in_q), .in_index(e_in_index),
+  .out_valid(e_valid), .out_good(e_good), .out_supported(e_supp),
+  .out_delta(e_delta), .out_power(e_power), .out_index(e_index),
+  .drain_idle(e_drain)
+ );
  // Golden reference coefficients (Profile 0 Balanced + Profile 1 Outer CLV)
  logic signed [17:0] ci [0:64];
  logic signed [17:0] cq [0:64];
@@ -385,6 +407,67 @@ module tb_ntsc_fm_analytic_conj;
   end
 
   if (!a_drain || !c_drain) begin $display("FAIL drain_idle a=%b c=%b", a_drain, c_drain); $fatal(1); end
+
+  // 5. A3 ML-EWCD optical-pit bridging test (1-, 3-, 5-sample pits bridged < 2 IRE; 12-sample scratch passed through!)
+  begin
+   automatic real max_pit_err_ire = 0.0;
+   automatic int pit_bridged_cnt = 0;
+   automatic int wide_low_pwr_cnt = 0;
+   automatic real true_mhz = 8.60; // ~+41 IRE video tone
+   e_reset = 1; e_en = 1; e_in_valid = 0;
+   repeat (4) @(posedge clk);
+   @(negedge clk); e_reset = 0;
+   for (int n = 0; n < 300; n++) begin
+    automatic real ph = 6.283185307179586 * true_mhz * real'(n) / 40.0;
+    automatic real amp = 32000.0;
+    automatic int vi, vq;
+    // Inject 1-sample pit at n=100, 3-sample pit at n=130..132, 5-sample pit at n=160..164, 12-sample scratch at n=210..221
+    if (n == 100 || (n >= 130 && n <= 132) || (n >= 160 && n <= 164) || (n >= 210 && n <= 221)) begin
+     // Carrier collapses to 2% with flipped phase (would cause huge >100 IRE FM click!)
+     vi = int'($floor(600.0 * $cos(ph + 2.8)));
+     vq = int'($floor(600.0 * $sin(ph + 2.8)));
+    end else begin
+     vi = int'($floor(amp * $cos(ph)));
+     vq = int'($floor(amp * $sin(ph)));
+    end
+    @(negedge clk);
+    e_in_valid = 1'b1; e_in_good = 1'b1;
+    e_in_i = 18'(vi); e_in_q = 18'(vq); e_in_index = 64'(n);
+    @(posedge clk);
+    #1;
+    if (e_valid) begin
+     automatic real m_f = (real'(e_delta) / 16777216.0) * 40.0;
+     automatic real e_ire = (m_f - true_mhz) * 1.0e6 / (1.7e6 / 140.0);
+     if (e_ire < 0.0) e_ire = -e_ire;
+     if ((e_index >= 64'd99 && e_index <= 64'd100) ||
+         (e_index >= 64'd129 && e_index <= 64'd132) ||
+         (e_index >= 64'd159 && e_index <= 64'd164)) begin
+      if (!e_good || e_power < 37'd500_000_000) begin
+       $display("FAIL A3 ML-EWCD did not bridge narrow pit idx=%0d good=%b pwr=%0d", e_index, e_good, e_power);
+       $fatal(1);
+      end
+      if (e_ire > max_pit_err_ire) max_pit_err_ire = e_ire;
+      pit_bridged_cnt++;
+     end
+     if (e_index >= 64'd212 && e_index <= 64'd218) begin
+      if (e_power < 37'd50_000_000) wide_low_pwr_cnt++;
+     end
+    end
+   end
+   @(negedge clk); e_in_valid = 1'b0;
+   repeat (20) @(posedge clk);
+   if (!e_drain) begin $display("FAIL A3 ML-EWCD drain_idle"); $fatal(1); end
+   if (pit_bridged_cnt != 12 || max_pit_err_ire > 1.0) begin
+    $display("FAIL A3 ML-EWCD narrow pit check: cnt=%0d (exp 12), max_err=%.3f IRE", pit_bridged_cnt, max_pit_err_ire);
+    $fatal(1);
+   end
+   if (wide_low_pwr_cnt < 5) begin
+    $display("FAIL A3 ML-EWCD wide scratch handoff check: low_pwr_cnt=%0d", wide_low_pwr_cnt);
+    $fatal(1);
+   end
+   $display("PASS A3 ML-EWCD: 1/3/5-sample pits bridged (12/12, max_err=%.4f IRE), 12-sample scratch handed off (%0d low-pwr)", max_pit_err_ire, wide_low_pwr_cnt);
+  end
+
   $display("PASS ALL ANALYTIC65 + CONJ_PHASE CHECKS (analytic bit-exact samples=%0d)", a_checked);
   $finish;
  end

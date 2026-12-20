@@ -1,15 +1,16 @@
 // Reconstruct the missing RGB rows of two adjacent fields with one DSP.
 // One ring per temporal plane, shared by both pictures. Each ring reads one
 // vertical offset per clock. Its write port unpacks two RGB pixels per clock.
-module bwdif_stripe #(parameter integer WIDTH=800,ROWS=240)(
+module bwdif_stripe #(parameter integer WIDTH=800,ROWS=240,PX_BITS=8)(
  input wire clk,reset,start,pair_parity,single,
  input wire row_valid,output wire row_ready,input wire tile_valid,output wire tile_ready,
  input wire [2:0] tile_plane,input wire [7:0] tile_row,
- input wire [6:0] tile_xbeat,input wire [3:0] tile_offset,input wire [207:0] tile_pixels,
- output wire out_valid,input wire out_ready,output wire [25:0] out_pixel,
+ input wire [6:0] tile_xbeat,input wire [3:0] tile_offset,input wire [8*(2+3*PX_BITS)-1:0] tile_pixels,
+ output wire out_valid,input wire out_ready,output wire [1+3*PX_BITS:0] out_pixel,
  output logic out_second,output logic [7:0] out_row,output logic [9:0] out_x,
  output logic complete
 );
+ localparam integer PIX_W = 2 + 3*PX_BITS;
  logic active,parity,one_picture;
  logic [6:0] stripe;
  logic [7:0] available,compute_row;
@@ -19,7 +20,7 @@ module bwdif_stripe #(parameter integer WIDTH=800,ROWS=240)(
  wire last_col=8'(col)+1'b1==columns;
  logic held;
  logic [1:0] chunk;
- logic [207:0] held_pixels;
+ logic [8*PIX_W-1:0] held_pixels;
  logic [2:0] wr_plane,wr_ring;
  logic [3:0] wr_beat;
  logic finish_row;
@@ -27,7 +28,7 @@ module bwdif_stripe #(parameter integer WIDTH=800,ROWS=240)(
  // Accept DDR responses at bus speed. Holding RREADY low for the four
  // unpack clocks also holds the comb reader behind this AXI burst.
  logic [5:0] write_ptr,read_ptr;
- (* ramstyle="M20K, no_rw_check" *) logic [218:0] ingress[32];
+ (* ramstyle="M20K, no_rw_check" *) logic [8*PIX_W+10:0] ingress[32];
  assign tile_ready=active&&write_ptr-read_ptr!=6'd32;
  wire take_beat=tile_valid&&tile_ready;
  wire unpack=write_ptr!=read_ptr&&(!held||chunk==3);
@@ -48,16 +49,16 @@ module bwdif_stripe #(parameter integer WIDTH=800,ROWS=240)(
  // A word holds two adjacent pixels. Only six small mixed-width rings are
  // needed, and the six planes share the same read address.
  logic [8:0] rd_addr;logic rd_odd;wire advance;
- wire [25:0] sample_q[6];
- wire [51:0] packed_write=held_pixels[52*chunk+:52];
+ wire [PIX_W-1:0] sample_q[6];
+ wire [2*PIX_W-1:0] packed_write=held_pixels[2*PIX_W*chunk+:2*PIX_W];
  for(genvar f=0;f<6;f++)begin: store
-  (* ramstyle="M20K" *) logic [51:0] ring_mem[0:511];
-  logic [51:0] q;
+  (* ramstyle="M20K" *) logic [2*PIX_W-1:0] ring_mem[0:511];
+  logic [2*PIX_W-1:0] q;
   always_ff @(posedge clk)begin
    if(held&&wr_plane==3'(f))ring_mem[{wr_ring,wr_beat,chunk}]<=packed_write;
    if(advance)q<=ring_mem[rd_addr];
   end
-  assign sample_q[f]=rd_odd?q[51:26]:q[25:0];
+  assign sample_q[f]=rd_odd?q[2*PIX_W-1:PIX_W]:q[PIX_W-1:0];
  end
  // A five-clock gather for the next pixel overlaps the six-clock DSP
  // service of the previous one. Register only the 18 words the stencil uses.
@@ -66,7 +67,7 @@ module bwdif_stripe #(parameter integer WIDTH=800,ROWS=240)(
  logic [1:0] gather_mode;
  logic [2:0] response_phase;
  logic response,have_taps;
- logic [25:0] gathered[18],issued[18];
+ logic [PIX_W-1:0] gathered[18],issued[18];
  logic [1:0] issue_mode;
  logic [1:0] issue_flags;
  wire spatial_parity=parity^second;
@@ -78,16 +79,16 @@ module bwdif_stripe #(parameter integer WIDTH=800,ROWS=240)(
  // both tap sets together. The independent load port may finish its window.
  logic [1:0] output_channel;
  wire component_valid,component_ready;
- logic [7:0] blue,green;
- wire [7:0] component;
+ logic [PX_BITS-1:0] blue,green;
+ wire [PX_BITS-1:0] component;
  wire retire_component=output_channel!=2||out_ready;
  assign advance=!component_valid||retire_component;
- wire [25:0] incoming[5];
+ wire [PIX_W-1:0] incoming[5];
  for(genvar f=0;f<5;f++)assign incoming[f]=gather_second?sample_q[f+1]:sample_q[f];
  wire [1:0] channel=phase[2:1];
- wire [143:0] component_taps;
- for(genvar t=0;t<18;t++)assign component_taps[8*t+:8]=issued[t][8*channel+:8];
- bwdif_component math(.clk,.reset(reset||start),.in_valid(have_taps&&!phase[0]&&advance),
+ wire [18*PX_BITS-1:0] component_taps;
+ for(genvar t=0;t<18;t++)assign component_taps[PX_BITS*t+:PX_BITS]=issued[t][PX_BITS*channel+:PX_BITS];
+ bwdif_component #(.PX_BITS(PX_BITS)) math(.clk,.reset(reset||start),.in_valid(have_taps&&!phase[0]&&advance),
   .out_ready(retire_component),.in_ready(component_ready),.mode(issue_mode),
   .taps(component_taps),.out_valid(component_valid),.pixel(component));
  logic [1:0] tag0,tag1,tag2,tag3,tag4;
@@ -128,11 +129,11 @@ module bwdif_stripe #(parameter integer WIDTH=800,ROWS=240)(
  wire [1:0] mode_now=!edge_line?0:(y<2||int'(y)+3>2*ROWS?2:1);
  // Gate temporal BWDIF mode on the 3-field inner core (t at -1/+1, t-1 & t+1 at -2/0/+2)
  // instead of all 25 taps (t+/-2, row+/-4) to keep isolated dropouts from forcing wide spatial fallback.
- wire [1:0] core_flags=gathered[0][25:24]&gathered[1][25:24]&
-                       gathered[9][25:24]&gathered[10][25:24]&gathered[11][25:24]&
-                       gathered[14][25:24]&gathered[15][25:24]&gathered[16][25:24];
- wire [1:0] spatial_flags=gathered[0][25:24]&gathered[1][25:24]&gathered[2][25:24]
-                          &(gather_parity?gathered[3][25:24]:incoming[2][25:24]);
+ wire [1:0] core_flags=gathered[0][PIX_W-1:PIX_W-2]&gathered[1][PIX_W-1:PIX_W-2]&
+                       gathered[9][PIX_W-1:PIX_W-2]&gathered[10][PIX_W-1:PIX_W-2]&gathered[11][PIX_W-1:PIX_W-2]&
+                       gathered[14][PIX_W-1:PIX_W-2]&gathered[15][PIX_W-1:PIX_W-2]&gathered[16][PIX_W-1:PIX_W-2];
+ wire [1:0] spatial_flags=gathered[0][PIX_W-1:PIX_W-2]&gathered[1][PIX_W-1:PIX_W-2]&gathered[2][PIX_W-1:PIX_W-2]
+                          &(gather_parity?gathered[3][PIX_W-1:PIX_W-2]:incoming[2][PIX_W-1:PIX_W-2]);
  always_ff @(posedge clk)begin
   if(reset||start)begin
    active<=start&&!reset;parity<=pair_parity;one_picture<=single;stripe<=0;compute_row<=0;col<=0;second<=0;

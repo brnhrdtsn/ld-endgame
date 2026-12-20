@@ -3,9 +3,11 @@
 //   Writes: 0x444E0000 | (ire0_mode << 14) | (rf_mtf_mode << 12) | (dehalo_mode[1:0] << 8) | (c_mode[1:0] << 2) | y_mode[1:0]
 //   Reads:  {16'h444E, ire0_app, ire0_req, rf_mtf_app, rf_mtf_req, dehalo_app[1:0], dehalo_req[1:0],
 //            c_app[1:0], y_app[1:0], c_req[1:0], y_req[1:0]}
-// Word 26 signature 0x4354 ("CT"):
-//   Writes: 0x43540000 | cti_mode[1:0]
-//   Reads:  {16'h4354, 12'd0, cti_app[1:0], cti_req[1:0]}
+// Word 26 signature 0x4354 ("CT") + Phase 1 RF-EQ / Wideband FM-IIR extension:
+//   Writes 0x43540000 | cti_mode[1:0]  -> CTI mode (readback 0x4354000x unchanged for old .ko!)
+//   Writes 0x52450000 | (commit<<2) | (fm_wb<<1) | rf_eq_en -> A1 RF-EQ & D1 5.4 MHz FM-IIR control
+//   Writes 0x52500000 | (idx[2:0]<<17) | (imag<<16) | coeff_q14[15:0] -> A1 shadow tap write
+//   Readback of RF-EQ/FM-WB status & 256-burst telemetry is exposed via vbi_philips_csr sel=8..13.
 // Uses independent ipm_cdc_1clk_sync chains plus a 4-cycle stability filter in
 // core_clk so multi-bit updates cross cleanly with zero CDC bus-skew glitches.
 module yiq_dnr_csr(
@@ -24,7 +26,8 @@ module yiq_dnr_csr(
  input wire cti_read = 1'b0, cti_write = 1'b0,
  output wire [31:0] cti_readdata,
  output logic [1:0] cti_requested,
- input wire [1:0] cti_applied = 2'd0
+ input wire [1:0] cti_applied = 2'd0,
+ output wire [23:0] rf_eq_ctrl_bus
 );
  logic [9:0] req_bus;
  wire [9:0] req_sync, app_sync;
@@ -84,13 +87,97 @@ module yiq_dnr_csr(
  wire valid_cti_write = cti_write && !cti_read && byteenable == 4'hF &&
                         writedata[31:16] == 16'h4354 &&
                         writedata[15:2] == 14'd0;
+ wire valid_rfeq_ctrl = cti_write && !cti_read && byteenable == 4'hF &&
+                        writedata[31:16] == 16'h5245 &&
+                        writedata[15:3] == 13'd0;
+ wire valid_rfeq_tap  = cti_write && !cti_read && byteenable == 4'hF &&
+                        writedata[31:20] == 12'h525;
+
+ // Phase 1 A1/D1 bus_clk -> core_clk CDC (100% ipm_cdc_1clk_sync -> 0 High DRC!)
+ logic        rfeq_en_bus, fm_wb_bus;
+ logic        rfeq_commit_tog_bus, rfeq_tap_tog_bus, rfeq_tap_pend_bus;
+ logic [19:0] rfeq_tap_word_bus; // {idx[2:0], imag, data[15:0]}
+
+ wire        rfeq_en_sync, fm_wb_sync, commit_tog_core, tap_tog_core;
+ wire [19:0] tap_word_core;
+
+ ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) u_rfeq_en (.clk(core_clk), .async_in(rfeq_en_bus), .sync_out(rfeq_en_sync));
+ ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) u_fm_wb   (.clk(core_clk), .async_in(fm_wb_bus),   .sync_out(fm_wb_sync));
+ ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) u_rfeq_cm (.clk(core_clk), .async_in(rfeq_commit_tog_bus), .sync_out(commit_tog_core));
+ ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) u_rfeq_tp (.clk(core_clk), .async_in(rfeq_tap_tog_bus),    .sync_out(tap_tog_core));
+ for (genvar t = 0; t < 20; t++) begin: rfeq_tap_cdc
+  ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) u_td (.clk(core_clk), .async_in(rfeq_tap_word_bus[t]), .sync_out(tap_word_core[t]));
+ end
+
+ logic        commit_seen_core, tap_seen_core;
+ logic [1:0]  tap_delay_core;
+ logic        tap_wr_pulse_core, tap_commit_pulse_core;
+ logic [19:0] tap_word_latched_core;
+
+ always_ff @(posedge core_clk) begin
+  if (core_reset) begin
+   commit_seen_core      <= 1'b0;
+   tap_seen_core         <= 1'b0;
+   tap_delay_core        <= 2'd0;
+   tap_wr_pulse_core     <= 1'b0;
+   tap_commit_pulse_core <= 1'b0;
+   tap_word_latched_core <= 20'd0;
+  end else begin
+   tap_wr_pulse_core     <= 1'b0;
+   tap_commit_pulse_core <= 1'b0;
+   if (tap_delay_core != 2'd0) begin
+    tap_delay_core <= tap_delay_core - 2'd1;
+    if (tap_delay_core == 2'd1) begin
+     tap_word_latched_core <= tap_word_core;
+     tap_wr_pulse_core     <= 1'b1;
+    end
+   end else if (tap_tog_core != tap_seen_core) begin
+    tap_seen_core  <= tap_tog_core;
+    tap_delay_core <= 2'd2; // 2-cycle extra settle lead before latching tap_word_core
+   end
+   if (commit_tog_core != commit_seen_core) begin
+    commit_seen_core      <= commit_tog_core;
+    tap_commit_pulse_core <= 1'b1;
+   end
+  end
+ end
+
+ assign rf_eq_ctrl_bus = {
+  tap_commit_pulse_core,
+  tap_wr_pulse_core,
+  tap_word_latched_core[19:17], // idx[2:0]
+  tap_word_latched_core[16],    // imag
+  fm_wb_sync,                   // [17] D1 5.4 MHz wideband FM IIR
+  rfeq_en_sync,                 // [16] A1 7-tap RF equalizer enable
+  tap_word_latched_core[15:0]   // signed Q14 tap data
+ };
 
  always_ff @(posedge bus_clk) begin
   if (bus_reset) begin
-   req_bus <= 10'd0;
+   req_bus             <= 10'd0;
+   rfeq_en_bus         <= 1'b0;
+   fm_wb_bus           <= 1'b0;
+   rfeq_commit_tog_bus <= 1'b0;
+   rfeq_tap_tog_bus    <= 1'b0;
+   rfeq_tap_pend_bus   <= 1'b0;
+   rfeq_tap_word_bus   <= 20'd0;
   end else begin
-   if (valid_write) req_bus[7:0] <= {writedata[14], writedata[12], writedata[9:8], writedata[3:0]};
+   if (rfeq_tap_pend_bus) begin
+    // Launch tap toggle 1 bus cycle after tap_word_bus settles
+    rfeq_tap_tog_bus  <= ~rfeq_tap_tog_bus;
+    rfeq_tap_pend_bus <= 1'b0;
+   end
+   if (valid_write)     req_bus[7:0] <= {writedata[14], writedata[12], writedata[9:8], writedata[3:0]};
    if (valid_cti_write) req_bus[9:8] <= writedata[1:0];
+   if (valid_rfeq_ctrl) begin
+    rfeq_en_bus <= writedata[0];
+    fm_wb_bus   <= writedata[1];
+    if (writedata[2]) rfeq_commit_tog_bus <= ~rfeq_commit_tog_bus;
+   end
+   if (valid_rfeq_tap) begin
+    rfeq_tap_word_bus <= writedata[19:0];
+    rfeq_tap_pend_bus <= 1'b1;
+   end
   end
  end
 endmodule

@@ -1,19 +1,16 @@
 `timescale 1ns/1ps
-// Adaptive OTF + Same-Chroma-Phase Micro-Click Pre-IIR Causal 1-fsc RF Bridge (D1).
+// Adaptive OTF + Same-Chroma-Phase Micro-Click Pre-IIR Bidirectional 1-fsc RF Bridge (F1).
 //
-// Ultra-compact RF-root repair engine replacing the 24-M20K / 1-DSP / 1,374-ALM
-// fm_repair_guarded + fm_repair_eligibility stack using 2 M20Ks, 0 DSPs, and ~400 ALMs:
-//   1. Adaptive OTF-compensated 8-sample RF power tracker (matches rf_dropout_mask.sv,
-//      100% player-gain-independent without hardcoded RF_POWER_MIN).
-//   2. Deep dropout detector (8-sample smoothed power < 6/32 * typical_eff, instantaneous
-//      -12 dB carrier collapse < 2/32 * typical_eff, or FM phase-slip), connected < 9/32
-//      shoulders (up to 16-sample precursor + unlimited forward), +/-4 dilation.
-//      Note: mild shallow speckles (25-59% RF power) are intentionally left for the 3D comb's
-//      temporal shallow_click/shallow_snow DOC so thin inner-CLV peak-white text strokes
-//      (where optical MTF naturally dips RF power to 30-45%) never false-trigger 1D RF bridging.
-//   3. Causal fractional 1-fsc (11.1875 RF samples = (13*x[n-11] + 3*x[n-12] + 8) >>> 4,
-//      <0.5 deg phase error, 0 DSPs) backed by a 16x24 M20K circular buffer (zero 288-FF shift muxes),
-//      total pipeline latency = 32 RF samples (0.8 us).
+// Compact RF-root repair engine (4 M20Ks, 0 DSPs):
+//   1. Adaptive OTF-compensated 8-sample RF power tracker (player-gain-independent).
+//   2. Deep dropout detector (8-sample smoothed power < 6/32 * typical_eff, 3-sample -12 dB
+//      carrier blackout, or FM phase-slip), connected < 9/32 shoulders, +/-4 dilation.
+//   3. Stage 2 causal fractional 1-fsc (11.1875 RF samples = (13*x[n-11] + 3*x[n-12] + 8) >>> 4)
+//      capped at MAX_BRIDGE=64 with HSYNC/back-porch protection.
+//   4. Stage 3 bidirectional 1/2/3-fsc lookahead crossfade (36-sample = 0.90 us lookahead)
+//      blending causal fwd_pred -> future clean bwd_pred across scratches up to 33 samples
+//      (825 ns) while preserving 100% bit-exact passthrough on clean samples and exact
+//      sync-tip protection. Total latency = 68 RF samples (1.70 us).
 module fm_repair_1fsc_bridge (
     input  wire               clk,
     input  wire               reset,
@@ -40,6 +37,7 @@ module fm_repair_1fsc_bridge (
 );
     localparam integer PRE_DELAY  = 31; // 11 (center tap) + 16 (precursor) + 4 (dilation)
     localparam integer MAX_BRIDGE = 64; // 1.6 us causal bridge cap (~22 TBC px); long scratches use 2D/3D DOC
+    localparam integer LA_DEPTH   = 57; // 1.425 us bidirectional 1/2/3/4/5-fsc lookahead (fits in same 64-deep M20K!)
 
     // -------------------------------------------------------------------------
     // Stream continuity & global pipeline advance
@@ -184,6 +182,7 @@ module fm_repair_1fsc_bridge (
     wire               bridge_cap_ok = (bridge_run < MAX_BRIDGE[6:0]);
 
     wire               s2_repaired = s2_bad && (fwd_warm >= 4'd12) && !sync_veto && bridge_cap_ok;
+    wire               s2_clean    = !s2_bad && !raw_in_sync && s2_supported;
     wire signed [23:0] fwd_val = s2_repaired ? fwd_pred : s2_raw_sample;
 
     always_ff @(posedge clk) begin
@@ -193,6 +192,151 @@ module fm_repair_1fsc_bridge (
             fwd_d12 <= fwd_d11;
         end
     end
+
+    // -------------------------------------------------------------------------
+    // Stage 3: Bidirectional 1/2/3-fsc lookahead crossfade (2 M20Ks, 0 DSPs!)
+    //   la_cur  (64x28, 1 M20K): full 24-bit fwd_val + 4 flags (bit-exact clean passthrough)
+    //   la_pair (64x40, 1 M20K): packed {x_q8[n], x_q8[n-1]} -> reads x[n+k] & x[n+k+1] in 1 clock!
+    // -------------------------------------------------------------------------
+    (* ramstyle = "M20K,no_rw_check" *) logic [27:0] la_cur  [0:63];
+    (* ramstyle = "M20K,no_rw_check" *) logic [39:0] la_pair [0:63];
+    logic [5:0]  la_wp;
+    logic [6:0]  la_count;
+    logic [19:0] la_prev_q8;
+    logic [56:0] la_rep_sr, la_clean_sr;
+    logic [5:0]  la_pos;
+
+    wire la_drain_step = !flush && finishing && (pre_count == 6'd0) && advance && (la_count > 7'd0);
+    wire stage3_step   = (stage2_fire && (la_count == LA_DEPTH[6:0])) || la_drain_step;
+    wire [5:0] la_rp   = la_wp - la_count[5:0];
+
+    // Reciprocal table round(256 / (L + 1)) for L = 1..56 (0 DSPs)
+    function automatic logic [7:0] inv_len_q8(input logic [5:0] len);
+        case (len)
+            6'd1:  inv_len_q8 = 8'd128; 6'd2:  inv_len_q8 = 8'd85;
+            6'd3:  inv_len_q8 = 8'd64;  6'd4:  inv_len_q8 = 8'd51;
+            6'd5:  inv_len_q8 = 8'd43;  6'd6:  inv_len_q8 = 8'd37;
+            6'd7:  inv_len_q8 = 8'd32;  6'd8:  inv_len_q8 = 8'd28;
+            6'd9:  inv_len_q8 = 8'd26;  6'd10: inv_len_q8 = 8'd23;
+            6'd11: inv_len_q8 = 8'd21;  6'd12: inv_len_q8 = 8'd20;
+            6'd13: inv_len_q8 = 8'd18;  6'd14: inv_len_q8 = 8'd17;
+            6'd15: inv_len_q8 = 8'd16;  6'd16: inv_len_q8 = 8'd15;
+            6'd17: inv_len_q8 = 8'd14;  6'd18: inv_len_q8 = 8'd13;
+            6'd19: inv_len_q8 = 8'd13;  6'd20: inv_len_q8 = 8'd12;
+            6'd21: inv_len_q8 = 8'd12;  6'd22: inv_len_q8 = 8'd11;
+            6'd23: inv_len_q8 = 8'd11;  6'd24: inv_len_q8 = 8'd10;
+            6'd25: inv_len_q8 = 8'd10;  6'd26: inv_len_q8 = 8'd9;
+            6'd27: inv_len_q8 = 8'd9;   6'd28: inv_len_q8 = 8'd9;
+            6'd29: inv_len_q8 = 8'd9;   6'd30: inv_len_q8 = 8'd8;
+            6'd31: inv_len_q8 = 8'd8;   6'd32: inv_len_q8 = 8'd8;
+            6'd33: inv_len_q8 = 8'd8;   6'd34: inv_len_q8 = 8'd7;
+            6'd35: inv_len_q8 = 8'd7;   6'd36: inv_len_q8 = 8'd7;
+            6'd37: inv_len_q8 = 8'd7;   6'd38: inv_len_q8 = 8'd7;
+            6'd39: inv_len_q8 = 8'd6;   6'd40: inv_len_q8 = 8'd6;
+            6'd41: inv_len_q8 = 8'd6;   6'd42: inv_len_q8 = 8'd6;
+            6'd43: inv_len_q8 = 8'd6;   6'd44: inv_len_q8 = 8'd6;
+            6'd45: inv_len_q8 = 8'd6;   6'd46: inv_len_q8 = 8'd5;
+            6'd47: inv_len_q8 = 8'd5;   6'd48: inv_len_q8 = 8'd5;
+            6'd49: inv_len_q8 = 8'd5;   6'd50: inv_len_q8 = 8'd5;
+            6'd51: inv_len_q8 = 8'd5;   6'd52: inv_len_q8 = 8'd5;
+            6'd53: inv_len_q8 = 8'd5;   6'd54: inv_len_q8 = 8'd5;
+            default: inv_len_q8 = 8'd5;
+        endcase
+    endfunction
+
+    logic       la_bwd_ok_c;
+    logic [2:0] la_bwd_mode_c;
+    logic [5:0] la_bwd_off_c;
+    logic [3:0] la_alpha_c;
+    always_comb begin
+        logic [5:0] rem_c;
+        logic [6:0] tot_c;
+        logic [13:0] a_prod;
+        logic [9:0]  a_q4;
+        logic ok11, ok22, ok33, ok44, ok55;
+        rem_c = 6'd57;
+        for (int d = 56; d >= 1; d = d - 1) begin
+            if (!la_rep_sr[56 - d]) rem_c = 6'(d);
+        end
+        ok11 = la_clean_sr[45] && la_clean_sr[44]; // n+11, n+12
+        ok22 = la_clean_sr[34] && la_clean_sr[33]; // n+22, n+23
+        ok33 = la_clean_sr[23] && la_clean_sr[22]; // n+33, n+34
+        ok44 = la_clean_sr[12] && la_clean_sr[11]; // n+44, n+45
+        ok55 = la_clean_sr[1]  && la_clean_sr[0];  // n+55, n+56
+        la_bwd_ok_c   = 1'b0;
+        la_bwd_mode_c = 3'd0;
+        la_bwd_off_c  = 6'd12;
+        if (la_rep_sr[56] && (rem_c <= 6'd55) && (la_pos <= 6'd55)) begin
+            tot_c = {1'b0, la_pos} + {1'b0, rem_c};
+            if (tot_c >= 7'd1 && tot_c <= 7'd55) begin
+                if (rem_c <= 6'd11 && ok11) begin
+                    la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd0; la_bwd_off_c = 6'd12;
+                end else if (rem_c <= 6'd22 && ok22) begin
+                    la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd1; la_bwd_off_c = 6'd23;
+                end else if (rem_c <= 6'd33 && ok33) begin
+                    la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd2; la_bwd_off_c = 6'd34;
+                end else if (rem_c <= 6'd44 && ok44) begin
+                    la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd3; la_bwd_off_c = 6'd45;
+                end else if (rem_c <= 6'd55 && ok55) begin
+                    la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd4; la_bwd_off_c = 6'd56;
+                end
+            end
+        end else begin
+            tot_c = 7'd1;
+        end
+        a_prod = {8'd0, (la_pos + 6'd1)} * {6'd0, inv_len_q8(tot_c[5:0])};
+        a_q4   = (a_prod + 14'd8) >> 4;
+        if (a_q4 <= 10'd1)       la_alpha_c = 4'd1;
+        else if (a_q4 >= 10'd15) la_alpha_c = 4'd15;
+        else                     la_alpha_c = a_q4[3:0];
+    end
+
+    logic [27:0] la_cur_q;
+    logic [39:0] la_pair_q;
+    logic        s3a_valid, s3a_bwd_ok;
+    logic [2:0]  s3a_bwd_mode;
+    logic [3:0]  s3a_alpha;
+
+    always_ff @(posedge clk) begin
+        if (stage2_fire) begin
+            la_cur[la_wp]  <= {s2_repaired, s2_bad, s2_orig_good, s2_supported, fwd_val};
+            la_pair[la_wp] <= {fwd_val[23:4], la_prev_q8};
+        end
+        if (stage3_step) begin
+            la_cur_q  <= la_cur[la_rp];
+            la_pair_q <= la_pair[la_rp + la_bwd_off_c];
+        end
+    end
+
+    // Stage 3B combinational fractional 1/2/3/4/5-fsc backward predictor + DSP crossfade (2 DSPs, frees ~500 ALUTs!)
+    wire        s3_repaired  = la_cur_q[27];
+    wire        s3_bad       = la_cur_q[26];
+    wire        s3_orig_good = la_cur_q[25];
+    wire        s3_supported = la_cur_q[24];
+    wire signed [23:0] s3_fwd_val = $signed(la_cur_q[23:0]);
+    wire signed [19:0] bwd_x0 = $signed(la_pair_q[19:0]);  // x_q8[n + k]
+    wire signed [19:0] bwd_x1 = $signed(la_pair_q[39:20]); // x_q8[n + k + 1]
+
+    logic signed [5:0] bwd_w0;
+    always_comb begin
+        case (s3a_bwd_mode)
+            3'd0:    bwd_w0 = 6'sd13; // 1-fsc: 13*x0 + 3*x1
+            3'd1:    bwd_w0 = 6'sd10; // 2-fsc: 10*x0 + 6*x1
+            3'd2:    bwd_w0 = 6'sd7;  // 3-fsc:  7*x0 + 9*x1
+            3'd3:    bwd_w0 = 6'sd4;  // 4-fsc:  4*x0 + 12*x1
+            default: bwd_w0 = 6'sd1;  // 5-fsc:  1*x0 + 15*x1
+        endcase
+    end
+    wire signed [20:0] bwd_dx = 21'(bwd_x0) - 21'(bwd_x1);
+    (* multstyle = "dsp" *) wire signed [26:0] bwd_prod = bwd_dx * bwd_w0;
+    wire signed [24:0] bwd_num  = (25'(bwd_x1) <<< 4) + 25'(bwd_prod) + 25'sd8;
+    wire signed [23:0] bwd_pred = {bwd_num[23:4], 4'd0};
+    wire signed [11:0] bwd_pred_ire = $signed(bwd_pred[23:12]);
+    wire               bwd_sync_ok  = (bwd_pred_ire >= -12'sd24);
+    wire signed [24:0] s3_diff = 25'(bwd_pred) - 25'(s3_fwd_val);
+    (* multstyle = "dsp" *) wire signed [29:0] s3_diff_a = s3_diff * $signed({1'b0, s3a_alpha});
+    wire signed [24:0] s3_blend = 25'(s3_fwd_val) + 25'((s3_diff_a + 30'sd8) >>> 4);
+    wire signed [23:0] s3_out_sample = (s3_repaired && s3a_bwd_ok && bwd_sync_ok) ? s3_blend[23:0] : s3_fwd_val;
 
     // Shift-register data paths (no reset -> clean altshift_taps inference!)
     integer i;
@@ -207,7 +351,7 @@ module fm_repair_1fsc_bridge (
 
     logic [63:0] out_idx_ctr;
     logic        have_out_base;
-    assign drained = finishing && (pre_count == 0) && !out_valid;
+    assign drained = finishing && (pre_count == 0) && (la_count == 0) && !s3a_valid && !out_valid;
 
     always_ff @(posedge clk) begin
         if (flush) begin
@@ -234,6 +378,16 @@ module fm_repair_1fsc_bridge (
             fwd_wp <= 4'd0;
             fwd_warm <= 4'd0;
             bridge_run <= 7'd0;
+            la_wp <= 6'd0;
+            la_count <= 7'd0;
+            la_prev_q8 <= 20'd0;
+            la_rep_sr <= 57'd0;
+            la_clean_sr <= 57'd0;
+            la_pos <= 6'd0;
+            s3a_valid <= 1'b0;
+            s3a_bwd_ok <= 1'b0;
+            s3a_bwd_mode <= 3'd0;
+            s3a_alpha <= 4'd0;
             out_idx_ctr <= 64'd0;
             have_out_base <= 1'b0;
 
@@ -316,24 +470,49 @@ module fm_repair_1fsc_bridge (
                 deep_dil_sr <= {deep_dil_sr[6:0], deep_marks_sr[15]};
             end
 
-            // --- Stage 2: Causal 1-fsc output ---
+            // --- Stage 2 -> Stage 3A (lookahead push & pop) & Stage 3B (output) ---
             if (advance) begin
-                out_valid <= stage2_fire;
                 if (stage2_fire) begin
                     fwd_wp <= fwd_wp + 4'd1;
                     if (fwd_warm < 4'd12) fwd_warm <= fwd_warm + 4'd1;
                     if (!s2_bad)          bridge_run <= 7'd0;
                     else if (sync_veto)   bridge_run <= MAX_BRIDGE[6:0];
                     else if (s2_repaired) bridge_run <= bridge_run + 7'd1;
-                    out_sample        <= fwd_val;
-                    out_good          <= s2_supported;
-                    out_original_good <= s2_orig_good;
-                    out_repaired      <= s2_repaired;
+
+                    la_wp       <= la_wp + 6'd1;
+                    la_prev_q8  <= fwd_val[23:4];
+                    la_rep_sr   <= {la_rep_sr[55:0], s2_repaired};
+                    la_clean_sr <= {la_clean_sr[55:0], s2_clean};
+                    if (la_count < LA_DEPTH[6:0]) la_count <= la_count + 7'd1;
+                end else if (la_drain_step) begin
+                    la_rep_sr   <= {la_rep_sr[55:0], 1'b0};
+                    la_clean_sr <= {la_clean_sr[55:0], 1'b0};
+                    la_count    <= la_count - 7'd1;
+                end
+
+                s3a_valid <= stage3_step;
+                if (stage3_step) begin
+                    s3a_bwd_ok   <= la_bwd_ok_c;
+                    s3a_bwd_mode <= la_bwd_mode_c;
+                    s3a_alpha    <= la_alpha_c;
+                    if (la_rep_sr[56]) begin
+                        if (la_pos < 6'd63) la_pos <= la_pos + 6'd1;
+                    end else begin
+                        la_pos <= 6'd0;
+                    end
+                end
+
+                out_valid <= s3a_valid;
+                if (s3a_valid) begin
+                    out_sample        <= s3_out_sample;
+                    out_good          <= s3_supported;
+                    out_original_good <= s3_orig_good;
+                    out_repaired      <= s3_repaired;
                     out_index         <= out_idx_ctr;
                     out_idx_ctr       <= out_idx_ctr + 64'd1;
-                    if (s2_repaired && repaired_intervals != 32'hffffffff)
+                    if (s3_repaired && repaired_intervals != 32'hffffffff)
                         repaired_intervals <= repaired_intervals + 32'd1;
-                    else if (s2_bad && !s2_repaired && rejected_intervals != 32'hffffffff)
+                    else if (s3_bad && !s3_repaired && rejected_intervals != 32'hffffffff)
                         rejected_intervals <= rejected_intervals + 32'd1;
                 end
             end

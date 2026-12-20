@@ -10,6 +10,8 @@ module ntsc_video_fm_repaired #(parameter bit GUARDED_REPAIR=0,parameter bit REF
  input logic fast_clk,clk,reset,in_valid,in_good,
  input logic rf_mtf_mode=1'b0,
  output logic rf_mtf_applied,
+ input logic [23:0] rf_eq_ctrl_bus=24'd0,
+ output wire [137:0] rf_eq_tel_bus,
  output logic in_ready,
  input logic [(ANALYTIC_CONJ?10:(CENTERED_Q4?17:10))-1:0] in_sample,
  input logic [63:0] in_index,
@@ -23,7 +25,12 @@ module ntsc_video_fm_repaired #(parameter bit GUARDED_REPAIR=0,parameter bit REF
 , output wire fm_rep_valid, output wire [4:0] fm_rep_group
 , output wire drain_idle
 );
-wire d_hilbert,d_phase_detector,d_repair,d_lowpass;
+wire d_hilbert,d_eq,d_phase_detector,d_repair,d_lowpass;
+wire rf_eq_applied_w, fm_wb_applied_w;
+wire [15:0] tel_seq;
+wire [23:0] tel_p_m1, tel_p_0, tel_p_p1;
+wire signed [23:0] tel_b_re, tel_b_im;
+assign rf_eq_tel_bus = {fm_wb_applied_w, rf_eq_applied_w, tel_seq, tel_p_m1, tel_p_0, tel_p_p1, tel_b_re, tel_b_im};
 logic repair_engine_fault;wire iir_fault;
 assign repair_fault=repair_engine_fault||iir_fault;
 
@@ -41,9 +48,9 @@ assign repair_fault=repair_engine_fault||iir_fault;
  wire signed [45:0] reference_level=(reference_scaled+46'sd524288)>>>20;
 
  generate if(ANALYTIC_CONJ) begin: analytic_conj
-  wire hv, hg, cj_valid, cj_good, cj_supp;
-  wire signed [17:0] hi_a, hq_a;
-  wire [63:0] hindex, cj_index;
+  wire hv, hg, eq_v, eq_g, cj_valid, cj_good, cj_supp;
+  wire signed [17:0] hi_a, hq_a, eq_i, eq_q;
+  wire [63:0] hindex, eq_index, cj_index;
   wire [23:0] cj_delta;
   wire [36:0] cj_power;
 
@@ -62,14 +69,44 @@ assign repair_fault=repair_engine_fault||iir_fault;
    .drain_idle(d_hilbert)
   );
 
+  // A1: Open-loop pre-EQ Color-Burst 3-Tone Bispectrum Telemetry (live ADC & RF replay!)
+  ntsc_rf_burst_telemetry #(
+   .DFT_ROM_FILE("burst_dft67.hex"),
+   .BURST_BATCH(256)
+  ) burst_telemetry (
+   .clk, .reset,
+   .in_valid(en && hv), .in_good(hg),
+   .in_i(hi_a), .in_q(hq_a),
+   .snap_seq(tel_seq), .snap_p_m1(tel_p_m1), .snap_p_0(tel_p_0), .snap_p_p1(tel_p_p1),
+   .snap_b_re(tel_b_re), .snap_b_im(tel_b_im)
+  );
+
+  // A1: 7-Tap Complex RF Dispersion & Bounded MTF Equalizer (identity at reset / !eq_enable)
+  ntsc_rf_eq7 rf_eq7 (
+   .clk, .reset, .en,
+   .eq_enable(rf_eq_ctrl_bus[16]),
+   .tap_wr_en(rf_eq_ctrl_bus[22]),
+   .tap_wr_idx(rf_eq_ctrl_bus[21:19]),
+   .tap_wr_imag(rf_eq_ctrl_bus[18]),
+   .tap_wr_data($signed(rf_eq_ctrl_bus[15:0])),
+   .tap_commit(rf_eq_ctrl_bus[23]),
+   .eq_applied(rf_eq_applied_w),
+   .in_valid(hv), .in_good(hg), .in_ready(),
+   .in_i(hi_a), .in_q(hq_a), .in_index(hindex),
+   .out_valid(eq_v), .out_good(eq_g),
+   .out_i(eq_i), .out_q(eq_q), .out_index(eq_index),
+   .drain_idle(d_eq)
+  );
+
   ntsc_fm_conj_phase #(
    .RF_POWER_MIN(RF_POWER_MIN),
    .INV_TABLE_FILE("fm_inv_pwl.hex"),
-   .ATAN_TABLE_FILE("fm_atan_pwl.hex")
+   .ATAN_TABLE_FILE("fm_atan_pwl.hex"),
+   .ENABLE_ML_EWCD(1'b1)
   ) phase_detector (
    .clk, .reset, .en,
-   .in_valid(hv), .in_good(hg),
-   .in_i(hi_a), .in_q(hq_a), .in_index(hindex),
+   .in_valid(eq_v), .in_good(eq_g),
+   .in_i(eq_i), .in_q(eq_q), .in_index(eq_index),
    .out_valid(cj_valid), .out_good(cj_good), .out_supported(cj_supp),
    .out_delta(cj_delta), .out_power(cj_power), .out_index(cj_index),
    .drain_idle(d_phase_detector)
@@ -101,6 +138,10 @@ assign repair_fault=repair_engine_fault||iir_fault;
   end
  end else begin: legacy_hilbert_cordic
   assign rf_mtf_applied = 1'b0;
+  assign d_eq = 1'b1;
+  assign rf_eq_applied_w = 1'b0;
+  assign tel_seq = 16'd0; assign tel_p_m1 = 24'd0; assign tel_p_0 = 24'd0;
+  assign tel_p_p1 = 24'd0; assign tel_b_re = 24'sd0; assign tel_b_im = 24'sd0;
   logic have_input;
   logic [63:0] last_input;
   wire guarded=in_good && (!have_input || (last_input!=64'hffffffffffffffff && in_index==last_input+64'd1));
@@ -155,7 +196,7 @@ assign repair_fault=repair_engine_fault||iir_fault;
  logic signed [23:0] repaired_sample;
  logic [63:0] repaired_index;
  generate if(GUARDED_REPAIR && BRIDGE_1FSC)begin: live_repair
-  wire finish_repair=finish&&d_hilbert&&d_phase_detector&&!dv;
+  wire finish_repair=finish&&d_hilbert&&d_eq&&d_phase_detector&&!dv;
   wire bridge_drained;
   fm_repair_1fsc_bridge repair(
    .clk,.reset,.finish(finish_repair),
@@ -170,7 +211,7 @@ assign repair_fault=repair_engine_fault||iir_fault;
   assign repair_engine_fault=1'b0;
  end else if(GUARDED_REPAIR)begin: live_repair_legacy
  wire allowed,check_geometry,bypass,dropped,drained;wire[63:0] qfirst;wire[6:0] qlength;
- wire finish_repair=finish&&d_hilbert&&d_phase_detector&&!dv;
+ wire finish_repair=finish&&d_hilbert&&d_eq&&d_phase_detector&&!dv;
  fm_repair_eligibility geometry(.clk,.reset,.stream_break(audio_sync_bus[0]),.vertical_event(repair_vertical),
   .edge_valid(audio_sync_bus[141]),.edge_good(audio_sync_bus[140]),.edge_locked(audio_sync_bus[139]),.edge_index(audio_sync_bus[138:75]),
   .field_valid(audio_sync_bus[66]),.field_known(audio_sync_bus[65]),.field_start(audio_sync_bus[64:1]),
@@ -203,11 +244,13 @@ assign repair_fault=repair_engine_fault||iir_fault;
  // The accepted board uses guarded repair with a ready/valid output.
  // Retain the original FIR for the legacy clock-enable repair configuration.
  generate if(GUARDED_REPAIR)begin: acausal_lowpass
- ntsc_fm_iir_stream lowpass(.clk,.reset,.finish(finish&&d_hilbert&&d_phase_detector&&d_repair&&!dv&&!rv),
+ ntsc_fm_iir_stream lowpass(.clk,.reset,.finish(finish&&d_hilbert&&d_eq&&d_phase_detector&&d_repair&&!dv&&!rv),
   .in_valid(rv),.in_ready(low_ready),.in_sample(repaired_sample),.in_good(rg),.in_original_good(ro),.in_repaired(rr),.in_index(repaired_index),
-  .out_valid,.out_ready,.out_sample,.out_good,.out_original_good,.out_repaired,.out_index,.drain_idle(d_lowpass),.fault(iir_fault));
+  .out_valid,.out_ready,.out_sample,.out_good,.out_original_good,.out_repaired,.out_index,.drain_idle(d_lowpass),.fault(iir_fault),
+  .wideband(rf_eq_ctrl_bus[17]),.wideband_applied(fm_wb_applied_w));
  end else begin: legacy_lowpass
  assign iir_fault=1'b0;
+ assign fm_wb_applied_w=1'b0;
  ntsc_fm_lowpass_exact #(.NATIVE_WIDE_DSP(1),.COEFFICIENT_FILE(LOWPASS_FILE)) lowpass(.drain_idle(d_lowpass),
   .clk,.reset,.en(low_en),.in_valid(rv),.in_ready(low_ready),.in_good(rg),.in_sample(repaired_sample),.in_index(repaired_index),
   .out_valid,.out_good,.out_sample,.out_center(),.out_index);
@@ -229,7 +272,7 @@ assign repair_fault=repair_engine_fault||iir_fault;
  assign out_original_good=original_pipe[8];
  assign out_repaired=repair_pipe[8];
  end endgenerate
-assign drain_idle=d_hilbert&&d_phase_detector&&d_repair&&d_lowpass&&!dv&&!in_valid;
+assign drain_idle=d_hilbert&&d_eq&&d_phase_detector&&d_repair&&d_lowpass&&!dv&&!in_valid;
 assign rf_power=(|interval_power[36:30]) ? 18'h3ffff : interval_power[29:12];
 assign burst_rf_valid=dv&&en;assign burst_rf_good=dg;assign burst_rf_supported=ds;assign burst_rf_sample=24'(level);assign burst_rf_index=dindex;
 assign fm_rep_valid=(GUARDED_REPAIR && BRIDGE_1FSC) ? (rv && low_ready && rr) : 1'b0;

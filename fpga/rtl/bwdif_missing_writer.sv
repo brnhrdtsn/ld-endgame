@@ -1,11 +1,11 @@
 // Store only synthesized rows. Raw native rows remain in their sealed banks.
 // The derived row shares its native field's bank id in a separate DDR region.
-module bwdif_missing_writer #(parameter integer WIDTH=800,ROWS=240,
+module bwdif_missing_writer #(parameter integer WIDTH=800,ROWS=240,PX_BITS=8,
  parameter logic [29:0] DERIVED_BASE=30'h10000000)(
  input wire clk,reset,cancel,memory_ready,start,single,
  input wire [3:0] left_bank,right_bank,
  input wire valid,output wire ready,input wire second,input wire [7:0] row_index,
- input wire [9:0] x,input wire [25:0] pixel,
+ input wire [9:0] x,input wire [1+3*PX_BITS:0] pixel,
  output logic done,good,fault,input wire done_ready,
  output logic [29:0] awaddr,output logic [7:0] awlen,output logic awvalid,input wire awready,
  output wire [255:0] wdata,output wire wlast,wvalid,input wire wready,
@@ -16,13 +16,14 @@ module bwdif_missing_writer #(parameter integer WIDTH=800,ROWS=240,
  logic active,ended,aborted,head,tail,one_picture;
  logic [1:0] occupied;
  logic [7:0] banks;
- // The folded BWDIF produces one RGB pixel per six clocks. Collect the
- // synthesized scanlines directly in one 512x26 block. The read port
+ localparam integer PIX_W = 2 + 3*PX_BITS;
+ // The folded BWDIF produces one pixel per six clocks. Collect the
+ // synthesized scanlines directly in one 512xPIX_W M20K block. The read port
  // assembles one AXI beat while the next page is still being filled.
- (* ramstyle="M20K" *) logic [25:0] data_ram[512];
- logic [25:0] read_pixel;
+ (* ramstyle="M20K" *) logic [PIX_W-1:0] data_ram[512];
+ logic [PIX_W-1:0] read_pixel;
  logic [3:0] load_lane;
- logic [207:0] beat_q;
+ logic [8*PIX_W-1:0] beat_q;
  logic [7:0] rows[2];
  logic [2:0] stripes[2];
  logic last_page[2];
@@ -35,10 +36,10 @@ module bwdif_missing_writer #(parameter integer WIDTH=800,ROWS=240,
   if(take)data_ram[{tail,second,x[6:0]}]<=pixel;
   if(state==LOAD)begin
    read_pixel<=data_ram[{head,plane,offset,load_lane[2:0]}];
-   if(load_lane!=0)beat_q[26*3'(load_lane-1'b1)+:26]<=read_pixel;
+   if(load_lane!=0)beat_q[PIX_W*3'(load_lane-1'b1)+:PIX_W]<=read_pixel;
   end
  end
- for(genvar l=0;l<8;l++)assign wdata[l*32+:32]={6'd0,beat_q[l*26+:26]};
+ for(genvar l=0;l<8;l++)assign wdata[l*32+:32]=32'(beat_q[l*PIX_W+:PIX_W]);
  assign wvalid=state==SEND;
  assign wlast=offset==final_offset;
  assign bready=state==RESP&&!awvalid;

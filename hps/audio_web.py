@@ -21,6 +21,7 @@ import time
 from urllib.parse import urlsplit
 from hps.audio_selection import SOURCES
 from hps.osd_renderer import render_osd_payload
+from hps.rf_eq_solver import RfEqAutoController, parse_video_rf_eq_sysfs
 from hps.vbi_decoder import parse_vbi_sysfs
 
 PREFERENCES = ("auto", *SOURCES)
@@ -31,6 +32,8 @@ ANALOG_CX_MODES = ("auto", "on", "off")
 DNR_MODES = (0, 1, 2, 3)
 RF_MTF_MODES = (0, 1)
 IRE0_MODES = (0, 1)
+RF_EQ_MODES = ("off", "auto")
+FM_WB_MODES = (0, 1)
 ETHADC_SETTINGS = Path("/var/lib/ld-endgame/ethadc.env")
 
 
@@ -75,6 +78,8 @@ class Settings:
         self.cti = 0
         self.rf_mtf = 0
         self.ire0 = 0
+        self.rf_eq = "off"
+        self.fm_wb = 0
         self.osd = False
         if self.path.exists():
             data = json.loads(self.path.read_text())
@@ -92,6 +97,8 @@ class Settings:
             self.cti = data.get("cti", 0)
             self.rf_mtf = data.get("rf_mtf", 0)
             self.ire0 = data.get("ire0", 0)
+            self.rf_eq = data.get("rf_eq", "off")
+            self.fm_wb = data.get("fm_wb", 0)
             self.osd = data.get("osd", False)
             if self.analog_resampler not in RESAMPLERS:
                 raise ValueError("Invalid saved analog resampler")
@@ -115,10 +122,14 @@ class Settings:
                 raise ValueError("Invalid saved RF MTF mode")
             if type(self.ire0) is not int or self.ire0 not in IRE0_MODES:
                 raise ValueError("Invalid saved black setup mode")
+            if self.rf_eq not in RF_EQ_MODES:
+                raise ValueError("Invalid saved RF EQ mode")
+            if type(self.fm_wb) is not int or self.fm_wb not in FM_WB_MODES:
+                raise ValueError("Invalid saved FM wideband mode")
             if type(self.osd) is not bool:
                 raise ValueError("Invalid saved OSD mode")
 
-    def save(self, preference=None, *, resampler=None, analog_resampler=None, ac3_output=None, dts_output=None, analog_cx=None, dnr_y=None, dnr_c=None, dehalo=None, cti=None, rf_mtf=None, ire0=None, osd=None):
+    def save(self, preference=None, *, resampler=None, analog_resampler=None, ac3_output=None, dts_output=None, analog_cx=None, dnr_y=None, dnr_c=None, dehalo=None, cti=None, rf_mtf=None, ire0=None, rf_eq=None, fm_wb=None, osd=None):
         if analog_resampler is not None and analog_resampler not in RESAMPLERS:
             raise ValueError("Unknown analog resampler")
         if resampler is not None and resampler not in RESAMPLERS:
@@ -143,6 +154,10 @@ class Settings:
             raise ValueError("Unknown RF MTF mode")
         if ire0 is not None and (type(ire0) is not int or ire0 not in IRE0_MODES):
             raise ValueError("Unknown black setup mode")
+        if rf_eq is not None and rf_eq not in RF_EQ_MODES:
+            raise ValueError("Unknown RF EQ mode")
+        if fm_wb is not None and (type(fm_wb) is not int or fm_wb not in FM_WB_MODES):
+            raise ValueError("Unknown FM wideband mode")
         if osd is not None and type(osd) is not bool:
             raise ValueError("Unknown OSD mode")
         with self.lock:
@@ -158,6 +173,8 @@ class Settings:
             cti = self.cti if cti is None else cti
             rf_mtf = self.rf_mtf if rf_mtf is None else rf_mtf
             ire0 = self.ire0 if ire0 is None else ire0
+            rf_eq = self.rf_eq if rf_eq is None else rf_eq
+            fm_wb = self.fm_wb if fm_wb is None else fm_wb
             osd = self.osd if osd is None else osd
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_name(self.path.name + ".tmp")
@@ -167,7 +184,7 @@ class Settings:
                                    analog_resampler=analog_resampler, ac3_output=ac3_output,
                                    dts_output=dts_output, analog_cx=analog_cx,
                                    dnr_y=dnr_y, dnr_c=dnr_c, dehalo=dehalo, cti=cti,
-                                   rf_mtf=rf_mtf, ire0=ire0, osd=osd), f)
+                                   rf_mtf=rf_mtf, ire0=ire0, rf_eq=rf_eq, fm_wb=fm_wb, osd=osd), f)
                     f.write("\n")
                     f.flush()
                     os.fsync(f.fileno())
@@ -186,6 +203,8 @@ class Settings:
             self.cti = cti
             self.rf_mtf = rf_mtf
             self.ire0 = ire0
+            self.rf_eq = rf_eq
+            self.fm_wb = fm_wb
             self.osd = osd
 
     def status(self):
@@ -285,6 +304,12 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <option value="2">Medium</option><option value="3">High</option></select></div>
 <div class="setting"><label for="dnr-rf-mtf">RF MTF profile</label>
 <select id="dnr-rf-mtf" disabled><option value="0">Balanced (Default)</option><option value="1">Outer CLV</option></select></div>
+<div class="setting" id="rf-eq-setting" hidden><label for="dnr-rf-eq">RF dispersion EQ (burst 3-tone)</label>
+<select id="dnr-rf-eq" disabled><option value="off">Off (Bypass)</option><option value="auto">Auto (7-tap blind EQ)</option></select>
+<p id="rf-eq-status" class="feedback" role="status"></p></div>
+<div class="setting" id="fm-wb-setting" hidden><label for="dnr-fm-wb">Post-FM luma bandwidth</label>
+<select id="dnr-fm-wb" disabled><option value="0">Standard (4.6 MHz)</option><option value="1">Wideband (5.4 MHz · 430 TVL)</option></select>
+<p id="fm-wb-status" class="feedback" role="status"></p></div>
 <div class="setting"><label for="dnr-ire0">Black level (NTSC setup)</label>
 <select id="dnr-ire0" disabled><option value="0">7.5 IRE (US NTSC, Default)</option><option value="1">0 IRE (Japan NTSC-J)</option></select></div>
 <p id="dnr-status" class="feedback" role="status"></p></section>
@@ -440,6 +465,53 @@ el('dnr-cti').addEventListener('change',async()=>{
     showCti(await r.json());
   }catch(e){el('cti-status').textContent='Could not apply chroma edge setting.';}
   finally{ctiRevision++;ctiBusy=false;sel.disabled=!token;}
+});
+let rfEqBusy=false, rfEqRevision=0;
+function showRfEq(state){
+  el('rf-eq-setting').hidden=!state;
+  const sel=el('dnr-rf-eq');
+  sel.disabled=!state||!token||rfEqBusy;
+  if(!state)return;
+  sel.value=state.mode||'off';
+  const tel=state.valid?` · ${state.rho_db.toFixed(1)} dB / ${state.dphi_deg.toFixed(1)}°`:' · Waiting for color burst';
+  if(state.mode==='auto'){
+    el('rf-eq-status').textContent=(state.applied?'Auto locked':'Auto active')+tel;
+  }else{
+    el('rf-eq-status').textContent='Bypass'+tel;
+  }
+}
+el('dnr-rf-eq').addEventListener('change',async()=>{
+  const sel=el('dnr-rf-eq');
+  rfEqRevision++;rfEqBusy=true;sel.disabled=true;
+  try{
+    const r=await fetch('/api/video-rf-eq',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({mode:sel.value})});
+    if(!r.ok)throw Error();
+    showRfEq(await r.json());
+  }catch(e){el('rf-eq-status').textContent='Could not apply RF dispersion EQ.';}
+  finally{rfEqRevision++;rfEqBusy=false;sel.disabled=!token;}
+});
+let fmWbBusy=false, fmWbRevision=0;
+function showFmWb(state){
+  el('fm-wb-setting').hidden=!state;
+  const sel=el('dnr-fm-wb');
+  sel.disabled=!state||!token||fmWbBusy;
+  if(!state)return;
+  sel.value=String(state.requested);
+  el('fm-wb-status').textContent=state.requested!==state.applied?'Switching…':state.applied?'5.4 MHz Wideband active':'4.6 MHz Standard';
+}
+el('dnr-fm-wb').addEventListener('change',async()=>{
+  const sel=el('dnr-fm-wb');
+  fmWbRevision++;fmWbBusy=true;sel.disabled=true;
+  try{
+    const r=await fetch('/api/video-fm-wb',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({fm_wb_mode:Number(sel.value)})});
+    if(!r.ok)throw Error();
+    showFmWb(await r.json());
+  }catch(e){el('fm-wb-status').textContent='Could not apply FM bandwidth setting.';}
+  finally{fmWbRevision++;fmWbBusy=false;sel.disabled=!token;}
 });
 let changingRate=false;
 function showVideo(rate){el('video-section').hidden=!rate;if(!rate)return;el('video-rate').disabled=changingRate||!token;
@@ -610,7 +682,7 @@ el('reset-bwdif').addEventListener('click',async()=>{
   }catch(e){el('notice').textContent='Could not reset BWDIF fallback counter.';}
   finally{deintRevision++;deintBusy=false;btn.disabled=!token;}
 });
-async function refresh(){const request=++refreshVersion,versions=controls.map(c=>c.revision()),revision=correctionRevision,dnrRev=dnrRevision,ctiRev=ctiRevision,ac3Rev=ac3OutRevision,dtsRev=dtsOutRevision,cxRev=cxRevision,deintRev=deintRevision,osdRev=osdRevision;try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error();
+async function refresh(){const request=++refreshVersion,versions=controls.map(c=>c.revision()),revision=correctionRevision,dnrRev=dnrRevision,ctiRev=ctiRevision,rfEqRev=rfEqRevision,fmWbRev=fmWbRevision,ac3Rev=ac3OutRevision,dtsRev=dtsOutRevision,cxRev=cxRevision,deintRev=deintRevision,osdRev=osdRevision;try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error();
 const s=await r.json();if(request!==refreshVersion)return;token=s.token;showCpu(s.cpu_percent);
 controls.forEach((c,i)=>c.show(s,versions[i]));
 showAc3Output(s,ac3Rev);
@@ -620,6 +692,8 @@ if(!changingRate)showVideo(s.video_rate);
 if(!correctionBusy&&revision===correctionRevision)showCorrection(s.rf_correction);
 if(!dnrBusy&&dnrRev===dnrRevision)showDnr(s.video_dnr);
 if(!ctiBusy&&ctiRev===ctiRevision)showCti(s.video_cti);
+if(!rfEqBusy&&rfEqRev===rfEqRevision)showRfEq(s.video_rf_eq);
+if(!fmWbBusy&&fmWbRev===fmWbRevision)showFmWb(s.video_fm_wb);
 if(!deintBusy&&deintRev===deintRevision)showDeint(s.video_deint);
 if(!osdBusy&&osdRev===osdRevision)showOsd(s.video_osd);
 if(!sourceDirty)el('preference').value=s.preference;
@@ -629,8 +703,8 @@ el('selected').textContent=s.selected?(s.selected==='digital'?'Digital':s.select
 el('vbi').textContent=s.vbi?s.vbi.summary:'Unavailable';
 el('state').textContent=s.state;for(const k of ['analog','digital','ac3','dts'])el(k).textContent=(s.sources[k]&&s.sources[k].reason)||'Unknown';
 el('notice').textContent=s.switching_available?s.message:'Playback status is unavailable. Audio preferences can still be saved.';}catch(e){if(request!==refreshVersion)return;token=null;showCpu({});
-for(const id of ['preference','save','ac3-output','dts-output','analog-cx','resampler','analog-resampler','ethadc-save','video-rate','rf-correction','dnr-y','dnr-c','dnr-cti','dnr-dehalo','dnr-rf-mtf','dnr-ire0','reset-bwdif','video-osd'])el(id).disabled=true;
-for(const id of ['ac3-output-status','dts-output-status','analog-cx-status','resampler-status','analog-resampler-status','video-status','ethadc-status','correction-status','dnr-status','cti-status','osd-status'])el(id).textContent='Status unavailable.';
+for(const id of ['preference','save','ac3-output','dts-output','analog-cx','resampler','analog-resampler','ethadc-save','video-rate','rf-correction','dnr-y','dnr-c','dnr-cti','dnr-dehalo','dnr-rf-mtf','dnr-rf-eq','dnr-fm-wb','dnr-ire0','reset-bwdif','video-osd'])el(id).disabled=true;
+for(const id of ['ac3-output-status','dts-output-status','analog-cx-status','resampler-status','analog-resampler-status','video-status','ethadc-status','correction-status','dnr-status','cti-status','rf-eq-status','fm-wb-status','osd-status'])el(id).textContent='Status unavailable.';
 el('state').textContent='Disconnected';el('rf-source').textContent='Unknown';el('selected').textContent='Unknown';el('vbi').textContent='Unknown';el('deint').textContent='Unknown';el('bwdif-fallbacks').textContent='—';for(const k of ['analog','digital','ac3','dts'])el(k).textContent='Unknown';
 el('notice').textContent='Cannot reach the device. Status is unavailable.';}}
 el('preference').addEventListener('change',()=>{sourceDirty=true;el('save').disabled=!token;el('source-feedback').textContent='Unsaved change.';});
@@ -730,6 +804,8 @@ class Server(ThreadingHTTPServer):
                  rf_correction_path=Path('/sys/class/misc/endgame-audio-return/device/rf_correction'),
                  video_dnr_path=Path('/sys/class/misc/endgame-audio-return/device/video_dnr'),
                  video_cti_path=Path('/sys/class/misc/endgame-audio-return/device/video_cti'),
+                 video_rf_eq_path=Path('/sys/class/misc/endgame-audio-return/device/video_rf_eq'),
+                 video_fm_wb_path=Path('/sys/class/misc/endgame-audio-return/device/video_fm_wb'),
                  audio_mode_path=Path('/sys/class/misc/endgame-audio-return/device/audio_mode'),
                  vbi_path=Path('/sys/class/misc/endgame-audio-return/device/vbi'),
                  video_deint_path=Path('/sys/class/misc/endgame-audio-return/device/video_deint'),
@@ -748,6 +824,13 @@ class Server(ThreadingHTTPServer):
         self.video_dnr_lock = threading.Lock()
         self.video_cti_path = video_cti_path
         self.video_cti_lock = threading.Lock()
+        self.video_rf_eq_path = video_rf_eq_path
+        self.video_rf_eq_lock = threading.Lock()
+        self.rf_eq_ctrl = RfEqAutoController()
+        self._rf_eq_stop = threading.Event()
+        self._rf_eq_thread = None
+        self.video_fm_wb_path = video_fm_wb_path
+        self.video_fm_wb_lock = threading.Lock()
         self.audio_mode_path = audio_mode_path
         self.vbi_path = vbi_path
         self.video_deint_path = video_deint_path
@@ -763,6 +846,8 @@ class Server(ThreadingHTTPServer):
         super().__init__(address, Handler)
         self.restore_video_dnr()
         self.restore_video_cti()
+        self.restore_video_fm_wb()
+        self.restore_video_rf_eq()
         self.restore_video_osd()
 
     def current_web_address(self):
@@ -778,9 +863,67 @@ class Server(ThreadingHTTPServer):
 
     def server_close(self):
         self._osd_stop.set()
+        self._rf_eq_stop.set()
         if self._osd_thread is not None and self._osd_thread.is_alive():
             self._osd_thread.join(timeout=1.0)
+        if self._rf_eq_thread is not None and self._rf_eq_thread.is_alive():
+            self._rf_eq_thread.join(timeout=1.0)
         super().server_close()
+
+    def ensure_rf_eq_thread(self):
+        if self._rf_eq_thread is None or not self._rf_eq_thread.is_alive():
+            self._rf_eq_stop.clear()
+            self._rf_eq_thread = threading.Thread(target=self._rf_eq_loop, name="rf-eq-auto", daemon=True)
+            self._rf_eq_thread.start()
+
+    def _rf_eq_step_locked(self):
+        try:
+            tel = parse_video_rf_eq_sysfs(self.video_rf_eq_path.read_text())
+        except (OSError, ValueError):
+            return None
+        if self.settings.rf_eq == "auto":
+            cmd = self.rf_eq_ctrl.step(tel)
+            if cmd is not None:
+                try:
+                    self.video_rf_eq_path.write_text(f"{cmd}\n")
+                    tel = parse_video_rf_eq_sysfs(self.video_rf_eq_path.read_text())
+                except (OSError, ValueError):
+                    pass
+        return tel
+
+    def _rf_eq_loop(self):
+        while not self._rf_eq_stop.wait(0.5):
+            if self.settings.rf_eq != "auto":
+                continue
+            with self.video_rf_eq_lock:
+                if self.settings.rf_eq == "auto":
+                    self._rf_eq_step_locked()
+
+    def restore_video_rf_eq(self):
+        with self.video_rf_eq_lock:
+            try:
+                tel = parse_video_rf_eq_sysfs(self.video_rf_eq_path.read_text())
+            except (OSError, ValueError):
+                return
+            self.rf_eq_ctrl.reset()
+            if self.settings.rf_eq == "auto":
+                self._rf_eq_step_locked()
+                self.ensure_rf_eq_thread()
+            elif tel.req != 0:
+                try:
+                    self.video_rf_eq_path.write_text("0\n")
+                except OSError:
+                    pass
+
+    def restore_video_fm_wb(self):
+        with self.video_fm_wb_lock:
+            state = self.switch_state(self.video_fm_wb_path)
+            if state is None or state["requested"] == self.settings.fm_wb:
+                return
+            try:
+                self.video_fm_wb_path.write_text(f"{self.settings.fm_wb}\n")
+            except OSError:
+                pass
 
     def push_osd_cells(self, force=False):
         payload = render_osd_payload(
@@ -867,6 +1010,27 @@ class Server(ThreadingHTTPServer):
 
     def video_cti(self):
         return self.cti_state(self.video_cti_path)
+
+    def video_fm_wb(self):
+        return self.switch_state(self.video_fm_wb_path)
+
+    def video_rf_eq(self):
+        with self.video_rf_eq_lock:
+            try:
+                tel = parse_video_rf_eq_sysfs(self.video_rf_eq_path.read_text())
+            except (OSError, ValueError):
+                return None
+            return dict(
+                mode=self.settings.rf_eq,
+                requested=tel.req,
+                applied=tel.applied,
+                locked=self.rf_eq_ctrl.locked,
+                seq=tel.seq,
+                valid=tel.valid,
+                rho_db=round(tel.rho_db, 2),
+                dphi_deg=round(tel.dphi_deg, 2),
+                coherence=round(tel.coherence, 3),
+            )
 
     def audio_mode(self):
         return self.audio_mode_state(self.audio_mode_path)
@@ -1036,6 +1200,8 @@ class Handler(BaseHTTPRequestHandler):
                                         rf_correction=self.server.switch_state(self.server.rf_correction_path),
                                         video_dnr=self.server.video_dnr(),
                                         video_cti=self.server.video_cti(),
+                                        video_rf_eq=self.server.video_rf_eq(),
+                                        video_fm_wb=self.server.video_fm_wb(),
                                         audio_mode=self.server.audio_mode(),
                                         vbi=self.server.vbi(),
                                         video_deint=self.server.video_deint(),
@@ -1074,7 +1240,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.valid_host():
             return self.reply(403, {"error": "Use the device address"})
-        if self.path not in ("/api/preference", "/api/resampler", "/api/ac3-output", "/api/dts-output", "/api/analog-cx", '/api/rf/capture', '/api/rf/discard', '/api/video-rate', '/api/rf-correction', '/api/video-dnr', '/api/video-cti', '/api/video-deint/reset', '/api/video-osd', '/api/ethadc'):
+        if self.path not in ("/api/preference", "/api/resampler", "/api/ac3-output", "/api/dts-output", "/api/analog-cx", '/api/rf/capture', '/api/rf/discard', '/api/video-rate', '/api/rf-correction', '/api/video-dnr', '/api/video-cti', '/api/video-rf-eq', '/api/video-fm-wb', '/api/video-deint/reset', '/api/video-osd', '/api/ethadc'):
             return self.reply(404, {"error": "Not found"})
         if not secrets.compare_digest(self.headers.get("X-Endgame-Token", ""), self.server.token):
             return self.reply(403, {"error": "Reload this device page"})
@@ -1179,6 +1345,55 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.settings.save(cti=cti_m)
                 except OSError:
                     return self.reply(503, {'error': 'Could not persist chroma edge setting'})
+                return self.reply(200, state)
+            if self.path == '/api/video-rf-eq':
+                if (not isinstance(data, dict) or set(data) != {'mode'} or
+                        data['mode'] not in RF_EQ_MODES):
+                    return self.reply(400, {'error': 'Expected mode off or auto'})
+                want_mode = data['mode']
+                path = self.server.video_rf_eq_path
+                with self.server.video_rf_eq_lock:
+                    try:
+                        parse_video_rf_eq_sysfs(path.read_text())
+                    except (OSError, ValueError):
+                        return self.reply(409, {'error': 'RF dispersion EQ is unavailable'})
+                    try:
+                        self.server.settings.save(rf_eq=want_mode)
+                    except OSError:
+                        return self.reply(503, {'error': 'Could not persist RF dispersion EQ setting'})
+                    self.server.rf_eq_ctrl.reset()
+                    if want_mode == 'off':
+                        try:
+                            path.write_text('0\n')
+                        except OSError:
+                            return self.reply(503, {'error': 'RF dispersion EQ write failed'})
+                    else:
+                        self.server._rf_eq_step_locked()
+                        self.server.ensure_rf_eq_thread()
+                state = self.server.video_rf_eq()
+                if state is None:
+                    return self.reply(503, {'error': 'RF dispersion EQ readback failed'})
+                return self.reply(200, state)
+            if self.path == '/api/video-fm-wb':
+                if (not isinstance(data, dict) or set(data) != {'fm_wb_mode'} or
+                        type(data['fm_wb_mode']) is not int or data['fm_wb_mode'] not in FM_WB_MODES):
+                    return self.reply(400, {'error': 'Expected fm_wb_mode 0 or 1'})
+                wb_m = data['fm_wb_mode']
+                path = self.server.video_fm_wb_path
+                with self.server.video_fm_wb_lock:
+                    if self.server.switch_state(path) is None:
+                        return self.reply(409, {'error': 'FM bandwidth control is unavailable'})
+                    try:
+                        path.write_text(f"{wb_m}\n")
+                    except OSError:
+                        return self.reply(503, {'error': 'FM bandwidth write failed'})
+                    state = self.server.switch_state(path)
+                if state is None or state['requested'] != wb_m:
+                    return self.reply(503, {'error': 'FM bandwidth readback failed'})
+                try:
+                    self.server.settings.save(fm_wb=wb_m)
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist FM bandwidth setting'})
                 return self.reply(200, state)
             if self.path == '/api/rf-correction':
                 if not isinstance(data, dict) or set(data) != {'enabled'} or type(data['enabled']) is not bool:

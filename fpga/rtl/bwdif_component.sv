@@ -8,15 +8,18 @@
 // center field at -1,+1,-3,+3; same parity t-2 then t+2 at -1,+1;
 // opposite parity t-1 then t+1 at offsets -4,-2,0,+2,+4.
 // mode 0 interior, 1 edge with spatial check, 2 outer edge, 3 history-free.
-module bwdif_component (
+module bwdif_component #(parameter int PX_BITS = 8) (
  input wire clk, reset, in_valid, out_ready,
  output wire in_ready,
- input wire [143:0] taps,
+ input wire [18*PX_BITS-1:0] taps,
  input wire [1:0] mode,
  output logic out_valid,
- output logic [7:0] pixel
+ output logic [PX_BITS-1:0] pixel
 );
- typedef logic signed [10:0] value_t;
+ localparam int VAL_W = PX_BITS + 4;
+ localparam int ACC_W = PX_BITS + 18;
+ typedef logic signed [VAL_W-1:0] value_t;
+ localparam value_t MAX_VAL = (value_t'(1) <<< PX_BITS) - value_t'(1);
  function automatic value_t larger(input value_t a,b);
   return a>b?a:b;
  endfunction
@@ -26,8 +29,8 @@ module bwdif_component (
  function automatic value_t distance(input value_t a,b);
   return a>b?a-b:b-a;
  endfunction
- wire signed [10:0] t[0:17];
- for(genvar i=0;i<18;i++) assign t[i]=$signed({3'b0,taps[8*i+:8]});
+ wire value_t t[0:17];
+ for(genvar i=0;i<18;i++) assign t[i]=$signed({{(VAL_W-PX_BITS){1'b0}},taps[PX_BITS*i+:PX_BITS]});
  wire advance=!out_valid||out_ready;
  logic first_issue,second_issue,first_result,second_result,clip_valid;
  assign in_ready=!reset&&advance&&!first_issue;
@@ -37,16 +40,16 @@ module bwdif_component (
  value_t c,e,mean_before,mean_after,temporal_limit;
  logic [1:0] kind;
  logic high_filter;
- wire [8:0] neighbors=t[0]+t[1];
- wire signed [10:0] center_pair=t[10]+t[15];
- wire signed [10:0] zero_diff=distance(t[10],t[15]);
- wire signed [10:0] prior_diff=(distance(t[4],t[0])+distance(t[5],t[1]))>>>1;
- wire signed [10:0] later_diff=(distance(t[6],t[0])+distance(t[7],t[1]))>>>1;
+ wire value_t neighbors=t[0]+t[1];
+ wire value_t center_pair=t[10]+t[15];
+ wire value_t zero_diff=distance(t[10],t[15]);
+ wire value_t prior_diff=(distance(t[4],t[0])+distance(t[5],t[1]))>>>1;
+ wire value_t later_diff=(distance(t[6],t[0])+distance(t[7],t[1]))>>>1;
  always_ff @(posedge clk) if(take)begin
-  near_sum<=value_t'({1'b0,neighbors});far_sum<=t[2]+t[3];
+  near_sum<=neighbors;far_sum<=t[2]+t[3];
   center_sum<=center_pair;inner_sum<=t[9]+t[14]+t[11]+t[16];
   outer_sum<=t[8]+t[13]+t[12]+t[17];
-  c<=t[0];e<=t[1];mean_before<=(t[9]+t[14]+11'sd1)>>>1;mean_after<=(t[11]+t[16]+11'sd1)>>>1;
+  c<=t[0];e<=t[1];mean_before<=(t[9]+t[14]+value_t'(1))>>>1;mean_after<=(t[11]+t[16]+value_t'(1))>>>1;
   temporal_limit<=larger(zero_diff>>>1,larger(prior_diff,later_diff));
   high_filter<=mode==0&&distance(t[0],t[1])>zero_diff;
   kind<=mode;
@@ -61,35 +64,35 @@ module bwdif_component (
  wire [63:0] products;
  rf_native_mac pair(.clk,.ena({2'b00,advance}),.accumulate(1'b0),.ax(coeff_a),.ay(arg_a),
                     .az(18'd0),.bx(coeff_b),.by(arg_b),.bz(18'd0),.resulta(products));
- typedef logic signed [24:0] accum_t;
+ typedef logic signed [ACC_W-1:0] accum_t;
  accum_t outer_term,high_sum,interpolated;
  value_t d,limit1,lo2,hi2,lo3,hi3,edge1,edge2;
  logic edge_mode1,edge_mode2;
- wire signed [10:0] center=(center_sum+11'sd1)>>>1;
- wire signed [10:0] dc=center-c,de=center-e,b=mean_before-c,f=mean_after-e;
- wire signed [10:0] spatial_limit=larger(smaller(dc,smaller(de,larger(b,f))),
-                                          -larger(dc,larger(de,smaller(b,f))));
+ wire value_t center=(center_sum+value_t'(1))>>>1;
+ wire value_t dc=center-c,de=center-e,b=mean_before-c,f=mean_after-e;
+ wire value_t spatial_limit=larger(smaller(dc,smaller(de,larger(b,f))),
+                                   -larger(dc,larger(de,smaller(b,f))));
  always_ff @(posedge clk) if(advance) begin
   if(first_issue) begin
    d<=center;
    limit1<=temporal_limit!=0&&kind<2?larger(temporal_limit,spatial_limit):temporal_limit;
-   edge1<=(near_sum+11'sd1)>>>1;edge_mode1<=kind==1||kind==2;
+   edge1<=(near_sum+value_t'(1))>>>1;edge_mode1<=kind==1||kind==2;
    outer_term<=(accum_t'(outer_sum)<<<10)-(accum_t'(outer_sum)<<<3);
   end
   if(first_result) begin
-   high_sum<=high_filter?(accum_t'(products)+outer_term+25'sd2)>>>2:25'sd0;
-   lo2<=kind==3?smaller(c,e):larger(0,d-limit1);
-   hi2<=kind==3?larger(c,e):smaller(255,d+limit1);
+   high_sum<=high_filter?(accum_t'(products)+outer_term+accum_t'(2))>>>2:accum_t'(0);
+   lo2<=kind==3?smaller(c,e):larger(value_t'(0),d-limit1);
+   hi2<=kind==3?larger(c,e):smaller(MAX_VAL,d+limit1);
    edge2<=edge1;edge_mode2<=edge_mode1;
   end
   if(second_result) begin
-   interpolated<=edge_mode2?accum_t'(edge2):(accum_t'(products)+high_sum+25'sd4096)>>>13;
+   interpolated<=edge_mode2?accum_t'(edge2):(accum_t'(products)+high_sum+accum_t'(4096))>>>13;
    lo3<=lo2;hi3<=hi2;
   end
   if(clip_valid) begin
-   if(interpolated<accum_t'(lo3))pixel<=lo3[7:0];
-   else if(interpolated>accum_t'(hi3))pixel<=hi3[7:0];
-   else pixel<=interpolated[7:0];
+   if(interpolated<accum_t'(lo3))pixel<=lo3[PX_BITS-1:0];
+   else if(interpolated>accum_t'(hi3))pixel<=hi3[PX_BITS-1:0];
+   else pixel<=interpolated[PX_BITS-1:0];
   end
  end
  always_ff @(posedge clk)begin

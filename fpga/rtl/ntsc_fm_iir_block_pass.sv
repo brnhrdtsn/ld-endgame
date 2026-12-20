@@ -11,6 +11,7 @@ module ntsc_fm_iir_block_pass #(
  input wire [12:0] start_count,
  input wire [31:0] start_tag,
  input wire start_good,
+ input wire start_wideband=1'b0,
  input wire in_valid,
  output wire in_ready,
  input wire signed [27:0] in_sample,
@@ -27,7 +28,7 @@ module ntsc_fm_iir_block_pass #(
  output wire [31:0] done_tag,
  output logic fault
 );
- logic active,bad;
+ logic active,bad,wb_r;
  logic [12:0] count,received,sent;
  logic [31:0] tag;
  wire start_fire=start_valid&&start_ready;
@@ -41,12 +42,24 @@ module ntsc_fm_iir_block_pass #(
  wire sample_bad=!in_good||in_tag!=tag||in_last!=(received==count-1'b1);
  // The forward pass accepts only sign-extended signed24 input.
  wire range_bad=!REVERSE&&(in_sample>28'sd8388607||in_sample< -28'sd8388608);
- ntsc_fm_iir_section s0(clk,clear,advance,take,sample_bad||range_bad,
-               in_good?in_sample:28'sd0,valid_pipe[0],bad_pipe[0],samples[0]);
- ntsc_fm_iir_section #(.B0(19'sd12828),.A1(-19'sd158242),.A2(19'sd78483))
-  s1(clk,clear,advance,valid_pipe[0],bad_pipe[0],samples[0],valid_pipe[1],bad_pipe[1],samples[1]);
- ntsc_fm_iir_section #(.B0(19'sd64276),.A1(19'sd71047),.A2(19'sd54985),.MIDDLE_RESIDUAL(0))
-  s2(clk,clear,advance,valid_pipe[1],bad_pipe[1],samples[1],valid_pipe[2],bad_pipe[2],samples[2]);
+ ntsc_fm_iir_section #(
+  .B0(19'sd26495),.A1(19'sd37127),.A2(-19'sd62218),.MIDDLE_RESIDUAL(1),
+  .B0_WB(19'sd12871),.A1_WB(-19'sd100524),.A2_WB(19'sd20936),.MIDDLE_RESIDUAL_WB(0)
+ ) s0(.clk,.reset(clear),.en(advance),.in_valid(take),.in_bad(sample_bad||range_bad),
+      .wideband(wb_r),.in_sample(in_good?in_sample:28'sd0),
+      .out_valid(valid_pipe[0]),.out_bad(bad_pipe[0]),.out_sample(samples[0]));
+ ntsc_fm_iir_section #(
+  .B0(19'sd12828),.A1(-19'sd158242),.A2(19'sd78483),.MIDDLE_RESIDUAL(1),
+  .B0_WB(19'sd14503),.A1_WB(-19'sd113276),.A2_WB(19'sd40217),.MIDDLE_RESIDUAL_WB(1)
+ ) s1(.clk,.reset(clear),.en(advance),.in_valid(valid_pipe[0]),.in_bad(bad_pipe[0]),
+      .wideband(wb_r),.in_sample(samples[0]),
+      .out_valid(valid_pipe[1]),.out_bad(bad_pipe[1]),.out_sample(samples[1]));
+ ntsc_fm_iir_section #(
+  .B0(19'sd64276),.A1(19'sd71047),.A2(19'sd54985),.MIDDLE_RESIDUAL(0),
+  .B0_WB(19'sd18588),.A1_WB(-19'sd145174),.A2_WB(19'sd88454),.MIDDLE_RESIDUAL_WB(0)
+ ) s2(.clk,.reset(clear),.en(advance),.in_valid(valid_pipe[1]),.in_bad(bad_pipe[1]),
+      .wideband(wb_r),.in_sample(samples[1]),
+      .out_valid(valid_pipe[2]),.out_bad(bad_pipe[2]),.out_sample(samples[2]));
  assign out_valid=!reset&&active&&valid_pipe[2];
  assign out_sample=samples[2];
  assign out_offset=REVERSE?count-1'b1-sent:sent;
@@ -54,11 +67,11 @@ module ntsc_fm_iir_block_pass #(
  assign done_tag=tag;
  assign done_good=!bad;
  always_ff @(posedge clk) begin
-  if(reset) begin active<=0;bad<=0;count<=0;received<=0;sent<=0;tag<=0;done_valid<=0;fault<=0;end
+  if(reset) begin active<=0;bad<=0;wb_r<=0;count<=0;received<=0;sent<=0;tag<=0;done_valid<=0;fault<=0;end
   else begin
    if(start_fire) begin
     if(start_count==0||start_count>13'd4352) fault<=1;
-    else begin active<=1;bad<=!start_good;count<=start_count;tag<=start_tag;received<=0;sent<=0;end
+    else begin active<=1;bad<=!start_good;wb_r<=start_wideband;count<=start_count;tag<=start_tag;received<=0;sent<=0;end
    end
    if(take) begin received<=received+1'b1;if(sample_bad||range_bad)bad<=1;end
    if(out_valid&&out_ready) begin

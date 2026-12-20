@@ -703,4 +703,69 @@ class WebTests(unittest.TestCase):
         self.assertLess(page.index(b"Picture cleanup"), page.index(b"Audio settings"))
         self.assertIn(b"/api/video-osd", js)
 
+    def test_video_rf_eq_and_fm_wb_controls(self):
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertIsNone(status["video_rf_eq"])
+        self.assertIsNone(status["video_fm_wb"])
+        headers = {"X-Endgame-Token": status["token"], "Content-Type": "application/json"}
+        self.assertEqual(self.request("POST", "/api/video-rf-eq", '{"mode":"auto"}', headers)[0], 409)
+        self.assertEqual(self.request("POST", "/api/video-fm-wb", '{"fm_wb_mode":1}', headers)[0], 409)
+
+        rf_eq_path = self.path.parent / "video_rf_eq"
+        fm_wb_path = self.path.parent / "video_fm_wb"
+        rf_eq_path.write_text("0 0 1 100000 500000 10000 14142 -14142\n")
+        fm_wb_path.write_text("0 0\n")
+        self.server.video_rf_eq_path = rf_eq_path
+        self.server.video_fm_wb_path = fm_wb_path
+
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertEqual(status["video_fm_wb"], dict(requested=0, applied=0))
+        self.assertEqual(status["video_rf_eq"]["mode"], "off")
+        self.assertTrue(status["video_rf_eq"]["valid"])
+        self.assertAlmostEqual(status["video_rf_eq"]["rho_db"], -10.0, delta=0.1)
+        self.assertAlmostEqual(status["video_rf_eq"]["dphi_deg"], -45.0, delta=0.2)
+
+        self.assertEqual(self.request("POST", "/api/video-rf-eq", '{"mode":"bogus"}', headers)[0], 400)
+        self.assertEqual(self.request("POST", "/api/video-fm-wb", '{"fm_wb_mode":2}', headers)[0], 400)
+
+        writes = []
+        orig_write = Path.write_text
+        def fake_write(p, text, *a, **kw):
+            if p == rf_eq_path:
+                writes.append(("rf_eq", text.strip()))
+                if text.strip().startswith("apply "):
+                    return orig_write(p, "1 1 1 100000 500000 10000 14142 -14142\n", *a, **kw)
+                return orig_write(p, "0 0 1 100000 500000 10000 14142 -14142\n", *a, **kw)
+            if p == fm_wb_path:
+                writes.append(("fm_wb", text.strip()))
+                v = text.strip()
+                return orig_write(p, f"{v} {v}\n", *a, **kw)
+            return orig_write(p, text, *a, **kw)
+
+        with patch.object(Path, "write_text", fake_write):
+            code, body = self.request("POST", "/api/video-rf-eq", '{"mode":"auto"}', headers)
+            self.assertEqual(code, 200)
+            st_eq = json.loads(body)
+            self.assertEqual(st_eq["mode"], "auto")
+            self.assertEqual(st_eq["requested"], 1)
+            self.assertTrue(st_eq["locked"])
+            self.assertTrue(any(k == "rf_eq" and v.startswith("apply ") and len(v.split()) == 15 for k, v in writes))
+
+            code, body = self.request("POST", "/api/video-fm-wb", '{"fm_wb_mode":1}', headers)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), dict(requested=1, applied=1))
+
+            code, body = self.request("POST", "/api/video-rf-eq", '{"mode":"off"}', headers)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body)["requested"], 0)
+
+        reloaded = Settings(self.path)
+        self.assertEqual((reloaded.rf_eq, reloaded.fm_wb), ("off", 1))
+        page = self.request("GET", "/")[1]
+        js = self.request("GET", "/app.js")[1]
+        self.assertIn(b"dnr-rf-eq", page)
+        self.assertIn(b"dnr-fm-wb", page)
+        self.assertIn(b"/api/video-rf-eq", js)
+        self.assertIn(b"/api/video-fm-wb", js)
+
 if __name__ == "__main__": unittest.main()

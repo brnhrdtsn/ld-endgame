@@ -206,15 +206,22 @@ module tb_fm_repair_1fsc_bridge;
             end
         end
         drain_all();
-        // Verify clean causal 1-fsc hold across the gap (10 IRE inside gap, clean 90 IRE after gap, zero overshoot!)
+        // Verify smooth monotonic bidirectional 1/2/3-fsc crossfade across the 32-sample gap
+        // (10 IRE -> ~55 IRE mid-gap -> 90 IRE after gap, zero overshoot outside [8..92] IRE!)
         begin
-            real v_l, v_m, v_after;
+            real v_l, v_m, v_r, v_after, v_cur;
             v_l     = real'(cap_sample[401]) / 4096.0;
             v_m     = real'(cap_sample[420]) / 4096.0;
+            v_r     = real'(cap_sample[430]) / 4096.0;
             v_after = real'(cap_sample[440]) / 4096.0;
-            if (!(v_l >= 8.0 && v_l <= 12.0 && v_m >= 8.0 && v_m <= 12.0 && v_after >= 88.0 && v_after <= 92.0))
-                $fatal(1, "FAIL T3: causal step hold wrong: L=%.1f M=%.1f AFTER=%.1f IRE", v_l, v_m, v_after);
-            $display("PASS T3: sharp edge causal hold clean (L=%.1f M=%.1f AFTER=%.1f IRE)", v_l, v_m, v_after);
+            for (n = 396; n <= 436; n = n + 1) begin
+                v_cur = real'(cap_sample[n]) / 4096.0;
+                if (v_cur < 8.0 || v_cur > 92.0)
+                    $fatal(1, "FAIL T3: bidir step overshoot at n=%0d: %.1f IRE", n, v_cur);
+            end
+            if (!(v_l >= 8.0 && v_l <= 30.0 && v_m >= 40.0 && v_m <= 80.0 && v_r >= 70.0 && v_r <= 92.0 && v_after >= 88.0 && v_after <= 92.0))
+                $fatal(1, "FAIL T3: bidir step transition wrong: L=%.1f M=%.1f R=%.1f AFTER=%.1f IRE", v_l, v_m, v_r, v_after);
+            $display("PASS T3: sharp edge bidir 1/2/3-fsc crossfade clean (L=%.1f M=%.1f R=%.1f AFTER=%.1f IRE)", v_l, v_m, v_r, v_after);
         end
 
         // ---------------------------------------------------------------------
