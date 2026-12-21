@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Agilex 5 tennm_mac wrapper: dual signed 18x18 pre-adder sum-of-2 MAC (registered output).
 `timescale 1 ps / 1 ps
-module rf_native_mac (
+module rf_native_mac #(
+ parameter SUB_B = "false"
+) (
  input  wire        accumulate,
  input  wire [17:0] ax,
  input  wire [17:0] ay,
@@ -30,8 +32,8 @@ module rf_native_mac (
   .operand_source_mbx("input"),
   .operand_source_may("preadder"),
   .operand_source_mby("preadder"),
-  .preadder_subtract_a("false"),
-  .preadder_subtract_b("false"),
+  .preadder_subtract_a(SUB_B),
+  .preadder_subtract_b(SUB_B),
   .ax_clken("no_reg"),
   .bx_clken("no_reg"),
   .ay_scan_in_clken("no_reg"),

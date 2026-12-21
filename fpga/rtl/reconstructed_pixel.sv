@@ -2,7 +2,8 @@
 // missing row for BWDIF. Align its selected pixel with the scaler write port.
 module reconstructed_pixel #(
  parameter integer PX_BITS = 8,
- parameter bit     YCBCR10 = 1'b0
+ parameter bit     YCBCR10 = 1'b0,
+ parameter integer PIPE_STAGES = 3
 )(
  input wire clk,reset,native_line,de,valid,
  input wire [9:0] x,
@@ -21,13 +22,14 @@ module reconstructed_pixel #(
  wire [PAY_W-1:0] blank_px = YCBCR10
   ? {{PX_BITS{1'b0}}, 1'b1, {(PX_BITS-1){1'b0}}, 1'b1, {(PX_BITS-1){1'b0}}}
   : {PAY_W{1'b0}};
- logic [13+PAY_W-1:0] pipe[0:2];
+ logic [13+PAY_W-1:0] pipe[0:PIPE_STAGES-1];
  always_ff @(posedge clk)begin
-  if(reset)begin pipe[0]<='0;pipe[1]<='0;pipe[2]<='0;end
-  else begin
+  if(reset)begin
+   for(int i=0;i<PIPE_STAGES;i++)pipe[i]<='0;
+  end else begin
    pipe[0]<={de,pixel_good,colour,x,pixel_good?selected[PAY_W-1:0]:blank_px};
-   pipe[1]<=pipe[0];pipe[2]<=pipe[1];
+   for(int i=1;i<PIPE_STAGES;i++)pipe[i]<=pipe[i-1];
   end
  end
- assign {out_de,good,colour_good,out_x,rgb}=pipe[2];
+ assign {out_de,good,colour_good,out_x,rgb}=pipe[PIPE_STAGES-1];
 endmodule

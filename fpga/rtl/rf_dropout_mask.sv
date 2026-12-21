@@ -130,27 +130,35 @@ module rf_dropout_mask (
     (* ramstyle="M20K,no_rw_check" *) logic [3:0] masks[0:2047];
     logic [3:0] word_q;
     logic [1:0] even_pair, bypass_q;
-    logic [60:0] even_group;
     logic even_valid, bypass_hit_q, px_odd_q;
     logic retained;
     logic [60:0] newest;
     logic [12:0] count;
     logic [31:0] fm_rep_grp;
+    wire [31:0] store_eq, rep_eq, rep_set;
+    for (genvar g = 0; g < 32; g++) begin : gen_rep_dec
+        assign store_eq[g] = (store_group[4:0] == 5'(g));
+        assign rep_eq[g]   = (fm_rep_group == 5'(g));
+        assign rep_set[g]  = fm_rep_valid && (rep_eq[g] || rep_eq[(g + 31) % 32]);
+    end
     wire fm_rep_hit = fm_rep_grp[store_group[4:0]] || (fm_rep_valid && (fm_rep_group == store_group[4:0]));
     wire [1:0] store_bits = {marked[15] || (|padding[3:0]) || fm_rep_hit, (|shallow_pipe[18:16])};
     wire [60:0] age = newest - pixel_index[63:3];
     // Checking the full index prevents aliases on a new stream or wrap.
+    // Whenever even_valid==1, even_group === newest, so pixel_index[63:3]==even_group iff age==0 (-61 FFs, -61b cmp).
     always_ff @(posedge clk) begin
         if (reset || (valid && !sequential)) begin
             count <= 0;
             even_valid <= 1'b0;
             fm_rep_grp <= 32'd0;
         end else begin
+            for (int g = 0; g < 32; g++) begin
+                if (store && store_eq[g]) fm_rep_grp[g] <= 1'b0;
+                else if (rep_set[g])      fm_rep_grp[g] <= 1'b1;
+            end
             if (store) begin
-                fm_rep_grp[store_group[4:0]] <= 1'b0;
                 if (!store_group[0]) begin
                     even_pair <= store_bits;
-                    even_group <= store_group;
                     even_valid <= 1'b1;
                 end else begin
                     masks[store_group[11:1]] <= {store_bits, even_pair};
@@ -159,16 +167,10 @@ module rf_dropout_mask (
                 newest <= store_group;
                 if (count < 4096) count <= count + 1'b1;
             end
-            if (fm_rep_valid) begin
-                if (!store || fm_rep_group != store_group[4:0])
-                    fm_rep_grp[fm_rep_group] <= 1'b1;
-                if (!store || (fm_rep_group + 5'd1) != store_group[4:0])
-                    fm_rep_grp[fm_rep_group + 5'd1] <= 1'b1;
-            end
         end
         word_q <= masks[pixel_index[14:4]];
         px_odd_q <= pixel_index[3];
-        bypass_hit_q <= even_valid && (pixel_index[63:3] == even_group);
+        bypass_hit_q <= even_valid && (age == 61'd0);
         bypass_q <= even_pair;
         retained <= !reset && !(valid && !sequential) && age < {48'd0,count} &&
             !(store && store_group[0] && store_group[11:1] == pixel_index[14:4]);

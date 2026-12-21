@@ -18,7 +18,10 @@ module ntsc_burst_lock (
     logic [1:0] missing,count;
     logic signed [15:0] reference,anchor,previous,last;
     logic signed [17:0] total,updated_total;
-    logic signed [15:0] normalized,reference_delta,previous_delta,anchor_delta,new_reference;
+    logic signed [15:0] normalized,previous_delta,anchor_delta,new_reference;
+    wire [17:0] abs_total = updated_total[17] ? 18'(-updated_total) : 18'(updated_total);
+    (* multstyle = "dsp" *) wire [35:0] div3_prod = abs_total * 18'd174763;
+    wire signed [15:0] div3_quot = updated_total[17] ? -16'(div3_prod[34:19]) : 16'(div3_prod[34:19]);
     logic need_new;
     logic range_ok;
     logic signed [15:0] trusted_phase,trusted_delta;
@@ -34,7 +37,6 @@ module ntsc_burst_lock (
     logic eff_range_ok, eff_prev_ok;
     always_comb begin
         normalized=in_phase-((flip && !in_discontinuous)?16'sh8000:16'sd0);
-        reference_delta=normalized-reference;
         previous_delta=normalized-previous;
         anchor_delta=normalized-anchor;
         // Burst-confidence expiry requires revalidation, not a new geometry origin.
@@ -55,7 +57,7 @@ module ntsc_burst_lock (
         eff_prev_ok  = pred_locked ? (residual_delta >= -16'sd8192  && residual_delta <= 16'sd8192)
                                    : (previous_delta <= 16'sd8192   && previous_delta >= -16'sd8192);
         updated_total=total+{{2{anchor_delta[15]}},anchor_delta};
-        new_reference=anchor+16'(updated_total/18'sd3);
+        new_reference=anchor+div3_quot;
         nearest_reference=(new_reference>=16384 || new_reference< -16384) ? 16'sh8000 : 16'sd0;
         nearest_correction=nearest_reference-new_reference;
         // Only a near-quarter-turn tie may use a recent line as a tiebreaker.

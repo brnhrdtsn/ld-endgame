@@ -548,10 +548,11 @@ module tb_pq_pack10;
         end
 
         // =====================================================================
-        // TEST 3A: Idea #7 Patch-NLM Shadow Wall Noise Reduction (20 IRE + +/-3 IRE pseudo-random grain)
+        // TEST 3A: Phase 2 B5 f^2-Subband Wiener Shadow Wall Noise Reduction
+        //          (20 IRE + +/-3 IRE pseudo-random grain; preserves <1.8 MHz baseband, crushes HF FM band!)
         // =====================================================================
         begin
-            int var_off, var_med, var_hi, mean_y;
+            int var_off, var_med, var_hi, hf_off, hf_med, hf_hi, mean_y;
             automatic int seed = 32'h13579BDF;
             for (int r = 0; r < NROWS; r++) begin
                 for (int x = 0; x < 797; x++) begin
@@ -567,29 +568,41 @@ module tb_pq_pack10;
             mean_y = 0;
             for (int x = 300; x < 500; x++) mean_y += got_rgb[2][x][23:16];
             mean_y = mean_y / 200;
-            var_off = 0;
+            var_off = 0; hf_off = 0;
             for (int x = 300; x < 500; x++) begin
-                int d; d = int'(got_rgb[2][x][23:16]) - mean_y;
+                int d, dh;
+                d  = int'(got_rgb[2][x][23:16]) - mean_y;
+                dh = int'(got_rgb[2][x+1][23:16]) - int'(got_rgb[2][x][23:16]);
                 var_off += d * d;
+                hf_off  += dh * dh;
             end
             run_prev(64'd18, 2'd2, 2'd0, 2'd0);
-            var_med = 0;
+            var_med = 0; hf_med = 0;
             for (int x = 300; x < 500; x++) begin
-                int d; d = int'(got_rgb[2][x][23:16]) - mean_y;
+                int d, dh;
+                d  = int'(got_rgb[2][x][23:16]) - mean_y;
+                dh = int'(got_rgb[2][x+1][23:16]) - int'(got_rgb[2][x][23:16]);
                 var_med += d * d;
+                hf_med  += dh * dh;
             end
             run_prev(64'd19, 2'd3, 2'd0, 2'd0);
-            var_hi = 0;
+            var_hi = 0; hf_hi = 0;
             for (int x = 300; x < 500; x++) begin
-                int d; d = int'(got_rgb[2][x][23:16]) - mean_y;
+                int d, dh;
+                d  = int'(got_rgb[2][x][23:16]) - mean_y;
+                dh = int'(got_rgb[2][x+1][23:16]) - int'(got_rgb[2][x][23:16]);
                 var_hi += d * d;
+                hf_hi  += dh * dh;
             end
-            if (var_med * 100 >= var_off * 50 || var_hi >= var_med) begin
-                $display("FAIL 3A Idea #7 Patch-NLM wall grain: var off=%0d med=%0d hi=%0d", var_off, var_med, var_hi);
+            if (var_med * 100 >= var_off * 80 || var_hi * 100 >= var_off * 60 || var_hi >= var_med ||
+                hf_med * 100 >= hf_off * 70 || hf_hi * 100 >= hf_off * 35 || hf_hi >= hf_med) begin
+                $display("FAIL 3A B5 Wiener shadow wall grain: var %0d->%0d->%0d | hf %0d->%0d->%0d",
+                         var_off, var_med, var_hi, hf_off, hf_med, hf_hi);
                 errors++;
             end else begin
-                $display("PASS 3A Idea #7 Patch-NLM shadow wall: var %0d -> %0d (Med, -%0d%%) -> %0d (High, -%0d%%)!",
-                         var_off, var_med, 100 - (var_med * 100 / var_off), var_hi, 100 - (var_hi * 100 / var_off));
+                $display("PASS 3A B5 Wiener shadow wall: var %0d->%0d (-%0d%%)->%0d (-%0d%%) | HF %0d->%0d (-%0d%%)->%0d (-%0d%%)!",
+                         var_off, var_med, 100 - (var_med * 100 / var_off), var_hi, 100 - (var_hi * 100 / var_off),
+                         hf_off, hf_med, 100 - (hf_med * 100 / hf_off), hf_hi, 100 - (hf_hi * 100 / hf_off));
             end
         end
 

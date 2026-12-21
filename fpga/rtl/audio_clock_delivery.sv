@@ -23,7 +23,7 @@ module audio_clock_delivery #(parameter bit PROBE_ENABLE=0)(
  localparam REQUEST_WIDTH=PROBE_ENABLE?34:32;
  wire [REQUEST_WIDTH-1:0] request_data;
  wire [31:0] request_tag=request_data[31:0];
- wire [63:0] response;
+ wire [39:0] response;
  logic [31:0] next_tag,pending_tag;
  logic pending,started;
  wire discard,matching;
@@ -31,8 +31,8 @@ module audio_clock_delivery #(parameter bit PROBE_ENABLE=0)(
  assign play_request=take_request && core_playing && !core_reset;
  wire send_silence=take_request && !core_playing;
  wire send_pcm=pcm_valid && pending && !core_fault;
- wire [63:0] response_data=send_silence ? {request_tag,32'd0} :
-  {pending_tag,(pcm_good[1]?pcm_right:16'd0),(pcm_good[0]?pcm_left:16'd0)};
+ wire [39:0] response_data=send_silence ? {request_tag[7:0],32'd0} :
+  {pending_tag[7:0],(pcm_good[1]?pcm_right:16'd0),(pcm_good[0]?pcm_left:16'd0)};
  assign submitted_tag=pending_tag;
  assign submitted_valid=PROBE_ENABLE&&send_pcm&&response_ready;
  assign delivery_valid=PROBE_ENABLE&&take_request&&!core_reset;
@@ -47,14 +47,14 @@ module audio_clock_delivery #(parameter bit PROBE_ENABLE=0)(
   .wrreset(audio_reset),.rdreset(core_reset),.data(REQUEST_WIDTH'({output_muted,sample_valid,next_tag+32'd1})),
   .valid(frame_tick && !audio_fault),.ready(request_ready),.q(request_data),
   .available(request_available),.take(take_request));
- video_cdc_fifo #(.WIDTH(64)) responses(.aclr,.wrclk(core_clk),.rdclk(audio_clk),
+ // In-flight tag span is bounded to <=32 frames while !audio_fault, fitting an 8-bit tag in 1 M20K (40 <= 40 bits).
+ video_cdc_fifo #(.WIDTH(40)) responses(.aclr,.wrclk(core_clk),.rdclk(audio_clk),
   .wrreset(core_reset),.rdreset(audio_reset),.data(response_data),
   .valid(send_pcm || send_silence),.ready(response_ready),.q(response),
   .available(response_available),.take(discard || (frame_tick && matching)));
- // Modulo ordering is safe with bounded FIFO depth and <2^31-frame outages.
- wire signed [31:0] age=response[63:32]-next_tag;
+ wire signed [7:0] age=response[39:32]-next_tag[7:0];
  assign discard=response_available && age<0;
- assign matching=response_available && response[63:32]==next_tag;
+ assign matching=response_available && response[39:32]==next_tag[7:0];
  assign sample_valid=matching && !audio_fault && !audio_reset;
  assign sample_left=sample_valid ? {response[15:0],8'd0}:24'd0;
  assign sample_right=sample_valid ? {response[31:16],8'd0}:24'd0;

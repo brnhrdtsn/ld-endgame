@@ -99,14 +99,19 @@ module ivtc_metric_reader #(parameter integer WIDTH=720, ROWS=240)(
  wire signed [8:0] delta=$signed({1'b0,smoothed[0]})-$signed({1'b0,smoothed[1]});
  wire [9:0] tile_x=delayed_column-10'd2;
  wire [5:0] tile=tile_x[9:4];
- logic [5:0] tile_sums[TILES],running_sum,peak;
- wire [5:0] seed=tile_x[3:0]!=0?running_sum:(row_index[3:0]==4'd2 ? 6'd0 : tile_sums[tile]);
+ (* ramstyle="MLAB, no_rw_check" *) logic [5:0] tile_sums[0:63];
+ logic [5:0] tile_sum_q,running_sum,peak;
+ wire [5:0] seed=tile_x[3:0]!=0?running_sum:(row_index[3:0]==4'd2 ? 6'd0 : tile_sum_q);
  wire [5:0] sum=seed+((seed<6'd48&&(delta>8||delta< -8))?6'd4:6'd0);
+ always_ff @(posedge clk)begin
+  if(base_valid&&delayed_column>=2&&tile_x[3:0]==15)tile_sums[tile]<=sum;
+  tile_sum_q<=tile_sums[tile];
+ end
  always_ff @(posedge clk)begin
   if(reset||start)peak<=0;
   else if(base_valid&&delayed_column>=2)begin
    running_sum<=sum;
-   if(tile_x[3:0]==15)begin tile_sums[tile]<=sum;if(sum>peak)peak<=sum;end
+   if(tile_x[3:0]==15&&sum>peak)peak<=sum;
   end
  end
 

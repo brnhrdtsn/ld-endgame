@@ -13,7 +13,8 @@ module folded_sync #(
     logic signed [17:0] coeff[0:64];
     initial $readmemb(COEFFICIENT_FILE,coeff);
     logic busy, request, have_index;
-    logic [63:0] last_index, support;
+    logic [63:0] last_index;
+    logic [6:0] good_run;
     logic [5:0] count;
     wire good=in_good && (!have_index || (last_index!=64'hffffffffffffffff && in_index==last_index+64'd1));
     logic signed [23:0] captured;
@@ -29,7 +30,7 @@ module folded_sync #(
     end
     always_ff @(posedge clk) begin
         if(reset) begin
-            request<=0; busy<=0; have_index<=0; count<=0; support<='0;
+            request<=0; busy<=0; have_index<=0; count<=0; good_run<=7'd0;
             valid_pipe<='0; good_pipe<='0; jobs<='0; tag_ptr<=3'd0;
         end else begin
             busy<=accept;
@@ -37,12 +38,12 @@ module folded_sync #(
             if(accept) begin
                 request<=!request; have_index<=1; last_index<=in_index;
                 captured<=good ? in_sample : 24'sd0;
-                support<={support[62:0],good};
+                good_run<=good ? ((good_run==7'd64) ? 7'd64 : (good_run+7'd1)) : 7'd0;
                 if(count!=32) count<=count+1'b1;
             end
             jobs<={jobs[6:0],accept};
             valid_pipe<={valid_pipe[6:0],accept && count==32 && in_index>=32};
-            good_pipe<={good_pipe[6:0],good && (&support)};
+            good_pipe<={good_pipe[6:0],good && (good_run==7'd64)};
         end
     end
     assign out_valid=!reset && valid_pipe[7];
@@ -56,22 +57,28 @@ module folded_sync #(
 
     logic request_q, consumed;
     logic [SLOTS-1:0] phase;
-    logic signed [23:0] history[0:64];
     wire start=request_q!=consumed;
     always_ff @(posedge fast_clk) begin
         if(fast_reset) begin
             request_q<=0; consumed<=0; phase<='0;
-            for(int t=0;t<65;t++) history[t]<='0;
         end else begin
             request_q<=request;
             consumed<=request_q;
             phase<={phase[SLOTS-2:0],start};
-            if(start) begin
-                history[0]<=captured;
-                for(int t=1;t<65;t++) history[t]<=history[t-1];
-            end
         end
     end
+
+    logic signed [23:0] history[0:64];
+    generate if (!BANKED) begin : gen_unbanked_hist
+        always_ff @(posedge fast_clk) begin
+            if (fast_reset) begin
+                for (int t = 0; t < 65; t++) history[t] <= '0;
+            end else if (start) begin
+                history[0] <= captured;
+                for (int t = 1; t < 65; t++) history[t] <= history[t-1];
+            end
+        end
+    end endgenerate
 
     // Coefficients are all positive and sum to 2^18. All partial sums fit
     // signed 42 bits and the rounded result fits signed 24 bits at both rails.

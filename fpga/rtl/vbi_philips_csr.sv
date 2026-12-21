@@ -33,7 +33,8 @@ module vbi_philips_csr (
  output logic       deint_clear,
  input  wire [137:0] rf_eq_tel_bus = 138'd0,
  input  wire         rf_eq_req = 1'b0,
- input  wire         fm_wb_req = 1'b0
+ input  wire         fm_wb_req = 1'b0,
+ input  wire [47:0]  p2_tel_bus = 48'd0
 );
  logic [3:0] sel_bus;
  logic       snap_bus, clr_bus;
@@ -70,46 +71,25 @@ module vbi_philips_csr (
   );
  end
 
- // Core domain: freeze snapshot on snap_core=1, present selected word, then toggle ack
- logic [23:0] snap_w  [0:6];
- logic [23:0] snap_rf [0:5];
+ // Core domain: mutex-serialized VBI (sel 0..6) & RF telemetry (sel 8..13) share one 7x24 snapshot bank
+ // and a single readback mux (-144 FFs, -140 LUTs).
+ logic [23:0] snap_buf [0:6];
  wire [23:0] rf_live_w0 = {rf_eq_tel_bus[135:120], 4'hE, rf_eq_tel_bus[137], fm_wb_req, rf_eq_tel_bus[136], rf_eq_req};
- logic [23:0] live_sel, snap_sel;
+ wire [23:0] bank_live [0:6];
+ assign bank_live[0] = sel_core[3] ? rf_live_w0            : f0_l16;
+ assign bank_live[1] = sel_core[3] ? rf_eq_tel_bus[119:96] : f0_l17;
+ assign bank_live[2] = sel_core[3] ? rf_eq_tel_bus[95:72]  : f0_l18;
+ assign bank_live[3] = sel_core[3] ? rf_eq_tel_bus[71:48]  : f1_l16;
+ assign bank_live[4] = sel_core[3] ? rf_eq_tel_bus[47:24]  : f1_l17;
+ assign bank_live[5] = sel_core[3] ? rf_eq_tel_bus[23:0]   : f1_l18;
+ assign bank_live[6] = {2'd0, valid_mask, field_seq};
+
+ logic [23:0] word_sel;
  always_comb begin
-  case (sel_core)
-   4'd0:    live_sel = f0_l16;
-   4'd1:    live_sel = f0_l17;
-   4'd2:    live_sel = f0_l18;
-   4'd3:    live_sel = f1_l16;
-   4'd4:    live_sel = f1_l17;
-   4'd5:    live_sel = f1_l18;
-   4'd6:    live_sel = {2'd0, valid_mask, field_seq};
-   4'd7:    live_sel = deint_status;
-   4'd8:    live_sel = rf_live_w0;
-   4'd9:    live_sel = rf_eq_tel_bus[119:96];  // snap_p_m1
-   4'd10:   live_sel = rf_eq_tel_bus[95:72];   // snap_p_0
-   4'd11:   live_sel = rf_eq_tel_bus[71:48];   // snap_p_p1
-   4'd12:   live_sel = rf_eq_tel_bus[47:24];   // snap_b_re
-   4'd13:   live_sel = rf_eq_tel_bus[23:0];    // snap_b_im
-   default: live_sel = 24'd0;
-  endcase
-  case (sel_core)
-   4'd0:    snap_sel = snap_w[0];
-   4'd1:    snap_sel = snap_w[1];
-   4'd2:    snap_sel = snap_w[2];
-   4'd3:    snap_sel = snap_w[3];
-   4'd4:    snap_sel = snap_w[4];
-   4'd5:    snap_sel = snap_w[5];
-   4'd6:    snap_sel = snap_w[6];
-   4'd7:    snap_sel = deint_status;
-   4'd8:    snap_sel = snap_rf[0];
-   4'd9:    snap_sel = snap_rf[1];
-   4'd10:   snap_sel = snap_rf[2];
-   4'd11:   snap_sel = snap_rf[3];
-   4'd12:   snap_sel = snap_rf[4];
-   4'd13:   snap_sel = snap_rf[5];
-   default: snap_sel = 24'd0;
-  endcase
+  if (sel_core == 4'd7)       word_sel = deint_status;
+  else if (sel_core == 4'd14) word_sel = p2_tel_bus[23:0];
+  else if (sel_core == 4'd15) word_sel = p2_tel_bus[47:24];
+  else                        word_sel = snap_core ? bank_live[sel_core[2:0]] : snap_buf[sel_core[2:0]];
  end
 
  always_ff @(posedge core_clk) begin
@@ -120,8 +100,7 @@ module vbi_philips_csr (
    out_word_core       <= 24'd0;
    deint_clear         <= 1'b0;
    resample_deint_core <= 1'b0;
-   for (int i = 0; i < 7; i++) snap_w[i]  <= 24'd0;
-   for (int i = 0; i < 6; i++) snap_rf[i] <= 24'd0;
+   for (int i = 0; i < 7; i++) snap_buf[i] <= 24'd0;
   end else begin
    deint_clear <= 1'b0;
    if (ack_delay != 3'd0) begin
@@ -134,27 +113,11 @@ module vbi_philips_csr (
     end
     if (ack_delay == 3'd1) ack_tog_core <= req_seen_core;
    end else if (req_tog_core != req_seen_core) begin
-    if (snap_core) begin
-     if (!sel_core[3]) begin
-      snap_w[0] <= f0_l16;
-      snap_w[1] <= f0_l17;
-      snap_w[2] <= f0_l18;
-      snap_w[3] <= f1_l16;
-      snap_w[4] <= f1_l17;
-      snap_w[5] <= f1_l18;
-      snap_w[6] <= {2'd0, valid_mask, field_seq};
-     end else begin
-      snap_rf[0] <= rf_live_w0;
-      snap_rf[1] <= rf_eq_tel_bus[119:96];
-      snap_rf[2] <= rf_eq_tel_bus[95:72];
-      snap_rf[3] <= rf_eq_tel_bus[71:48];
-      snap_rf[4] <= rf_eq_tel_bus[47:24];
-      snap_rf[5] <= rf_eq_tel_bus[23:0];
-     end
-     out_word_core <= live_sel;
-    end else begin
-     out_word_core <= snap_sel;
+    if (snap_core && (!sel_core[3] || sel_core <= 4'd13)) begin
+     for (int i = 0; i < 6; i++) snap_buf[i] <= bank_live[i];
+     if (!sel_core[3]) snap_buf[6] <= bank_live[6];
     end
+    out_word_core <= word_sel;
     if (clr_core) begin
      deint_clear         <= 1'b1;
      resample_deint_core <= (sel_core == 4'd7);

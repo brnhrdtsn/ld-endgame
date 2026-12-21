@@ -3,9 +3,12 @@ module line_speed_guard(input wire clk,reset,in_valid,in_good,input wire[19:0] i
  output logic out_valid,out_measured,output logic[19:0] out_period);
  localparam logic[19:0] NOMINAL=650809,MIN_PERIOD=637793,MAX_PERIOD=663825;
  logic trusted;logic[19:0] accepted,pending;logic[1:0] count;logic[3:0] age;
- wire range_good=in_good&&in_period>=MIN_PERIOD&&in_period<=MAX_PERIOD;
- wire near_accepted=trusted&&age<8&&((in_period>=accepted)?in_period-accepted:accepted-in_period)<=20'd1024;
- wire near_pending=count!=0&&((in_period>=pending)?in_period-pending:pending-in_period)<=20'd256;
+ wire [20:0] rng_off  = {1'b0, in_period} - {1'b0, MIN_PERIOD};
+ wire [20:0] acc_bias = {1'b0, in_period} - {1'b0, accepted} + 21'd1024;
+ wire [20:0] pnd_bias = {1'b0, in_period} - {1'b0, pending}  + 21'd256;
+ wire range_good = in_good && !rng_off[20] && (rng_off[19:0] <= (MAX_PERIOD - MIN_PERIOD));
+ wire near_accepted = trusted && age < 8 && ((acc_bias[20:11] == 10'd0) || (acc_bias == 21'd2048));
+ wire near_pending  = count != 0 && ((pnd_bias[20:9] == 12'd0) || (pnd_bias == 21'd512));
  always @(posedge clk)begin
   if(reset)begin trusted<=0;accepted<=NOMINAL;pending<=NOMINAL;count<=0;age<=0;out_valid<=0;out_measured<=0;out_period<=NOMINAL;end
   else begin

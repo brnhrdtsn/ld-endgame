@@ -73,12 +73,35 @@ module analog_timed_capture_stream #(parameter bit PROBE_ENABLE=0,
   else begin fault_meta<=core_fault_registered;fault_sync<=fault_meta;end
  end
  assign bus_fault=fault_sync;
- wire available;
- video_cdc_fifo #(.WIDTH(64)) words(
+ // Two-beat 16x33 CDC transport (1 M20K instead of 2 M20Ks, DEPTH=16 preserved).
+ logic tx_hi_pending;logic [31:0] tx_hi_data;
+ wire fifo_in_ready,available;
+ wire [32:0] fifo_q;
+ assign packet_ready=!tx_hi_pending&&fifo_in_ready;
+ wire fifo_in_valid=!core_fault&&(tx_hi_pending||packet_valid);
+ wire [32:0] fifo_in_data=tx_hi_pending?{1'b1,tx_hi_data}:{1'b0,packet_word[31:0]};
+ always_ff @(posedge core_clk)begin
+  if(core_reset||core_fault)begin tx_hi_pending<=1'b0;tx_hi_data<=32'd0;end
+  else if(!tx_hi_pending&&packet_valid&&fifo_in_ready)begin
+   tx_hi_pending<=1'b1;tx_hi_data<=packet_word[63:32];
+  end else if(tx_hi_pending&&fifo_in_ready)begin
+   tx_hi_pending<=1'b0;
+  end
+ end
+ logic rx_have_lo;logic [31:0] rx_lo;
+ wire pop_lo=!rx_have_lo&&available&&!bus_fault;
+ wire pop_hi=rx_have_lo&&available&&!bus_fault&&out_ready;
+ always_ff @(posedge bus_clk)begin
+  if(bus_reset||bus_fault)begin rx_have_lo<=1'b0;rx_lo<=32'd0;end
+  else if(pop_lo)begin rx_have_lo<=1'b1;rx_lo<=fifo_q[31:0];end
+  else if(pop_hi)begin rx_have_lo<=1'b0;end
+ end
+ video_cdc_fifo #(.WIDTH(33)) words(
   .aclr,.wrclk(core_clk),.rdclk(bus_clk),.wrreset(core_reset),.rdreset(bus_reset),
-  .data(packet_word),.valid(packet_valid&&!core_fault),.ready(packet_ready),
-  .q(out_word),.available,.take(out_ready&&!bus_fault));
- assign out_valid=available&&!bus_fault;
+  .data(fifo_in_data),.valid(fifo_in_valid),.ready(fifo_in_ready),
+  .q(fifo_q),.available,.take(pop_lo||pop_hi));
+ assign out_word={fifo_q[31:0],rx_lo};
+ assign out_valid=rx_have_lo&&available&&!bus_fault;
  // core_drained means the packetizer handed off all words, NOT that the bus
  // FIFO, AXI endpoint, or physical memory is drained. Final credit proves EOF.
 endmodule

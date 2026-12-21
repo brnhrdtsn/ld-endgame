@@ -21,7 +21,7 @@ import time
 from urllib.parse import urlsplit
 from hps.audio_selection import SOURCES
 from hps.osd_renderer import render_osd_payload
-from hps.rf_eq_solver import RfEqAutoController, parse_video_rf_eq_sysfs
+from hps.rf_eq_solver import RfEqAutoController, parse_video_rf_eq_sysfs, rho_db_to_b5_slope
 from hps.vbi_decoder import parse_vbi_sysfs
 
 PREFERENCES = ("auto", *SOURCES)
@@ -34,6 +34,7 @@ RF_MTF_MODES = (0, 1)
 IRE0_MODES = (0, 1)
 RF_EQ_MODES = ("off", "auto")
 FM_WB_MODES = (0, 1)
+PHASE2_MODES = (0, 1)
 ETHADC_SETTINGS = Path("/var/lib/ld-endgame/ethadc.env")
 
 
@@ -80,6 +81,11 @@ class Settings:
         self.ire0 = 0
         self.rf_eq = "off"
         self.fm_wb = 0
+        self.rfsic = 0
+        self.yc_align = 0
+        self.asym_iq = 0
+        self.cfl = 0
+        self.b5_wiener = 0
         self.osd = False
         if self.path.exists():
             data = json.loads(self.path.read_text())
@@ -99,6 +105,11 @@ class Settings:
             self.ire0 = data.get("ire0", 0)
             self.rf_eq = data.get("rf_eq", "off")
             self.fm_wb = data.get("fm_wb", 0)
+            self.rfsic = data.get("rfsic", 0)
+            self.yc_align = data.get("yc_align", 0)
+            self.asym_iq = data.get("asym_iq", 0)
+            self.cfl = data.get("cfl", 0)
+            self.b5_wiener = data.get("b5_wiener", 0)
             self.osd = data.get("osd", False)
             if self.analog_resampler not in RESAMPLERS:
                 raise ValueError("Invalid saved analog resampler")
@@ -126,10 +137,15 @@ class Settings:
                 raise ValueError("Invalid saved RF EQ mode")
             if type(self.fm_wb) is not int or self.fm_wb not in FM_WB_MODES:
                 raise ValueError("Invalid saved FM wideband mode")
+            for p2_name, p2_val in (("rfsic", self.rfsic), ("yc_align", self.yc_align),
+                                    ("asym_iq", self.asym_iq), ("cfl", self.cfl),
+                                    ("b5_wiener", self.b5_wiener)):
+                if type(p2_val) is not int or p2_val not in PHASE2_MODES:
+                    raise ValueError(f"Invalid saved {p2_name} mode")
             if type(self.osd) is not bool:
                 raise ValueError("Invalid saved OSD mode")
 
-    def save(self, preference=None, *, resampler=None, analog_resampler=None, ac3_output=None, dts_output=None, analog_cx=None, dnr_y=None, dnr_c=None, dehalo=None, cti=None, rf_mtf=None, ire0=None, rf_eq=None, fm_wb=None, osd=None):
+    def save(self, preference=None, *, resampler=None, analog_resampler=None, ac3_output=None, dts_output=None, analog_cx=None, dnr_y=None, dnr_c=None, dehalo=None, cti=None, rf_mtf=None, ire0=None, rf_eq=None, fm_wb=None, rfsic=None, yc_align=None, asym_iq=None, cfl=None, b5_wiener=None, osd=None):
         if analog_resampler is not None and analog_resampler not in RESAMPLERS:
             raise ValueError("Unknown analog resampler")
         if resampler is not None and resampler not in RESAMPLERS:
@@ -158,6 +174,10 @@ class Settings:
             raise ValueError("Unknown RF EQ mode")
         if fm_wb is not None and (type(fm_wb) is not int or fm_wb not in FM_WB_MODES):
             raise ValueError("Unknown FM wideband mode")
+        for p2_name, p2_val in (("rfsic", rfsic), ("yc_align", yc_align),
+                                ("asym_iq", asym_iq), ("cfl", cfl), ("b5_wiener", b5_wiener)):
+            if p2_val is not None and (type(p2_val) is not int or p2_val not in PHASE2_MODES):
+                raise ValueError(f"Unknown {p2_name} mode")
         if osd is not None and type(osd) is not bool:
             raise ValueError("Unknown OSD mode")
         with self.lock:
@@ -175,6 +195,11 @@ class Settings:
             ire0 = self.ire0 if ire0 is None else ire0
             rf_eq = self.rf_eq if rf_eq is None else rf_eq
             fm_wb = self.fm_wb if fm_wb is None else fm_wb
+            rfsic = self.rfsic if rfsic is None else rfsic
+            yc_align = self.yc_align if yc_align is None else yc_align
+            asym_iq = self.asym_iq if asym_iq is None else asym_iq
+            cfl = self.cfl if cfl is None else cfl
+            b5_wiener = self.b5_wiener if b5_wiener is None else b5_wiener
             osd = self.osd if osd is None else osd
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_name(self.path.name + ".tmp")
@@ -184,7 +209,9 @@ class Settings:
                                    analog_resampler=analog_resampler, ac3_output=ac3_output,
                                    dts_output=dts_output, analog_cx=analog_cx,
                                    dnr_y=dnr_y, dnr_c=dnr_c, dehalo=dehalo, cti=cti,
-                                   rf_mtf=rf_mtf, ire0=ire0, rf_eq=rf_eq, fm_wb=fm_wb, osd=osd), f)
+                                   rf_mtf=rf_mtf, ire0=ire0, rf_eq=rf_eq, fm_wb=fm_wb,
+                                   rfsic=rfsic, yc_align=yc_align, asym_iq=asym_iq,
+                                   cfl=cfl, b5_wiener=b5_wiener, osd=osd), f)
                     f.write("\n")
                     f.flush()
                     os.fsync(f.fileno())
@@ -205,6 +232,11 @@ class Settings:
             self.ire0 = ire0
             self.rf_eq = rf_eq
             self.fm_wb = fm_wb
+            self.rfsic = rfsic
+            self.yc_align = yc_align
+            self.asym_iq = asym_iq
+            self.cfl = cfl
+            self.b5_wiener = b5_wiener
             self.osd = osd
 
     def status(self):
@@ -310,6 +342,13 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <div class="setting" id="fm-wb-setting" hidden><label for="dnr-fm-wb">Post-FM luma bandwidth</label>
 <select id="dnr-fm-wb" disabled><option value="0">Standard (4.6 MHz)</option><option value="1">Wideband (5.4 MHz · 430 TVL)</option></select>
 <p id="fm-wb-status" class="feedback" role="status"></p></div>
+<div class="setting" id="phase2-setting" hidden><label>Advanced PQ (v2.0)</label>
+<label class="check"><input type="checkbox" id="p2-rfsic" disabled>RF audio-IM canceller (A5a2)</label>
+<label class="check"><input type="checkbox" id="p2-yc-align" disabled>Auto Y/C sub-pixel align (B4a)</label>
+<label class="check"><input type="checkbox" id="p2-asym-iq" disabled>Wide-I / Narrow-Q chroma (B4b)</label>
+<label class="check"><input type="checkbox" id="p2-cfl" disabled>Chroma-from-Luma edge SR (B4c)</label>
+<label class="check"><input type="checkbox" id="p2-b5-wiener" disabled>f²-Wiener luma NR (B5)</label>
+<p id="phase2-status" class="feedback" role="status"></p></div>
 <div class="setting"><label for="dnr-ire0">Black level (NTSC setup)</label>
 <select id="dnr-ire0" disabled><option value="0">7.5 IRE (US NTSC, Default)</option><option value="1">0 IRE (Japan NTSC-J)</option></select></div>
 <p id="dnr-status" class="feedback" role="status"></p></section>
@@ -513,6 +552,42 @@ el('dnr-fm-wb').addEventListener('change',async()=>{
   }catch(e){el('fm-wb-status').textContent='Could not apply FM bandwidth setting.';}
   finally{fmWbRevision++;fmWbBusy=false;sel.disabled=!token;}
 });
+let p2Busy=false, p2Revision=0;
+const p2Ids=['p2-rfsic','p2-yc-align','p2-asym-iq','p2-cfl','p2-b5-wiener'];
+function showPhase2(state){
+  el('phase2-setting').hidden=!state;
+  for(const id of p2Ids)el(id).disabled=!state||!token||p2Busy;
+  if(!state)return;
+  el('p2-rfsic').checked=Boolean(state.rfsic);
+  el('p2-yc-align').checked=Boolean(state.yc_align);
+  el('p2-asym-iq').checked=Boolean(state.asym_iq);
+  el('p2-cfl').checked=Boolean(state.cfl);
+  el('p2-b5-wiener').checked=Boolean(state.b5_wiener);
+  const ycSign=state.yc_shift_px>=0?'+':'';
+  const ycStr=`Y/C ${ycSign}${state.yc_shift_px.toFixed(2)} px${state.yc_locked?' (locked)':''}`;
+  const b5Str=`B5 floor ${state.b5_noise_ire.toFixed(2)} IRE (s=${state.b5_slope})`;
+  const carr=(state.carr_l_ok?'L':'')+(state.carr_l_ok&&state.carr_r_ok?'+':'')+(state.carr_r_ok?'R':'');
+  const sicStr=state.rfsic?(state.lms_locked?`RF-SIC locked (${carr||'—'})`:state.rfsic_active?`RF-SIC training (${carr||'—'})`:'RF-SIC waiting'):'RF-SIC off';
+  el('phase2-status').textContent=`${ycStr} · ${b5Str} · ${sicStr}`;
+}
+async function applyPhase2(){
+  p2Revision++;p2Busy=true;for(const id of p2Ids)el(id).disabled=true;
+  try{
+    const r=await fetch('/api/video-phase2',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({
+        rfsic:el('p2-rfsic').checked?1:0,
+        yc_align:el('p2-yc-align').checked?1:0,
+        asym_iq:el('p2-asym-iq').checked?1:0,
+        cfl:el('p2-cfl').checked?1:0,
+        b5_wiener:el('p2-b5-wiener').checked?1:0
+      })});
+    if(!r.ok)throw Error();
+    showPhase2(await r.json());
+  }catch(e){el('phase2-status').textContent='Could not apply v2.0 PQ settings.';}
+  finally{p2Revision++;p2Busy=false;for(const id of p2Ids)el(id).disabled=!token;}
+}
+for(const id of p2Ids)el(id).addEventListener('change',applyPhase2);
 let changingRate=false;
 function showVideo(rate){el('video-section').hidden=!rate;if(!rate)return;el('video-rate').disabled=changingRate||!token;
 el('video-rate').value=String(rate.requested);
@@ -682,7 +757,7 @@ el('reset-bwdif').addEventListener('click',async()=>{
   }catch(e){el('notice').textContent='Could not reset BWDIF fallback counter.';}
   finally{deintRevision++;deintBusy=false;btn.disabled=!token;}
 });
-async function refresh(){const request=++refreshVersion,versions=controls.map(c=>c.revision()),revision=correctionRevision,dnrRev=dnrRevision,ctiRev=ctiRevision,rfEqRev=rfEqRevision,fmWbRev=fmWbRevision,ac3Rev=ac3OutRevision,dtsRev=dtsOutRevision,cxRev=cxRevision,deintRev=deintRevision,osdRev=osdRevision;try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error();
+async function refresh(){const request=++refreshVersion,versions=controls.map(c=>c.revision()),revision=correctionRevision,dnrRev=dnrRevision,ctiRev=ctiRevision,rfEqRev=rfEqRevision,fmWbRev=fmWbRevision,p2Rev=p2Revision,ac3Rev=ac3OutRevision,dtsRev=dtsOutRevision,cxRev=cxRevision,deintRev=deintRevision,osdRev=osdRevision;try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error();
 const s=await r.json();if(request!==refreshVersion)return;token=s.token;showCpu(s.cpu_percent);
 controls.forEach((c,i)=>c.show(s,versions[i]));
 showAc3Output(s,ac3Rev);
@@ -694,6 +769,7 @@ if(!dnrBusy&&dnrRev===dnrRevision)showDnr(s.video_dnr);
 if(!ctiBusy&&ctiRev===ctiRevision)showCti(s.video_cti);
 if(!rfEqBusy&&rfEqRev===rfEqRevision)showRfEq(s.video_rf_eq);
 if(!fmWbBusy&&fmWbRev===fmWbRevision)showFmWb(s.video_fm_wb);
+if(!p2Busy&&p2Rev===p2Revision)showPhase2(s.video_phase2);
 if(!deintBusy&&deintRev===deintRevision)showDeint(s.video_deint);
 if(!osdBusy&&osdRev===osdRevision)showOsd(s.video_osd);
 if(!sourceDirty)el('preference').value=s.preference;
@@ -703,8 +779,8 @@ el('selected').textContent=s.selected?(s.selected==='digital'?'Digital':s.select
 el('vbi').textContent=s.vbi?s.vbi.summary:'Unavailable';
 el('state').textContent=s.state;for(const k of ['analog','digital','ac3','dts'])el(k).textContent=(s.sources[k]&&s.sources[k].reason)||'Unknown';
 el('notice').textContent=s.switching_available?s.message:'Playback status is unavailable. Audio preferences can still be saved.';}catch(e){if(request!==refreshVersion)return;token=null;showCpu({});
-for(const id of ['preference','save','ac3-output','dts-output','analog-cx','resampler','analog-resampler','ethadc-save','video-rate','rf-correction','dnr-y','dnr-c','dnr-cti','dnr-dehalo','dnr-rf-mtf','dnr-rf-eq','dnr-fm-wb','dnr-ire0','reset-bwdif','video-osd'])el(id).disabled=true;
-for(const id of ['ac3-output-status','dts-output-status','analog-cx-status','resampler-status','analog-resampler-status','video-status','ethadc-status','correction-status','dnr-status','cti-status','rf-eq-status','fm-wb-status','osd-status'])el(id).textContent='Status unavailable.';
+for(const id of ['preference','save','ac3-output','dts-output','analog-cx','resampler','analog-resampler','ethadc-save','video-rate','rf-correction','dnr-y','dnr-c','dnr-cti','dnr-dehalo','dnr-rf-mtf','dnr-rf-eq','dnr-fm-wb','p2-rfsic','p2-yc-align','p2-asym-iq','p2-cfl','p2-b5-wiener','dnr-ire0','reset-bwdif','video-osd'])el(id).disabled=true;
+for(const id of ['ac3-output-status','dts-output-status','analog-cx-status','resampler-status','analog-resampler-status','video-status','ethadc-status','correction-status','dnr-status','cti-status','rf-eq-status','fm-wb-status','phase2-status','osd-status'])el(id).textContent='Status unavailable.';
 el('state').textContent='Disconnected';el('rf-source').textContent='Unknown';el('selected').textContent='Unknown';el('vbi').textContent='Unknown';el('deint').textContent='Unknown';el('bwdif-fallbacks').textContent='—';for(const k of ['analog','digital','ac3','dts'])el(k).textContent='Unknown';
 el('notice').textContent='Cannot reach the device. Status is unavailable.';}}
 el('preference').addEventListener('change',()=>{sourceDirty=true;el('save').disabled=!token;el('source-feedback').textContent='Unsaved change.';});
@@ -806,6 +882,7 @@ class Server(ThreadingHTTPServer):
                  video_cti_path=Path('/sys/class/misc/endgame-audio-return/device/video_cti'),
                  video_rf_eq_path=Path('/sys/class/misc/endgame-audio-return/device/video_rf_eq'),
                  video_fm_wb_path=Path('/sys/class/misc/endgame-audio-return/device/video_fm_wb'),
+                 video_phase2_path=Path('/sys/class/misc/endgame-audio-return/device/video_phase2'),
                  audio_mode_path=Path('/sys/class/misc/endgame-audio-return/device/audio_mode'),
                  vbi_path=Path('/sys/class/misc/endgame-audio-return/device/vbi'),
                  video_deint_path=Path('/sys/class/misc/endgame-audio-return/device/video_deint'),
@@ -831,6 +908,9 @@ class Server(ThreadingHTTPServer):
         self._rf_eq_thread = None
         self.video_fm_wb_path = video_fm_wb_path
         self.video_fm_wb_lock = threading.Lock()
+        self.video_phase2_path = video_phase2_path
+        self.video_phase2_lock = threading.Lock()
+        self._p2_last_slope = 4
         self.audio_mode_path = audio_mode_path
         self.vbi_path = vbi_path
         self.video_deint_path = video_deint_path
@@ -848,6 +928,7 @@ class Server(ThreadingHTTPServer):
         self.restore_video_cti()
         self.restore_video_fm_wb()
         self.restore_video_rf_eq()
+        self.restore_video_phase2()
         self.restore_video_osd()
 
     def current_web_address(self):
@@ -893,11 +974,56 @@ class Server(ThreadingHTTPServer):
 
     def _rf_eq_loop(self):
         while not self._rf_eq_stop.wait(0.5):
-            if self.settings.rf_eq != "auto":
+            want_eq = self.settings.rf_eq == "auto"
+            want_b5 = self.settings.b5_wiener == 1
+            if not want_eq and not want_b5:
                 continue
+            tel = None
             with self.video_rf_eq_lock:
                 if self.settings.rf_eq == "auto":
-                    self._rf_eq_step_locked()
+                    tel = self._rf_eq_step_locked()
+                elif want_b5:
+                    try:
+                        tel = parse_video_rf_eq_sysfs(self.video_rf_eq_path.read_text())
+                    except (OSError, ValueError):
+                        tel = None
+            if want_b5 and tel is not None and tel.valid:
+                want_slope = rho_db_to_b5_slope(tel.rho_db)
+                with self.video_phase2_lock:
+                    if self.settings.b5_wiener == 1 and want_slope != self._p2_last_slope:
+                        if self.phase2_state(self.video_phase2_path) is not None:
+                            try:
+                                self.video_phase2_path.write_text(
+                                    f"{self.settings.rfsic} {self.settings.yc_align} "
+                                    f"{self.settings.asym_iq} {self.settings.cfl} "
+                                    f"{self.settings.b5_wiener} {want_slope}\n"
+                                )
+                                self._p2_last_slope = want_slope
+                            except OSError:
+                                pass
+
+    def restore_video_phase2(self):
+        with self.video_phase2_lock:
+            state = self.phase2_state(self.video_phase2_path)
+            if state is None:
+                return
+            self._p2_last_slope = state["b5_slope"]
+            if self.settings.b5_wiener == 1:
+                self.ensure_rf_eq_thread()
+            if (state["rfsic"] == self.settings.rfsic and
+                    state["yc_align"] == self.settings.yc_align and
+                    state["asym_iq"] == self.settings.asym_iq and
+                    state["cfl"] == self.settings.cfl and
+                    state["b5_wiener"] == self.settings.b5_wiener):
+                return
+            try:
+                self.video_phase2_path.write_text(
+                    f"{self.settings.rfsic} {self.settings.yc_align} "
+                    f"{self.settings.asym_iq} {self.settings.cfl} "
+                    f"{self.settings.b5_wiener} {self._p2_last_slope}\n"
+                )
+            except OSError:
+                pass
 
     def restore_video_rf_eq(self):
         with self.video_rf_eq_lock:
@@ -1014,6 +1140,9 @@ class Server(ThreadingHTTPServer):
     def video_fm_wb(self):
         return self.switch_state(self.video_fm_wb_path)
 
+    def video_phase2(self):
+        return self.phase2_state(self.video_phase2_path)
+
     def video_rf_eq(self):
         with self.video_rf_eq_lock:
             try:
@@ -1100,6 +1229,31 @@ class Server(ThreadingHTTPServer):
                             dehalo_requested=dh_req, dehalo_applied=dh_app,
                             rf_mtf_requested=mtf_req, rf_mtf_applied=mtf_app,
                             ire0_requested=ire0_req, ire0_applied=ire0_app)
+        except (OSError, ValueError):
+            pass
+        return None
+
+    @staticmethod
+    def phase2_state(path):
+        try:
+            parts = list(map(int, path.read_text().split()))
+            if (len(parts) == 14 and all(v in (0, 1) for v in parts[:5]) and
+                    0 <= parts[5] <= 15 and parts[6] in (0, 1) and
+                    -32 <= parts[7] <= 31 and 0 <= parts[8] <= 255 and
+                    parts[9] in (0, 1) and parts[10] in (0, 1) and
+                    0 <= parts[11] <= 3 and 0 <= parts[12] <= 1023 and 0 <= parts[13] <= 1023):
+                (rfsic, yc_align, asym_iq, cfl, b5_wiener, b5_slope, yc_locked,
+                 yc_shift_q3, b5_sig_h0_q6, rfsic_active, lms_locked, carr_ok,
+                 wl_mag10, wr_mag10) = parts
+                return dict(
+                    rfsic=rfsic, yc_align=yc_align, asym_iq=asym_iq, cfl=cfl,
+                    b5_wiener=b5_wiener, b5_slope=b5_slope,
+                    yc_locked=bool(yc_locked), yc_shift_px=round(yc_shift_q3 / 8.0, 3),
+                    b5_noise_ire=round(b5_sig_h0_q6 / 64.0, 2),
+                    rfsic_active=bool(rfsic_active), lms_locked=bool(lms_locked),
+                    carr_l_ok=bool((carr_ok >> 1) & 1), carr_r_ok=bool(carr_ok & 1),
+                    wl_mag_ire=round(wl_mag10 / 64.0, 2), wr_mag_ire=round(wr_mag10 / 64.0, 2),
+                )
         except (OSError, ValueError):
             pass
         return None
@@ -1202,6 +1356,7 @@ class Handler(BaseHTTPRequestHandler):
                                         video_cti=self.server.video_cti(),
                                         video_rf_eq=self.server.video_rf_eq(),
                                         video_fm_wb=self.server.video_fm_wb(),
+                                        video_phase2=self.server.video_phase2(),
                                         audio_mode=self.server.audio_mode(),
                                         vbi=self.server.vbi(),
                                         video_deint=self.server.video_deint(),
@@ -1240,7 +1395,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.valid_host():
             return self.reply(403, {"error": "Use the device address"})
-        if self.path not in ("/api/preference", "/api/resampler", "/api/ac3-output", "/api/dts-output", "/api/analog-cx", '/api/rf/capture', '/api/rf/discard', '/api/video-rate', '/api/rf-correction', '/api/video-dnr', '/api/video-cti', '/api/video-rf-eq', '/api/video-fm-wb', '/api/video-deint/reset', '/api/video-osd', '/api/ethadc'):
+        if self.path not in ("/api/preference", "/api/resampler", "/api/ac3-output", "/api/dts-output", "/api/analog-cx", '/api/rf/capture', '/api/rf/discard', '/api/video-rate', '/api/rf-correction', '/api/video-dnr', '/api/video-cti', '/api/video-rf-eq', '/api/video-fm-wb', '/api/video-phase2', '/api/video-deint/reset', '/api/video-osd', '/api/ethadc'):
             return self.reply(404, {"error": "Not found"})
         if not secrets.compare_digest(self.headers.get("X-Endgame-Token", ""), self.server.token):
             return self.reply(403, {"error": "Reload this device page"})
@@ -1394,6 +1549,52 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.settings.save(fm_wb=wb_m)
                 except OSError:
                     return self.reply(503, {'error': 'Could not persist FM bandwidth setting'})
+                return self.reply(200, state)
+            if self.path == '/api/video-phase2':
+                flag_keys = ('rfsic', 'yc_align', 'asym_iq', 'cfl', 'b5_wiener')
+                allowed_keys = set(flag_keys) | {'b5_slope'}
+                if (not isinstance(data, dict) or not data or not set(data).issubset(allowed_keys) or
+                        any(k in data and (type(data[k]) is not int or data[k] not in PHASE2_MODES) for k in flag_keys) or
+                        ('b5_slope' in data and (type(data['b5_slope']) is not int or not 0 <= data['b5_slope'] <= 15))):
+                    return self.reply(400, {'error': 'Expected Phase 2 flag(s) 0..1 and/or b5_slope 0..15'})
+                path = self.server.video_phase2_path
+                with self.server.video_phase2_lock:
+                    cur = self.server.phase2_state(path)
+                    if cur is None:
+                        return self.reply(409, {'error': 'Phase 2 PQ controls are unavailable'})
+                    rfsic = data.get('rfsic', self.server.settings.rfsic)
+                    yc_align = data.get('yc_align', self.server.settings.yc_align)
+                    asym_iq = data.get('asym_iq', self.server.settings.asym_iq)
+                    cfl = data.get('cfl', self.server.settings.cfl)
+                    b5_wiener = data.get('b5_wiener', self.server.settings.b5_wiener)
+                    if 'b5_slope' in data:
+                        slope = data['b5_slope']
+                    else:
+                        slope = self.server._p2_last_slope
+                        if b5_wiener == 1:
+                            try:
+                                tel = parse_video_rf_eq_sysfs(self.server.video_rf_eq_path.read_text())
+                                if tel.valid:
+                                    slope = rho_db_to_b5_slope(tel.rho_db)
+                            except (OSError, ValueError):
+                                pass
+                    try:
+                        path.write_text(f"{rfsic} {yc_align} {asym_iq} {cfl} {b5_wiener} {slope}\n")
+                    except OSError:
+                        return self.reply(503, {'error': 'Phase 2 PQ write failed'})
+                    state = self.server.phase2_state(path)
+                    if (state is None or state['rfsic'] != rfsic or state['yc_align'] != yc_align or
+                            state['asym_iq'] != asym_iq or state['cfl'] != cfl or
+                            state['b5_wiener'] != b5_wiener or state['b5_slope'] != slope):
+                        return self.reply(503, {'error': 'Phase 2 PQ readback failed'})
+                    self.server._p2_last_slope = slope
+                try:
+                    self.server.settings.save(rfsic=rfsic, yc_align=yc_align, asym_iq=asym_iq,
+                                              cfl=cfl, b5_wiener=b5_wiener)
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist Phase 2 PQ settings'})
+                if b5_wiener == 1:
+                    self.server.ensure_rf_eq_thread()
                 return self.reply(200, state)
             if self.path == '/api/rf-correction':
                 if not isinstance(data, dict) or set(data) != {'enabled'} or type(data['enabled']) is not bool:

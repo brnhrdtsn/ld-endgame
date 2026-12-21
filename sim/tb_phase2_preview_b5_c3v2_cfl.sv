@@ -1,0 +1,397 @@
+`timescale 1ns/1ps
+// Self-checking testbench for Phase 2 Preview Algorithms inside ntsc_yiq_dnr_preview:
+//  1) C3v2: 17-tap (x-8..x+8) Symmetric Bright+Dark Plateau-Verified De-Halo:
+//     - Crushes BOTH bright overshoot (+15 IRE) AND dark undershoot (-12 IRE) monotonically Off->Low->Med->High
+//     - Exact 0-LSB untouched on 2-px bright Crosshatch line, 2-px dark line, and 4-px Multiburst!
+//  2) B4c: Matched-LPF 13-tap CfL Chroma Super-Resolution:
+//     - Sharpens band-limited chroma transition along sharp luma edge with 0-LSB overshoot/ringing
+//     - Exact 0-LSB false color on sharp high-contrast B&W edges (R==G==B!)
+//  3) B5: RF-Envelope-Driven Heteroscedastic f^2-Subband Wiener:
+//     - Autonomously tracks back-porch HF noise floor (b5_sig_h0 telemetry)
+//     - Suppresses bright-wall HF FM noise >=50% (stronger with higher b5_slope)
+//     - Preserves 0.7 MHz low-band texture AND high-contrast 4-px Multiburst cleanly!
+//  4) Combined C3v2 + B4c CfL + B5 Wiener under random out_ready backpressure!
+module tb_phase2_preview_b5_c3v2_cfl;
+ logic clk = 1'b0, fast_clk = 1'b0;
+ always begin
+  #2.083 fast_clk = ~fast_clk;
+  #2.083 fast_clk = ~fast_clk;
+  #2.084 fast_clk = ~fast_clk; clk = ~clk;
+ end // 80 MHz / 240 MHz 1:3 phase-aligned
+
+ logic reset = 1'b1;
+ logic [1:0] y_mode = 2'd0, c_mode = 2'd0, dh_mode = 2'd0, cti_mode = 2'd0;
+ logic cfl_en = 1'b0, b5_en = 1'b0;
+ logic [3:0] b5_slope = 4'd4;
+ wire [1:0] y_app, c_app, dh_app, cti_app;
+ wire ire0_app;
+ wire [7:0] b5_sig_h0;
+
+ logic in_valid = 1'b0;
+ wire in_ready;
+ logic signed [26:0] in_y_iq = 27'sd0, in_i_iq = 27'sd0, in_q_iq = 27'sd0;
+ logic [63:0] in_field_start = 64'd1, in_line_index = 64'd0;
+ logic [8:0] in_slot = 9'd253;
+ logic [9:0] in_pixel = 10'd0;
+
+ wire out_valid, out_good, out_colour_good, out_parity, line_rejected, drain_idle;
+ logic out_ready = 1'b1;
+ wire [23:0] out_rgb;
+ wire [29:0] out_ycbcr10;
+ wire [9:0] out_x;
+ wire [8:0] out_y;
+
+ ntsc_yiq_dnr_preview #(.USE_LINE_SETUP(0), .OUTPUT_YCBCR10(0)) dut (
+  .clk, .fast_clk, .reset, .setup_75(1'b1),
+  .dnr_y_mode(y_mode), .dnr_c_mode(c_mode), .dehalo_mode(dh_mode), .cti_mode(cti_mode),
+  .cfl_en(cfl_en), .b5_wiener_en(b5_en), .b5_slope(b5_slope),
+  .dnr_y_applied(y_app), .dnr_c_applied(c_app), .dehalo_applied(dh_app), .cti_applied(cti_app),
+  .ire0_applied(ire0_app), .b5_sig_h0(b5_sig_h0),
+  .in_valid, .in_ready,
+  .in_y_iq, .in_i_iq, .in_q_iq,
+  .in_luma_good(1'b1), .in_good(1'b1), .in_field_known(1'b1), .in_parity(1'b0),
+  .in_field_start, .in_line_index, .in_slot, .in_pixel,
+  .out_valid, .out_ready,
+  .out_rgb, .out_ycbcr10, .out_good, .out_colour_good, .out_parity,
+  .out_field_start(), .out_line_index(), .out_x, .out_y,
+  .line_rejected, .drain_idle
+ );
+
+ localparam int NROWS = 8;
+ int img_y [0:NROWS-1][0:796]; // Q4 (1 IRE = 16)
+ int img_i [0:NROWS-1][0:796];
+ int img_q [0:NROWS-1][0:796];
+ logic [23:0] got_rgb [0:NROWS-1][0:799];
+ logic signed [11:0] got_s6_i [0:NROWS-1][0:799];
+ logic signed [11:0] got_s6_q [0:NROWS-1][0:799];
+ int got_cnt;
+
+ always_ff @(posedge clk) begin
+  if (reset) begin
+   got_cnt <= 0;
+  end else if (out_valid && out_ready && out_x < 10'd800) begin
+   int r;
+   r = (out_y >> 1) - (253 - 21);
+   if (r >= 0 && r < NROWS) begin
+    got_rgb[r][out_x] <= out_rgb;
+    got_cnt <= got_cnt + 1;
+   end
+  end
+ end
+
+ always_ff @(posedge fast_clk) begin
+  if (!reset && dut.pipe_en_f && dut.s6_v && dut.s6_step == 3'd0 && dut.out_x_cnt < 10'd800) begin
+   int r;
+   r = int'(dut.f_slot) - 253;
+   if (r >= 0 && r < NROWS) begin
+    got_s6_i[r][dut.out_x_cnt] <= dut.s6_i;
+    got_s6_q[r][dut.out_x_cnt] <= dut.s6_q;
+   end
+  end
+ end
+
+ task automatic run_field(
+  input logic [63:0] fid,
+  input logic [1:0] ym, input logic [1:0] cm, input logic [1:0] dhm, input logic [1:0] ctim,
+  input logic cfl, input logic b5, input logic [3:0] slp, input bit do_rst, input bit rand_bp
+ );
+  if (do_rst) begin
+   @(negedge clk);
+   reset = 1'b1; in_valid = 1'b0; out_ready = 1'b1;
+   y_mode = ym; c_mode = cm; dh_mode = dhm; cti_mode = ctim;
+   cfl_en = cfl; b5_en = b5; b5_slope = slp;
+   repeat (4) @(posedge clk);
+   @(negedge clk); reset = 1'b0;
+   repeat (4) @(posedge clk);
+  end else begin
+   @(negedge clk);
+   y_mode = ym; c_mode = cm; dh_mode = dhm; cti_mode = ctim;
+   cfl_en = cfl; b5_en = b5; b5_slope = slp;
+   got_cnt = 0;
+   repeat (2) @(posedge clk);
+  end
+
+  for (int r = 0; r < NROWS; r++) begin
+   for (int px = 0; px < 910; px++) begin
+    @(negedge clk);
+    in_valid = 1'b1;
+    in_field_start = fid;
+    in_line_index = fid * 10 + r;
+    in_slot = 9'(253 + r); // 253..260 -> flushes cleanly at slot 260
+    in_pixel = 10'(px);
+    if (px >= 113) begin
+     in_y_iq = 27'(img_y[r][px - 113]) <<< 8;
+     in_i_iq = 27'(img_i[r][px - 113]) <<< 8;
+     in_q_iq = 27'(img_q[r][px - 113]) <<< 8;
+    end else begin
+     in_y_iq = 27'sd0; in_i_iq = 27'sd0; in_q_iq = 27'sd0;
+    end
+    do begin
+     if (rand_bp) out_ready = ($urandom % 3 != 0);
+     else out_ready = 1'b1;
+     @(posedge clk);
+    end while (!in_ready);
+   end
+   @(negedge clk); in_valid = 1'b0; out_ready = 1'b1;
+  end
+
+  for (int cyc = 0; cyc < 50000; cyc++) begin
+   if (rand_bp) out_ready = ($urandom % 3 != 0);
+   else out_ready = 1'b1;
+   @(posedge clk);
+   if (drain_idle && got_cnt >= NROWS * 800) break;
+  end
+  out_ready = 1'b1;
+  if (got_cnt != NROWS * 800)
+   $fatal(1, "Timeout fid=%0d: got %0d / %0d pixels", fid, got_cnt, NROWS * 800);
+ endtask
+
+ function automatic real measure_hf_rms(input int r0, input int r1, input int x0, input int x1);
+  real s2;
+  int n;
+  s2 = 0.0; n = 0;
+  for (int r = r0; r <= r1; r++) begin
+   for (int x = x0 + 1; x <= x1 - 1; x++) begin
+    real c, m, d;
+    c = real'(got_rgb[r][x][15:8]);
+    m = 0.25 * real'(got_rgb[r][x - 1][15:8]) + 0.5 * c + 0.25 * real'(got_rgb[r][x + 1][15:8]);
+    d = c - m;
+    s2 += d * d;
+    n++;
+   end
+  end
+  return $sqrt(s2 / real'(n));
+ endfunction
+
+ function automatic real measure_swing(input int r, input int x0, input int x1);
+  int lo, hi;
+  lo = 255; hi = 0;
+  for (int x = x0; x <= x1; x++) begin
+   int g;
+   g = int'(got_rgb[r][x][15:8]);
+   if (g < lo) lo = g;
+   if (g > hi) hi = g;
+  end
+  return real'(hi - lo);
+ endfunction
+
+ int errors = 0;
+ logic [23:0] ref_off [0:799];
+
+ initial begin
+  // =========================================================================
+  // TEST 1: C3v2 Symmetric Bright+Dark Plateau-Verified De-Halo
+  // =========================================================================
+  for (int r = 0; r < NROWS; r++) begin
+   for (int x = 0; x < 797; x++) begin
+    img_i[r][x] = 0; img_q[r][x] = 0;
+    if (x < 140)                    img_y[r][x] = 480;       // 30 IRE dark plateau
+    else if (x == 140)              img_y[r][x] = 352;       // 22 IRE dark pre-edge shoulder
+    else if (x == 141)              img_y[r][x] = 288;       // 18 IRE dark pre-edge halo trough (-12 IRE!)
+    else if (x == 142)              img_y[r][x] = 768;       // 48 IRE rising edge
+    else if (x == 143)              img_y[r][x] = 1440;      // 90 IRE bright post-edge overshoot (+15 IRE, unclipped!)
+    else if (x == 144)              img_y[r][x] = 1344;      // 84 IRE bright shoulder
+    else if (x < 220)               img_y[r][x] = 1200;      // 75 IRE bright plateau
+    else if (x == 220)              img_y[r][x] = 1344;      // 84 IRE bright pre-edge shoulder
+    else if (x == 221)              img_y[r][x] = 1440;      // 90 IRE bright pre-edge overshoot (+15 IRE!)
+    else if (x == 222)              img_y[r][x] = 768;       // 48 IRE falling edge
+    else if (x == 223)              img_y[r][x] = 288;       // 18 IRE dark post-edge trough (-12 IRE!)
+    else if (x == 224)              img_y[r][x] = 352;       // 22 IRE dark shoulder
+    else if (x < 320)               img_y[r][x] = 480;       // 30 IRE dark plateau
+    else if (x >= 350 && x <= 351)  img_y[r][x] = 1520;      // 2-px bright Crosshatch line on 10 IRE!
+    else if (x >= 320 && x < 420)   img_y[r][x] = 160;       // 10 IRE Crosshatch bg
+    else if (x >= 450 && x < 550)   img_y[r][x] = (x & 2) ? 1360 : 240; // 4-px Multiburst
+    else if (x >= 600 && x <= 601)  img_y[r][x] = 160;       // 2-px thin dark line on 70 IRE!
+    else                            img_y[r][x] = 1120;      // 70 IRE bg
+   end
+  end
+
+  begin
+   int d1_off, d1_lo, d1_md, d1_hi;
+   int b1_off, b1_lo, b1_md, b1_hi;
+   int b2_off, b2_hi, d2_off, d2_hi;
+   run_field(64'd100, 2'd0, 2'd0, 2'd0, 2'd0, 1'b0, 1'b0, 4'd4, 1'b1, 1'b0);
+   for (int x = 0; x < 800; x++) ref_off[x] = got_rgb[4][x];
+   d1_off = got_rgb[4][141][15:8]; b1_off = got_rgb[4][143][15:8];
+   b2_off = got_rgb[4][221][15:8]; d2_off = got_rgb[4][223][15:8];
+
+   run_field(64'd101, 2'd0, 2'd0, 2'd1, 2'd0, 1'b0, 1'b0, 4'd4, 1'b1, 1'b0);
+   d1_lo = got_rgb[4][141][15:8]; b1_lo = got_rgb[4][143][15:8];
+
+   run_field(64'd102, 2'd0, 2'd0, 2'd2, 2'd0, 1'b0, 1'b0, 4'd4, 1'b1, 1'b0);
+   d1_md = got_rgb[4][141][15:8]; b1_md = got_rgb[4][143][15:8];
+
+   run_field(64'd103, 2'd0, 2'd0, 2'd3, 2'd0, 1'b0, 1'b0, 4'd4, 1'b1, 1'b0);
+   d1_hi = got_rgb[4][141][15:8]; b1_hi = got_rgb[4][143][15:8];
+   b2_hi = got_rgb[4][221][15:8]; d2_hi = got_rgb[4][223][15:8];
+
+   if (!(d1_off < d1_lo && d1_lo < d1_md && d1_md < d1_hi && (d1_hi - d1_off) >= 20)) begin
+    $display("FAIL 1A C3v2 dark pre-edge halo lift not monotonic: off=%0d lo=%0d md=%0d hi=%0d", d1_off, d1_lo, d1_md, d1_hi);
+    errors++;
+   end else if (!(b1_off > b1_lo && b1_lo > b1_md && b1_md > b1_hi && (b1_off - b1_hi) >= 25)) begin
+    $display("FAIL 1B C3v2 bright post-edge overshoot cut not monotonic: off=%0d lo=%0d md=%0d hi=%0d", b1_off, b1_lo, b1_md, b1_hi);
+    errors++;
+   end else if (!((b2_off - b2_hi) >= 25 && (d2_hi - d2_off) >= 20)) begin
+    $display("FAIL 1C C3v2 falling-edge symmetric halo crush failed: b2 %0d->%0d, d2 %0d->%0d", b2_off, b2_hi, d2_off, d2_hi);
+    errors++;
+   end else begin
+    $display("PASS 1A/B/C C3v2 symmetric bright+dark De-Halo: darkL %0d->%0d->%0d->%0d, brightL %0d->%0d->%0d->%0d, brightR %0d->%0d, darkR %0d->%0d",
+             d1_off, d1_lo, d1_md, d1_hi, b1_off, b1_lo, b1_md, b1_hi, b2_off, b2_hi, d2_off, d2_hi);
+   end
+
+   // Crosshatch 2-px bright line (340..362), Multiburst (470..530), 2-px dark line (590..612) MUST be 0-LSB untouched!
+   for (int x = 340; x <= 362; x++) if (got_rgb[4][x] !== ref_off[x]) begin
+    $display("FAIL 1D C3v2 touched Crosshatch at x=%0d: got=%06x ref=%06x", x, got_rgb[4][x], ref_off[x]); errors++; break;
+   end
+   for (int x = 470; x <= 530; x++) if (got_rgb[4][x] !== ref_off[x]) begin
+    $display("FAIL 1E C3v2 touched Multiburst at x=%0d: got=%06x ref=%06x", x, got_rgb[4][x], ref_off[x]); errors++; break;
+   end
+   for (int x = 590; x <= 612; x++) if (got_rgb[4][x] !== ref_off[x]) begin
+    $display("FAIL 1F C3v2 touched 2-px dark line at x=%0d: got=%06x ref=%06x", x, got_rgb[4][x], ref_off[x]); errors++; break;
+   end
+   $display("PASS 1D/E/F C3v2 Crosshatch, Multiburst & thin dark line: exact 0-LSB untouched at High!");
+  end
+
+  // =========================================================================
+  // TEST 2: B4c Matched-LPF CfL Chroma Super-Resolution + B&W Neutrality Gate
+  // =========================================================================
+  for (int r = 0; r < NROWS; r++) begin
+   for (int x = 0; x < 797; x++) begin
+    if (x < 400) begin
+     // Sharp luma step at x=200 (20 -> 80 IRE) with soft 9-px blurred chroma ramp (x=196..204)
+     img_y[r][x] = (x < 200) ? 320 : 1280;
+     if (x <= 195)      begin img_i[r][x] = -480; img_q[r][x] = -240; end
+     else if (x >= 205) begin img_i[r][x] =  480; img_q[r][x] =  240; end
+     else begin
+      img_i[r][x] = -480 + ((x - 195) * 96);
+      img_q[r][x] = -240 + ((x - 195) * 48);
+     end
+    end else begin
+     // Sharp high-contrast pure B&W bars (x=400..796, I=Q=0 -> MUST have exact 0-LSB false color!)
+     img_y[r][x] = ((x / 20) & 1) ? 1440 : 240;
+     img_i[r][x] = 0;
+     img_q[r][x] = 0;
+    end
+   end
+  end
+
+  begin
+   int step_off, step_cfl, bw_errs, ov_errs;
+   int r_lo_off, r_hi_off;
+   run_field(64'd200, 2'd0, 2'd0, 2'd0, 2'd0, 1'b0, 1'b0, 4'd4, 1'b1, 1'b0);
+   for (int x = 0; x < 800; x++) ref_off[x] = got_rgb[4][x];
+   // Chroma edge sharpness across x=199 -> x=200 measured via (R - B) jump!
+   step_off = (int'(ref_off[200][23:16]) - int'(ref_off[200][7:0]))
+            - (int'(ref_off[199][23:16]) - int'(ref_off[199][7:0]));
+   r_lo_off = int'(ref_off[180][23:16]) - int'(ref_off[180][7:0]);
+   r_hi_off = int'(ref_off[220][23:16]) - int'(ref_off[220][7:0]);
+
+   run_field(64'd201, 2'd0, 2'd0, 2'd0, 2'd0, 1'b1, 1'b0, 4'd4, 1'b1, 1'b0);
+   step_cfl = (int'(got_rgb[4][200][23:16]) - int'(got_rgb[4][200][7:0]))
+            - (int'(got_rgb[4][199][23:16]) - int'(got_rgb[4][199][7:0]));
+
+   // Check exact 0-LSB YIQ overshoot beyond local [I_min, I_max]=[-480,+480] and [Q_min, Q_max]=[-240,+240]!
+   ov_errs = 0;
+   for (int x = 190; x <= 210; x++) begin
+    if (got_s6_i[4][x] < -12'sd480 || got_s6_i[4][x] > 12'sd480 ||
+        got_s6_q[4][x] < -12'sd240 || got_s6_q[4][x] > 12'sd240) ov_errs++;
+   end
+
+   // Check exact 0-LSB B&W false color on x=420..760
+   bw_errs = 0;
+   for (int x = 420; x <= 760; x++) begin
+    if (got_rgb[4][x] !== ref_off[x]) bw_errs++;
+   end
+
+   if (step_cfl < step_off * 2) begin
+    $display("FAIL 2A B4c CfL edge tightening too weak: step_off=%0d -> step_cfl=%0d (exp >= 2x)", step_off, step_cfl);
+    errors++;
+   end else if (ov_errs != 0) begin
+    $display("FAIL 2B B4c CfL overshoot detected (%0d pixels)", ov_errs);
+    errors++;
+   end else if (bw_errs != 0) begin
+    $display("FAIL 2C B4c CfL leaked false color onto B&W region (%0d mismatches)", bw_errs);
+    errors++;
+   end else begin
+    $display("PASS 2 B4c CfL Chroma-SR: edge (R-B) jump %0d -> %0d (%.1fx sharper!), 0 overshoot, 0-LSB B&W false color!",
+             step_off, step_cfl, real'(step_cfl) / real'(step_off));
+   end
+  end
+
+  // =========================================================================
+  // TEST 3: B5 RF-Envelope-Driven Heteroscedastic f^2-Subband Wiener
+  // =========================================================================
+  for (int r = 0; r < NROWS; r++) begin
+   for (int x = 0; x < 797; x++) begin
+    int n_bp, n_hf, s_bp;
+    // Uncorrelated pseudo-random HF back-porch noise (sigma ~ 1.4 IRE -> 90 Q6)
+    s_bp = (((r * 131 + x * 97 + (r * x * 17)) ^ ((r << 5) + (x << 2))) & 63) - 32; // uniform [-2.0..+2.0 IRE], sigma=1.15 IRE
+    n_bp = s_bp;
+    // Strong alternating HF FM noise on bright wall (+/- 2.2..3.5 IRE)
+    n_hf = (((x ^ r) & 1) ? 1 : -1) * (32 + (((x * 19 + r * 37) & 31)));
+    img_i[r][x] = 0; img_q[r][x] = 0;
+    if (x < 35) begin
+     // Back porch (wr_addr 0..34 = in_pixel 113..147, tracked at wr_addr 8..22!)
+     img_y[r][x] = n_bp;
+    end else if (x < 240) begin
+     // Bright noisy flat wall (Y = 85 IRE + strong HF FM noise)
+     img_y[r][x] = 1360 + n_hf;
+    end else if (x < 440) begin
+     // Low-band smooth 0.7 MHz texture wave (period 20 px, +/-10 IRE, zero HF noise)
+     img_y[r][x] = 800 + $rtoi($floor(160.0 * $sin(6.2831853 * real'(x) / 20.0) + 0.5));
+    end else if (x < 640) begin
+     // 4-px high-contrast Multiburst (50 +/- 30 IRE)
+     img_y[r][x] = (x & 2) ? 1280 : 320;
+    end else begin
+     // Dark noisy flat wall (Y = 15 IRE + milder HF noise)
+     img_y[r][x] = 240 + (n_bp);
+    end
+   end
+  end
+
+  begin
+   real hf_off, hf_s0, hf_s7, lo_off, lo_b5, mb_off, mb_b5;
+   logic [7:0] sig_meas;
+   // Field 1: warm up back-porch tracker (needs 1 field to lock sig_h0_q6!) + capture baseline Off
+   run_field(64'd300, 2'd0, 2'd0, 2'd0, 2'd0, 1'b0, 1'b0, 4'd4, 1'b1, 1'b0);
+   sig_meas = b5_sig_h0;
+   hf_off = measure_hf_rms(2, 5, 50, 220);
+   lo_off = measure_swing(4, 260, 420);
+   mb_off = measure_swing(4, 460, 620);
+
+   // Field 2 (no reset so locked b5_sig_h0 persists!): B5 Wiener Med with slope=0
+   run_field(64'd301, 2'd2, 2'd0, 2'd0, 2'd0, 1'b0, 1'b1, 4'd0, 1'b0, 1'b0);
+   hf_s0 = measure_hf_rms(2, 5, 50, 220);
+
+   // Field 3 (no reset): B5 Wiener Med with slope=7 (strong bright-luma heteroscedastic scaling!)
+   run_field(64'd302, 2'd2, 2'd0, 2'd0, 2'd0, 1'b0, 1'b1, 4'd7, 1'b0, 1'b0);
+   hf_s7 = measure_hf_rms(2, 5, 50, 220);
+   lo_b5 = measure_swing(4, 260, 420);
+   mb_b5 = measure_swing(4, 460, 620);
+
+   if (sig_meas < 8'd45 || sig_meas > 8'd180) begin
+    $display("FAIL 3A B5 back-porch noise tracker out of range: b5_sig_h0=%0d Q6 (%.2f IRE)", sig_meas, real'(sig_meas)/64.0);
+    errors++;
+   end else if (!(hf_s7 < hf_off * 0.45 && hf_s7 < hf_s0)) begin
+    $display("FAIL 3B B5 heteroscedastic bright-wall HF crush failed: off=%.2f slope0=%.2f slope7=%.2f", hf_off, hf_s0, hf_s7);
+    errors++;
+   end else if (lo_b5 < lo_off * 0.96 || mb_b5 < mb_off * 0.96) begin
+    $display("FAIL 3C B5 attenuated low-band or Multiburst: lo %.1f->%.1f, mb %.1f->%.1f", lo_off, lo_b5, mb_off, mb_b5);
+    errors++;
+   end else begin
+    $display("PASS 3 B5 f^2-Wiener: auto sig_h0=%.2f IRE, bright HF RMS %.2f->%.2f (s=0)->%.2f (s=7, -%.0f%%), lo-band %.0f->%.0f, MB %.0f->%.0f!",
+             real'(sig_meas)/64.0, hf_off, hf_s0, hf_s7, (1.0 - hf_s7/hf_off)*100.0, lo_off, lo_b5, mb_off, mb_b5);
+   end
+  end
+
+  // =========================================================================
+  // TEST 4: Combined C3v2 + B4c CfL + B5 Wiener + C-DNR under random backpressure!
+  // =========================================================================
+  run_field(64'd400, 2'd2, 2'd2, 2'd2, 2'd0, 1'b1, 1'b1, 4'd5, 1'b0, 1'b1);
+  $display("PASS 4 Combined C3v2 + B4c CfL + B5 Wiener + C-DNR under random out_ready backpressure (0 drops)");
+
+  if (errors != 0) $fatal(1, "FAILED with %0d errors", errors);
+  $display("PASS ALL PHASE 2 PREVIEW (C3v2 + B4c CfL + B5 f^2-WIENER) CHECKS!");
+  $finish;
+ end
+endmodule

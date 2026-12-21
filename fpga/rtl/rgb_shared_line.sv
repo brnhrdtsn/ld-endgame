@@ -5,6 +5,7 @@
 module rgb_shared_line #(parameter bit SKIP_RGB_MATRIX=0)(input wire fast_clk,
  output wire [7:0] status_observe,
  input logic clk,reset,cancel,setup_75,
+ input logic asym_iq_en = 1'b0,
  input logic in_valid,output logic in_ready,
  input logic signed [25:0] in_y,
  input logic signed [24:0] in_c,
@@ -38,16 +39,29 @@ wire d_filter,filter_step;
  logic [63:0] bank_line_index [0:1], bank_field_start [0:1];
  logic [8:0]  bank_slot [0:1];
 
+ localparam int Y_MEM_W = SKIP_RGB_MATRIX ? 13 : 26;
+ localparam int MEM_W   = Y_MEM_W + 98; // {Y[26|13], C25, index64, phase8, good1}
+
  logic [9:0] cap_pixel,read_pixel,read_pixel_q;
- logic cap_active,burst_good,setup_line,negative,read_valid;
+ logic cap_active,negative,read_valid;
  logic signed [23:0] x,y;
  logic signed [16:0] z;
  logic [3:0] iteration;
  logic signed [17:0] sine,cosine,step_sine,step_cosine;
 
- // 2 ping-pong lines x 1024 slots -> 2048 deep SDP M20K (Quartus prunes unused tag bits -> 5 M20Ks).
- (* ramstyle="M20K, no_rw_check" *) logic [123:0] memory [0:2047];
- logic [123:0] record;
+ // 2 ping-pong lines x 1024 slots -> 2048 deep SDP M20K.
+ // Under SKIP_RGB_MATRIX==1, pre-rounding Y from Q12 (26b) to signed 13b Q4 shrinks
+ // active board width to <=39 bits (4 M20Ks instead of 5) with 0-LSB loss downstream.
+ (* ramstyle="M20K, no_rw_check" *) logic [MEM_W-1:0] memory [0:2047];
+ logic [MEM_W-1:0] record;
+
+ function automatic logic signed [12:0] y_to_q4_13(input logic signed [25:0] v);
+  logic signed [19:0] r;
+  r = (20'($signed(v[25:7])) + 20'sd1) >>> 1;
+  if (r > 20'sd4095)  return 13'sd4095;
+  if (r < -20'sd4096) return -13'sd4096;
+  return r[12:0];
+ endfunction
 
  wire signed [15:0] rd_phase_iq = bank_phase[rd_bank] + 16'sd6007; // +33 deg: sin->Q, cos->I
  wire advance    = !out_valid || out_ready;
@@ -55,7 +69,14 @@ wire d_filter,filter_step;
  wire read_issue = (pstate == P_STREAM) && tick && !reset && !cancel;
  assign in_ready = !bank_full[wr_bank] && !reset && !cancel;
  wire accepted   = in_valid && in_ready;
- assign out_setup = setup_line;
+ wire setup_line = bank_setup[rd_bank];
+ wire burst_good = bank_burst_good[rd_bank];
+ assign out_setup       = setup_line;
+ assign out_line_index  = bank_line_index[rd_bank];
+ assign out_field_start = bank_field_start[rd_bank];
+ assign out_slot        = bank_slot[rd_bank];
+ assign out_field_known = bank_field_known[rd_bank];
+ assign out_parity      = bank_parity[rd_bank];
 
  function automatic logic signed [16:0] angle(input logic [3:0] k);
   case(k)
@@ -79,14 +100,16 @@ wire d_filter,filter_step;
    default:begin step_sine=-cosine;step_cosine=sine;end
   endcase
  end
+ wire [Y_MEM_W-1:0] mem_y_in = SKIP_RGB_MATRIX ? Y_MEM_W'(y_to_q4_13(in_y)) : Y_MEM_W'(in_y);
+ wire signed [25:0] rec_y    = 26'($signed(record[MEM_W-1:98]));
  always_ff @(posedge clk) begin
-  if (accepted) memory[{wr_bank, in_pixel}] <= {in_y,in_c,in_index,in_phase,in_good};
+  if (accepted) memory[{wr_bank, in_pixel}] <= {mem_y_in,in_c,in_index,in_phase,in_good};
   if (read_issue && read_pixel < 10'd910) record <= memory[{rd_bank, read_pixel}];
  end
  rgb_phase_filter_240 #(.SKIP_RGB_MATRIX(SKIP_RGB_MATRIX)) filter(
   .fast_clk,.step(filter_step),.drain_idle(d_filter),.clk,.reset(reset||cancel),.en(advance),.in_strobe(read_valid),
-  .in_good(read_pixel_q>=10'd910 || record[0]),.in_burst_good(burst_good),.setup_75(setup_line),
-  .in_y(read_pixel_q < 10'd910 ? $signed(record[123:98]) : 26'sd0),
+  .in_good(read_pixel_q>=10'd910 || record[0]),.in_burst_good(burst_good),.setup_75(setup_line),.asym_iq_en,
+  .in_y(read_pixel_q < 10'd910 ? rec_y                   : 26'sd0),
   .in_c(read_pixel_q < 10'd910 ? $signed(record[97:73])  : 25'sd0),
   .in_sin(step_sine),.in_cos(step_cosine),.in_index(read_pixel_q < 10'd910 ? record[72:9] : 64'd0),
   .in_phase(read_pixel_q < 10'd910 ? record[8:1] : 8'd0),.in_pixel(read_pixel_q),
@@ -101,10 +124,9 @@ wire d_filter,filter_step;
    for (int b = 0; b < 2; b++) begin
     bank_phase[b] <= 16'sd0; bank_line_index[b] <= 64'd0; bank_field_start[b] <= 64'd0; bank_slot[b] <= 9'd0;
    end
-   cap_pixel <= 10'd0; cap_active <= 1'b0; burst_good <= 1'b0; setup_line <= 1'b0;
+   cap_pixel <= 10'd0; cap_active <= 1'b0;
    x <= 24'sd0; y <= 24'sd0; z <= 17'sd0; iteration <= 4'd0; negative <= 1'b0; sine <= 18'sd0; cosine <= 18'sd0;
    read_pixel <= 10'd0; read_pixel_q <= 10'd0; read_valid <= 1'b0;
-   out_line_index <= 64'd0; out_field_start <= 64'd0; out_slot <= 9'd0; out_field_known <= 1'b0; out_parity <= 1'b0;
   end else begin
    // --- Capture side (writes wr_bank) ---
    if (accepted) begin
@@ -161,13 +183,6 @@ wire d_filter,filter_step;
    case (pstate)
     P_IDLE: begin
      if (bank_full[rd_bank] && bank_have_phase[rd_bank]) begin
-      out_line_index  <= bank_line_index[rd_bank];
-      out_field_start <= bank_field_start[rd_bank];
-      out_slot        <= bank_slot[rd_bank];
-      out_field_known <= bank_field_known[rd_bank];
-      out_parity      <= bank_parity[rd_bank];
-      setup_line      <= bank_setup[rd_bank];
-      burst_good      <= bank_burst_good[rd_bank];
       x               <= 24'sd636751;
       y               <= 24'sd0;
       iteration       <= 4'd0;

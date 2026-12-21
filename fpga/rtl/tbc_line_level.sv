@@ -23,15 +23,23 @@ module tbc_line_level (
     logic sync_good;
     wire signed [21:0] triple = 22'((total + 25'sd245760) >>> 4);
     wire signed [20:0] porch = 21'(total >>> 4);
-    // Approximate 1/3 over the accepted +/-15 IRE range (1365 = 1024+256+64+16+4+1).
-    // Fires once per scanline; shift-add saves 1 DSP vs a dedicated multiplier.
-    wire signed [24:0] st_ext = 25'(sync_triple);
-    wire signed [24:0] normalized_sync =
-        (st_ext <<< 10) + (st_ext <<< 8) + (st_ext <<< 6) + (st_ext <<< 4) + (st_ext <<< 2) + st_ext;
-    logic signed [10:0] sync_mean;
-    (* ramstyle = "logic" *) logic [22:0] levels[0:5];
+    // Approximate 1/3 over the accepted +/-15 IRE range (1365 = sum_{k=0..5} 4^k).
+    // 6-cycle serial base-4 shift-add between x==63 and x==131 replaces 5 parallel 25b adders,
+    // and MLAB inference on levels[0:5] replaces 138 FFs + 23b 6:1 mux (-95 ALMs).
+    logic signed [24:0] norm_acc = 25'sd0;
+    logic [2:0] norm_cnt = 3'd0;
+    wire signed [10:0] sync_mean = norm_acc[22:12] + $signed({10'd0, norm_acc[11]});
+    (* ramstyle = "MLAB" *) logic [22:0] levels[0:5] = '{default: '0};
     always_ff @(posedge clk) begin
-        sync_mean <= 11'((normalized_sync + 25'sd2048) >>> 12);
+        if (reset) begin
+            norm_cnt <= 3'd0;
+        end else if (capture && x == 10'd63) begin
+            norm_acc <= 25'($signed(triple[11:0]));
+            norm_cnt <= 3'd5;
+        end else if (norm_cnt != 3'd0) begin
+            norm_acc <= (norm_acc <<< 2) + 25'(sync_triple);
+            norm_cnt <= norm_cnt - 3'd1;
+        end
         if (capture && (sync_window || porch_window)) begin
             accumulator <= total;
             window_good <= (first_sample || window_good) && sample_good;

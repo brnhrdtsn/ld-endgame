@@ -22,12 +22,12 @@ module ntsc_rf_burst_telemetry #(
 );
  localparam integer N_WIN = 67;
 
- // 256x24 DFT ROM ({sin12, cos12} for 3 tones x 67 samples = 201 entries) -> 1 M20K
- (* ramstyle = "M20K" *) logic [23:0] dft_rom [0:255];
- initial $readmemh(DFT_ROM_FILE, dft_rom);
-
- // 128x28 burst sample buffer ({i14, q14}) -> 1 M20K
- (* ramstyle = "M20K,no_rw_check" *) logic [27:0] buf_ram [0:127];
+ // Single shared 512x28 M20K:
+ //   [0..200]:   DFT ROM ({4'd0, sin12, cos12} for 3 tones x 67 samples)
+ //   [256..322]: 67-sample burst capture buffer ({i14, q14})
+ // Burst writes (st==F_IDLE) never overlap with DFT reads (st==F_DFT_R/I) -> 1 M20K instead of 2!
+ (* ramstyle = "M20K,no_rw_check" *) logic [27:0] shared_mem [0:511];
+ initial $readmemh(DFT_ROM_FILE, shared_mem);
 
  // ---------------------------------------------------------------------------
  // 1. Coarse 1-lag HSYNC width detector (uses 2 DSPs on 12-bit RF for compact 20-bit check)
@@ -41,16 +41,17 @@ module ntsc_rf_burst_telemetry #(
  wire signed [13:0]  cur_i  = in_i[17:4];
  wire signed [13:0]  cur_q  = in_q[17:4];
 
- (* multstyle = "dsp" *) logic signed [24:0] lag_r, lag_x;
+ logic signed [24:0] lag_r, lag_x;
  logic               lag_v, lag_g;
  logic signed [13:0] lag_i, lag_q;
 
  wire signed [19:0] lag_rs = lag_r[24:5];
  wire signed [19:0] lag_xs = lag_x[24:5];
- wire signed [25:0] x16    = {{2{lag_xs[19]}}, lag_xs, 4'd0};
- wire signed [25:0] r46    = (26'(lag_rs) <<< 5) + (26'(lag_rs) <<< 3) + (26'(lag_rs) <<< 2) + (26'(lag_rs) <<< 1);
+ // Coarse HSYNC check: 8*X < 23*R (equivalent to 16*X < 46*R, saves 1 adder!)
+ wire signed [24:0] x8     = {{2{lag_xs[19]}}, lag_xs, 3'd0};
+ wire signed [24:0] r23    = (25'(lag_rs) <<< 4) + (25'(lag_rs) <<< 3) - 25'(lag_rs);
  wire signed [20:0] rpx    = 21'(lag_rs) + 21'(lag_xs);
- wire               is_sync_c = lag_g && (lag_rs > 20'sd0) && (lag_xs > 20'sd0) && (x16 < r46) && (rpx > 21'sd2);
+ wire               is_sync_c = lag_g && (lag_rs > 20'sd0) && (lag_xs > 20'sd0) && (x8 < r23) && (rpx > 21'sd2);
 
  // Glitch-tolerant HSYNC pulse width tracker (allows up to 3 isolated noise dips inside HSYNC)
  logic [8:0]  sync_run;
@@ -69,47 +70,45 @@ module ntsc_rf_burst_telemetry #(
  // ---------------------------------------------------------------------------
  typedef enum logic [2:0] {
   F_IDLE  = 3'd0,
-  F_DFT_R = 3'd1, // Compute Jr[tone] = sum(si*cos - sq*sin), 67 cycles
-  F_DFT_I = 3'd2, // Compute Ji[tone] = sum(si*sin + sq*cos), 67 cycles
+  F_DFT_R = 3'd1, // Compute Jr[tone] = sum(si*cos - sq*sin), 67 samples x 2 clks
+  F_DFT_I = 3'd2, // Compute Ji[tone] = sum(si*sin + sq*cos), 67 samples x 2 clks
   F_NORM  = 3'd3, // Barrel-shift normalize (J_m1, J_0, J_p1) by MSB of |J_0|
-  F_BISP  = 3'd4, // 7-cycle sequential bispectrum + powers on same 1 DSP
-  F_ACC   = 3'd5  // Accumulate & publish every BURST_BATCH bursts
+  F_BISP  = 3'd4  // 11-cycle sequential bispectrum + in-flight batch accumulation on same 1 DSP
  } fsm_t;
  fsm_t st;
 
  logic [1:0] tone;      // 0: 4.52 MHz, 1: 8.10 MHz, 2: 11.68 MHz
- logic [6:0] k_idx;     // 0..67 (67 samples + 1 M20K read pipeline + 1 MAC pipeline)
- logic [7:0] rom_addr;
+ logic [6:0] k_idx;     // 0..67
+ logic       dft_sub;   // 0: read buf[k_idx], 1: read rom[tone, k_idx]
  logic [3:0] bstep;
 
- logic [27:0] buf_q;
- logic [23:0] rom_q;
+ logic [27:0] buf_q, mem_q;
  logic        pipe_v, pipe_first;
 
- wire [7:0] tone_base = (tone == 2'd0) ? 8'd0 : (tone == 2'd1) ? 8'd67 : 8'd134;
+ wire [7:0] tone_base   = (tone == 2'd0) ? 8'd0 : (tone == 2'd1) ? 8'd67 : 8'd134;
  wire [6:0] rd_buf_addr = (k_idx < 7'(N_WIN)) ? k_idx : 7'd0;
  wire [7:0] rd_rom_addr = tone_base + {1'b0, rd_buf_addr};
+ wire [8:0] mem_raddr   = dft_sub ? {1'b0, rd_rom_addr} : {2'b10, rd_buf_addr};
 
  always_ff @(posedge clk) begin
-  if (cap_wr_en) buf_ram[cap_wr_addr] <= {lag_i, lag_q};
-  buf_q <= buf_ram[rd_buf_addr];
-  rom_q <= dft_rom[rd_rom_addr];
+  if (cap_wr_en) shared_mem[{2'b10, cap_wr_addr}] <= {lag_i, lag_q};
+  mem_q <= shared_mem[mem_raddr];
+  if ((st == F_DFT_R || st == F_DFT_I) && dft_sub && (k_idx < 7'(N_WIN))) buf_q <= mem_q;
  end
 
  wire signed [13:0] b_i = $signed(buf_q[27:14]);
  wire signed [13:0] b_q = $signed(buf_q[13:0]);
- wire signed [11:0] r_c = $signed(rom_q[11:0]);
- wire signed [11:0] r_s = $signed(rom_q[23:12]);
+ wire signed [11:0] r_c = $signed(mem_q[11:0]);
+ wire signed [11:0] r_s = $signed(mem_q[23:12]);
 
- // Raw DFT results (33-bit signed: 67 * 8192 * 2048 < 2^31); normalized in-place during F_NORM
- logic signed [32:0] Jr [0:2], Ji [0:2];
- wire signed [10:0] jr0 = Jr[0][10:0], ji0 = Ji[0][10:0];
- wire signed [10:0] jr1 = Jr[1][10:0], ji1 = Ji[1][10:0];
- wire signed [10:0] jr2 = Jr[2][10:0], ji2 = Ji[2][10:0];
+ // Raw DFT results as a 6-stage sequential shift ring {Jr0, Ji0, Jr1, Ji1, Jr2, Ji2} (1 shared CE!)
+ logic signed [32:0] j_ring [0:5];
+ wire signed [10:0] jr0 = j_ring[0][10:0], ji0 = j_ring[1][10:0];
+ wire signed [10:0] jr1 = j_ring[2][10:0], ji1 = j_ring[3][10:0];
+ wire signed [10:0] jr2 = j_ring[4][10:0], ji2 = j_ring[5][10:0];
  logic signed [17:0] q1r, q1i, q2r, q2i;
- logic [21:0]        pm1_cur, p0_cur, pp1_cur;
- logic signed [19:0] br_cur, bi_cur;
- logic               burst_ok, norm_first;
+ logic [21:0]        pm1_cur;
+ logic               norm_first;
 
  // Shared single rf_native_mac DSP: ax*ay + bx*by (with optional accumulate!)
  logic               mac_en, mac_acc;
@@ -123,94 +122,108 @@ module ntsc_rf_burst_telemetry #(
   .resulta(mac_out)
  );
 
+ // Factored sign negation & shared Jr/Ji indexing -> eliminates duplicate 18-bit negators & wide muxes!
  always_comb begin
+  logic signed [17:0] ax_u, bx_u;
+  logic neg_a, neg_b;
   mac_en  = 1'b0;
   mac_acc = 1'b0;
-  mac_ax  = 18'sd0; mac_ay = 18'sd0;
-  mac_bx  = 18'sd0; mac_by = 18'sd0;
-  if (st == F_DFT_R && pipe_v) begin
+  ax_u    = 18'sd0; mac_ay = 18'sd0;
+  bx_u    = 18'sd0; mac_by = 18'sd0;
+  neg_a   = 1'b0;   neg_b  = 1'b0;
+  if ((st == F_DFT_R || st == F_DFT_I) && pipe_v) begin
    mac_en  = 1'b1;
    mac_acc = !pipe_first;
-   mac_ax  = 18'(b_i);  mac_ay = 18'(r_c);
-   mac_bx  = -18'(b_q); mac_by = 18'(r_s); // si*cos - sq*sin
-  end else if (st == F_DFT_I && pipe_v) begin
-   mac_en  = 1'b1;
-   mac_acc = !pipe_first;
-   mac_ax  = 18'(b_i);  mac_ay = 18'(r_s);
-   mac_bx  = 18'(b_q);  mac_by = 18'(r_c); // si*sin + sq*cos
+   ax_u    = 18'(b_i);
+   bx_u    = 18'(b_q);
+   mac_ay  = (st == F_DFT_R) ? 18'(r_c) : 18'(r_s);
+   mac_by  = (st == F_DFT_R) ? 18'(r_s) : 18'(r_c);
+   neg_b   = (st == F_DFT_R);
   end else if (st == F_BISP) begin
-   mac_en  = 1'b1;
-   mac_acc = 1'b0;
+   mac_en = (bstep <= 4'd9 && bstep != 4'd7);
    case (bstep)
-    4'd0: begin mac_ax = 18'(jr0); mac_ay = 18'(jr0); mac_bx = 18'(ji0); mac_by = 18'(ji0); end // pm1
-    4'd1: begin mac_ax = 18'(jr1); mac_ay = 18'(jr1); mac_bx = 18'(ji1); mac_by = 18'(ji1); end // p0
-    4'd2: begin mac_ax = 18'(jr2); mac_ay = 18'(jr2); mac_bx = 18'(ji2); mac_by = 18'(ji2); end // pp1
-    4'd3: begin mac_ax = 18'(jr2); mac_ay = 18'(jr0); mac_bx = -18'(ji2); mac_by = 18'(ji0); end // q1r
-    4'd4: begin mac_ax = 18'(jr2); mac_ay = 18'(ji0); mac_bx = 18'(ji2); mac_by = 18'(jr0); end // q1i
-    4'd5: begin mac_ax = 18'(jr1); mac_ay = 18'(jr1); mac_bx = -18'(ji1); mac_by = 18'(ji1); end // q2r
-    4'd6: begin mac_ax = 18'(jr1); mac_ay = 18'(ji1); mac_bx = 18'(jr1); mac_by = 18'(ji1); end // q2i = 2*jr1*ji1
-    4'd7: begin mac_en = 1'b0; end // 1-cycle settle so q2i latches before br/bi use it
-    4'd8: begin mac_ax = -q1r;       mac_ay = q2r;        mac_bx = -q1i;       mac_by = q2i;        end // br = -(q1r*q2r + q1i*q2i)
-    4'd9: begin mac_ax = -q1i;       mac_ay = q2r;        mac_bx = q1r;        mac_by = q2i;        end // bi = -(q1i*q2r - q1r*q2i)
-    default: mac_en = 1'b0;
+    4'd0: begin ax_u = 18'(jr0); mac_ay = 18'(jr0); bx_u = 18'(ji0); mac_by = 18'(ji0); end
+    4'd1: begin ax_u = 18'(jr1); mac_ay = 18'(jr1); bx_u = 18'(ji1); mac_by = 18'(ji1); end
+    4'd2: begin ax_u = 18'(jr2); mac_ay = 18'(jr2); bx_u = 18'(ji2); mac_by = 18'(ji2); end
+    4'd3: begin ax_u = 18'(jr2); mac_ay = 18'(jr0); bx_u = 18'(ji2); mac_by = 18'(ji0); neg_b = 1'b1; end
+    4'd4: begin ax_u = 18'(jr2); mac_ay = 18'(ji0); bx_u = 18'(ji2); mac_by = 18'(jr0); end
+    4'd5: begin ax_u = 18'(jr1); mac_ay = 18'(jr1); bx_u = 18'(ji1); mac_by = 18'(ji1); neg_b = 1'b1; end
+    4'd6: begin ax_u = 18'(jr1); mac_ay = 18'(ji1); bx_u = 18'(jr1); mac_by = 18'(ji1); end
+    4'd8: begin ax_u = q1r;      mac_ay = q2r;      bx_u = q1i;      mac_by = q2i;      neg_a = 1'b1; neg_b = 1'b1; end
+    4'd9: begin ax_u = q1i;      mac_ay = q2r;      bx_u = q1r;      mac_by = q2i;      neg_a = 1'b1; end
+    default: ;
    endcase
   end
+  mac_ax = neg_a ? -ax_u : ax_u;
+  mac_bx = neg_b ? -bx_u : bx_u;
  end
 
- // Zero-barrel-shifter in-place normalization flags: shift Jr/Ji right 1 bit/cycle until |J_0| in [256..511]
- wire j0_small_c = (Jr[1][32:8] == {25{Jr[1][32]}}) && (Ji[1][32:8] == {25{Ji[1][32]}});
- wire j0_big_c   = (Jr[1][32:9] != {24{Jr[1][32]}}) || (Ji[1][32:9] != {24{Ji[1][32]}});
+ // Zero-barrel-shifter in-place normalization flags: shift j_ring right 1 bit/cycle until |J_0| in [256..511]
+ wire j0_small_c = (j_ring[2][32:8] == {25{j_ring[2][32]}}) && (j_ring[3][32:8] == {25{j_ring[3][32]}});
+ wire j0_big_c   = (j_ring[2][32:9] != {24{j_ring[2][32]}}) || (j_ring[3][32:9] != {24{j_ring[3][32]}});
+ wire dft_done_c = (st == F_DFT_R || st == F_DFT_I) && (k_idx == 7'(N_WIN)) && dft_sub;
+ wire norm_shr_c = (st == F_NORM) && !(norm_first && j0_small_c) && j0_big_c;
 
- // Batch accumulators
+ // Shared single 28-bit rounding adder across all 6 bispectrum products (+64 / +256 / +32)
+ wire signed [27:0] mac_rnd   = $signed(mac_out[27:0])
+                              + ((bstep <= 4'd5) ? 28'sd64 : (bstep <= 4'd7) ? 28'sd256 : 28'sd32);
+ wire signed [19:0] bisp_q_c  = 20'(mac_rnd >>> 6);
+ wire               burst_ok_c = (pm1_cur >= (mac_out[21:0] >> 9));
+
+ // Batch accumulators (ONE shared 25-bit saturating adder driven in-flight during F_BISP!)
  logic [8:0]         acc_cnt;
  logic [23:0]        acc_p_m1, acc_p_0, acc_p_p1;
  logic signed [23:0] acc_b_re, acc_b_im;
 
- // Saturating 24-bit add helpers
- function automatic logic [23:0] uadd24(input logic [23:0] a, input logic [23:0] b);
-  logic [24:0] s;
-  s = {1'b0, a} + {1'b0, b};
-  return s[24] ? 24'hffffff : s[23:0];
- endfunction
- function automatic logic signed [23:0] sadd24(input logic signed [23:0] a, input logic signed [23:0] b);
-  logic signed [24:0] s;
-  s = 25'(a) + 25'(b);
-  if (s > 25'sd8388607)       return 24'sd8388607;
-  else if (s < -25'sd8388608) return -24'sd8388608;
-  else                        return s[23:0];
- endfunction
+ // Reset-free datapath registers (eliminates !reset CE fanout from ~450 FFs!)
+ always_ff @(posedge clk) begin
+  if (in_valid) begin
+   lag_r  <= (cur_id * prev_i) + (cur_qd * prev_q);
+   lag_x  <= (cur_qd * prev_i) - (cur_id * prev_q);
+   lag_i  <= cur_i;
+   lag_q  <= cur_q;
+   prev_i <= cur_id;
+   prev_q <= cur_qd;
+  end
+
+  if (dft_done_c || norm_shr_c) begin
+   for (int t = 0; t < 5; t++) begin
+    j_ring[t] <= dft_done_c ? j_ring[t + 1] : (j_ring[t] >>> 1);
+   end
+   j_ring[5] <= dft_done_c ? 33'($signed(mac_out[32:0])) : (j_ring[5] >>> 1);
+  end
+
+  if (st == F_BISP) begin
+   case (bstep)
+    4'd1: pm1_cur <= mac_out[21:0];
+    4'd4: q1r     <= 18'(mac_rnd >>> 7);
+    4'd5: q1i     <= 18'(mac_rnd >>> 7);
+    4'd6: q2r     <= 18'(mac_rnd >>> 9);
+    4'd7: q2i     <= 18'(mac_rnd >>> 9);
+    default: ;
+   endcase
+  end
+ end
 
  always_ff @(posedge clk) begin
   if (reset) begin
-   prev_valid <= 1'b0; prev_i <= 12'sd0; prev_q <= 12'sd0;
-   lag_v <= 1'b0; lag_g <= 1'b0; lag_r <= 25'sd0; lag_x <= 25'sd0; lag_i <= 14'sd0; lag_q <= 14'sd0;
+   prev_valid <= 1'b0;
+   lag_v <= 1'b0; lag_g <= 1'b0;
    sync_run <= 9'd0; sync_gap <= 3'd0; cooldown <= 12'd0;
    cap_active <= 1'b0; cap_good_all <= 1'b0; cap_t <= 7'd0; buf_ready <= 1'b0;
-   st <= F_IDLE; tone <= 2'd0; k_idx <= 7'd0; bstep <= 4'd0;
+   st <= F_IDLE; tone <= 2'd0; k_idx <= 7'd0; dft_sub <= 1'b0; bstep <= 4'd0;
    norm_first <= 1'b0;
    pipe_v <= 1'b0; pipe_first <= 1'b0;
-   for (int t = 0; t < 3; t++) begin
-    Jr[t] <= 33'sd0; Ji[t] <= 33'sd0;
-   end
-   q1r <= 18'sd0; q1i <= 18'sd0; q2r <= 18'sd0; q2i <= 18'sd0;
-   pm1_cur <= 22'd0; p0_cur <= 22'd0; pp1_cur <= 22'd0;
-   br_cur <= 20'sd0; bi_cur <= 20'sd0; burst_ok <= 1'b0;
    acc_cnt <= 9'd0; acc_p_m1 <= 24'd0; acc_p_0 <= 24'd0; acc_p_p1 <= 24'd0;
    acc_b_re <= 24'sd0; acc_b_im <= 24'sd0;
    snap_seq <= 16'd0; snap_p_m1 <= 24'd0; snap_p_0 <= 24'd0; snap_p_p1 <= 24'd0;
    snap_b_re <= 24'sd0; snap_b_im <= 24'sd0;
   end else begin
-   // --- Stage 1: Coarse 1-lag conjugate product ---
+   // --- Stage 1: Coarse 1-lag control ---
    lag_v <= in_valid && prev_valid;
    if (in_valid) begin
-    lag_r <= 25'(cur_id) * 25'(prev_i) + 25'(cur_qd) * 25'(prev_q);
-    lag_x <= 25'(cur_qd) * 25'(prev_i) - 25'(cur_id) * 25'(prev_q);
-    lag_g <= in_good;
-    lag_i <= cur_i;
-    lag_q <= cur_q;
+    lag_g      <= in_good;
     prev_valid <= 1'b1;
-    prev_i     <= cur_id;
-    prev_q     <= cur_qd;
    end
 
    // --- Stage 2: HSYNC rising-edge detector & 67-sample burst capture ---
@@ -231,7 +244,6 @@ module ntsc_rf_burst_telemetry #(
      if (sync_run < 9'd511) sync_run <= sync_run + 9'd1;
     end else begin
      if (sync_run >= 9'd135 && sync_run <= 9'd235 && cooldown == 12'd0 && st == F_IDLE) begin
-      // Confirmed 4.7 us HSYNC rising edge -> begin 38-sample wait + 67-sample burst capture
       cap_active   <= 1'b1;
       cap_good_all <= 1'b1;
       cap_t        <= 7'd1;
@@ -239,7 +251,6 @@ module ntsc_rf_burst_telemetry #(
       sync_run     <= 9'd0;
       sync_gap     <= 3'd0;
      end else if (sync_run != 9'd0 && sync_gap < 3'd3) begin
-      // Allow up to 3 isolated noise samples inside HSYNC tip without resetting pulse width
       sync_gap <= sync_gap + 3'd1;
       if (sync_run < 9'd511) sync_run <= sync_run + 9'd1;
      end else begin
@@ -249,10 +260,11 @@ module ntsc_rf_burst_telemetry #(
     end
    end
 
-   // --- Stage 3: Sequential 1-DSP 3-Tone DFT & Bispectrum FSM ---
+   // --- Stage 3: Sequential 1-DSP 3-Tone DFT & In-Flight Bispectrum FSM ---
    case (st)
     F_IDLE: begin
-     pipe_v <= 1'b0;
+     pipe_v  <= 1'b0;
+     dft_sub <= 1'b0;
      if (buf_ready) begin
       st    <= F_DFT_R;
       tone  <= 2'd0;
@@ -261,27 +273,28 @@ module ntsc_rf_burst_telemetry #(
     end
 
     F_DFT_R, F_DFT_I: begin
-     pipe_v     <= (k_idx < 7'(N_WIN));
-     pipe_first <= (k_idx == 7'd0);
-     if (k_idx == 7'(N_WIN + 1)) begin
-      // MAC output holds final 67-sample sum!
-      if (st == F_DFT_R) begin
-       Jr[tone] <= 33'($signed(mac_out[32:0]));
-       st       <= F_DFT_I;
-       k_idx    <= 7'd0;
+     if (!dft_sub) begin
+      dft_sub <= 1'b1;
+      pipe_v  <= 1'b0;
+     end else begin
+      dft_sub <= 1'b0;
+      if (k_idx < 7'(N_WIN)) begin
+       pipe_v     <= 1'b1;
+       pipe_first <= (k_idx == 7'd0);
+       k_idx      <= k_idx + 7'd1;
       end else begin
-       Ji[tone] <= 33'($signed(mac_out[32:0]));
-       k_idx    <= 7'd0;
-       if (tone == 2'd2) begin
+       pipe_v <= 1'b0;
+       k_idx  <= 7'd0;
+       if (st == F_DFT_R) begin
+        st <= F_DFT_I;
+       end else if (tone == 2'd2) begin
         norm_first <= 1'b1;
-        st <= F_NORM;
+        st         <= F_NORM;
        end else begin
         tone <= tone + 2'd1;
         st   <= F_DFT_R;
        end
       end
-     end else begin
-      k_idx <= k_idx + 7'd1;
      end
     end
 
@@ -289,65 +302,52 @@ module ntsc_rf_burst_telemetry #(
      norm_first <= 1'b0;
      if (norm_first && j0_small_c) begin
       st <= F_IDLE;
-     end else if (j0_big_c) begin
-      for (int t = 0; t < 3; t++) begin
-       Jr[t] <= Jr[t] >>> 1;
-       Ji[t] <= Ji[t] >>> 1;
-      end
-     end else begin
+     end else if (!j0_big_c) begin
       bstep <= 4'd0;
       st    <= F_BISP;
      end
     end
 
     F_BISP: begin
-     // Capture previous bstep's 1-cycle registered MAC output
+     logic signed [24:0] add_a, add_b, add_s;
+     logic [23:0]        ua_r;
+     logic signed [23:0] sa_r;
+     logic               last_batch;
+     last_batch = (acc_cnt == 9'(BURST_BATCH - 1));
      case (bstep)
-      4'd1: pm1_cur <= mac_out[21:0];
-      4'd2: p0_cur  <= mac_out[21:0];
-      4'd3: pp1_cur <= mac_out[21:0];
-      4'd4: q1r     <= 18'(($signed(mac_out[25:0]) + 26'sd64) >>> 7);
-      4'd5: q1i     <= 18'(($signed(mac_out[25:0]) + 26'sd64) >>> 7);
-      4'd6: q2r     <= 18'(($signed(mac_out[25:0]) + 26'sd256) >>> 9);
-      4'd7: q2i     <= 18'(($signed(mac_out[25:0]) + 26'sd256) >>> 9);
-      4'd9: br_cur  <= 20'(($signed(mac_out[27:0]) + 28'sd32) >>> 6);
-      4'd10: bi_cur <= 20'(($signed(mac_out[27:0]) + 28'sd32) >>> 6);
-      default: ;
+      4'd2:    begin add_a = {1'b0, acc_p_0};  add_b = {7'd0, mac_out[21:4]}; end
+      4'd3:    begin add_a = {1'b0, acc_p_p1}; add_b = {5'd0, mac_out[21:2]}; end
+      4'd4:    begin add_a = {1'b0, acc_p_m1}; add_b = {5'd0, pm1_cur[21:2]}; end
+      4'd9:    begin add_a = 25'(acc_b_re);    add_b = 25'(bisp_q_c);         end
+      default: begin add_a = 25'(acc_b_im);    add_b = 25'(bisp_q_c);         end
      endcase
-     if (bstep == 4'd10) begin
-      burst_ok <= (pm1_cur >= (p0_cur >> 9)); // Reject burstless B&W / VBI lines
-      st       <= F_ACC;
-     end else begin
-      bstep <= bstep + 4'd1;
-     end
-    end
+     add_s = add_a + add_b;
+     ua_r  = add_s[24] ? 24'hffffff : add_s[23:0];
+     sa_r  = (add_s > 25'sd8388607) ? 24'sd8388607 : ((add_s < -25'sd8388608) ? -24'sd8388608 : add_s[23:0]);
 
-    F_ACC: begin
-     if (burst_ok) begin
-      logic [23:0] np_m1, np_0, np_p1;
-      logic signed [23:0] nb_re, nb_im;
-      np_m1 = uadd24(acc_p_m1, {4'd0, pm1_cur[21:2]});
-      np_0  = uadd24(acc_p_0,  {6'd0, p0_cur[21:4]});
-      np_p1 = uadd24(acc_p_p1, {4'd0, pp1_cur[21:2]});
-      nb_re = sadd24(acc_b_re, 24'(br_cur));
-      nb_im = sadd24(acc_b_im, 24'(bi_cur));
-      if (acc_cnt == 9'(BURST_BATCH - 1)) begin
-       snap_seq  <= snap_seq + 16'd1;
-       snap_p_m1 <= np_m1;
-       snap_p_0  <= np_0;
-       snap_p_p1 <= np_p1;
-       snap_b_re <= nb_re;
-       snap_b_im <= nb_im;
-       acc_cnt   <= 9'd0;
-       acc_p_m1  <= 24'd0; acc_p_0 <= 24'd0; acc_p_p1 <= 24'd0;
-       acc_b_re  <= 24'sd0; acc_b_im <= 24'sd0;
-      end else begin
-       acc_cnt   <= acc_cnt + 9'd1;
-       acc_p_m1  <= np_m1; acc_p_0 <= np_0; acc_p_p1 <= np_p1;
-       acc_b_re  <= nb_re; acc_b_im <= nb_im;
-      end
+     if (bstep == 4'd2 && !burst_ok_c) begin
+      st <= F_IDLE;
+     end else begin
+      case (bstep)
+       4'd2: begin acc_p_0  <= last_batch ? 24'd0 : ua_r; if (last_batch) snap_p_0  <= ua_r; end
+       4'd3: begin acc_p_p1 <= last_batch ? 24'd0 : ua_r; if (last_batch) snap_p_p1 <= ua_r; end
+       4'd4: begin acc_p_m1 <= last_batch ? 24'd0 : ua_r; if (last_batch) snap_p_m1 <= ua_r; end
+       4'd9: begin acc_b_re <= last_batch ? 24'sd0 : sa_r; if (last_batch) snap_b_re <= sa_r; end
+       4'd10: begin
+        acc_b_im <= last_batch ? 24'sd0 : sa_r;
+        if (last_batch) begin
+         snap_b_im <= sa_r;
+         snap_seq  <= snap_seq + 16'd1;
+         acc_cnt   <= 9'd0;
+        end else begin
+         acc_cnt <= acc_cnt + 9'd1;
+        end
+       end
+       default: ;
+      endcase
+      if (bstep == 4'd10) st <= F_IDLE;
+      else                bstep <= bstep + 4'd1;
      end
-     st <= F_IDLE;
     end
 
     default: st <= F_IDLE;

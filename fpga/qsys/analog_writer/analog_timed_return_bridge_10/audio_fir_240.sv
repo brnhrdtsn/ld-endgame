@@ -91,14 +91,23 @@ module audio_fir_240 #(parameter COEFF_FILE="audio_common.hex")(
             end
         end
     end
+    // Pair co-addressed banks (0/1 and 2/3) into 2x(32x22) SDP M20Ks (2 M20Ks instead of 4 M20Ks).
+    logic signed [10:0] even_sample_hold;
+    always_ff @(posedge clk)
+        if(!reset && in_valid && (phase==3'd0 || phase==3'd2))
+            even_sample_hold<=sample_value;
     wire signed [10:0] operand[0:3];
-    for(genvar bank=0;bank<4;bank++) begin: samples
-        (* ramstyle="MLAB, no_rw_check" *) logic signed [10:0] history[0:31];
-        wire [4:0] address=(bank<2)==odd_slot ? near_row : far_row;
-        logic signed [10:0] value;
-        always_ff @(posedge clk) if(!reset && in_valid && phase==bank) history[row]<=sample_value;
+    for(genvar pair=0;pair<2;pair++) begin: sample_pairs
+        (* ramstyle="M20K, no_rw_check" *) logic [21:0] history[0:31];
+        wire [4:0] address=(pair==0)==odd_slot ? near_row : far_row;
+        logic [21:0] value;
+        always_ff @(posedge clk)
+            if(!reset && in_valid && phase==3'(2*pair+1))
+                history[row]<={sample_value,even_sample_hold};
         always_ff @(posedge fast_clk) value<=history[address];
-        assign operand[bank]=(bank<2 ? valid_low : valid_high) ? value : 11'sd0;
+        wire pair_valid=(pair==0) ? valid_low : valid_high;
+        assign operand[2*pair]  =pair_valid ? $signed(value[10:0])  : 11'sd0;
+        assign operand[2*pair+1]=pair_valid ? $signed(value[21:11]) : 11'sd0;
     end
     // The first operation loads the center product plus the rounding constant.
     // Twenty further dual products accumulate the remaining symmetric terms.

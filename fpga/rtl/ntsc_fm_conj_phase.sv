@@ -31,7 +31,7 @@ module ntsc_fm_conj_phase #(
  logic prev_valid, prev_ok, prev_supp;
  logic signed [17:0] prev_i, prev_q;
  logic [36:0] prev_power;
- logic [63:0] prev_index;
+ logic [63:0] last_in_idx;
 
  logic               h_v      [0:11];
  logic               h_ok     [0:11];
@@ -41,9 +41,8 @@ module ntsc_fm_conj_phase #(
  logic signed [17:0] h_i      [0:11];
  logic signed [17:0] h_q      [0:11];
  logic [36:0]        h_p      [0:6];
- logic [63:0]        h_idx0, h_idx6_q;
- (* ramstyle = "M20K,no_rw_check" *) logic [63:0] h_idx_ram [0:7];
- logic [2:0]         h_idx_wp;
+ (* ramstyle = "MLAB,no_rw_check" *) logic [63:0] idx_fifo [0:15];
+ logic [3:0]         idx_wp, idx_rp;
  logic [36:0]        ewcd_typ_p;
  logic [5:0]         ewcd_warm;
 
@@ -51,7 +50,6 @@ module ntsc_fm_conj_phase #(
  (* multstyle = "dsp" *) logic signed [36:0] s0_r, s0_x;
  logic s0_valid, s0_good_base, s0_supp;
  logic [36:0] s0_power;
- logic [63:0] s0_index;
  logic [2:0]  s0_lag;
 
  // Combinational current power (registered into prev_power / h_p; products use DSPs)
@@ -60,14 +58,13 @@ module ntsc_fm_conj_phase #(
  wire [36:0] cur_power = {1'b0, ii} + {1'b0, qq};
  wire cur_ok = in_good && (cur_power >= RF_POWER_MIN);
  wire cur_anc = cur_ok && ((ewcd_warm == 6'd0) || (cur_power >= (ewcd_typ_p >> 2)));
- wire contig = prev_valid && !(&prev_index) && (in_index == prev_index + 64'd1);
- wire ewcd_cur_contig = h_v[0] && !(&h_idx0) && (in_index == h_idx0 + 64'd1);
+ wire contig = prev_valid && !(&last_in_idx) && (in_index == last_in_idx + 64'd1);
+ wire ewcd_cur_contig = h_v[0] && !(&last_in_idx) && (in_index == last_in_idx + 64'd1);
 
  // ML-EWCD anchor selection on center interval (h[5], h[6]) with 5-sample lookahead & 5-sample lookback (L <= 6)
  logic               ewcd_fire, ewcd_good_c, ewcd_supp_c;
  logic signed [17:0] ewcd_ri_c, ewcd_rq_c, ewcd_li_c, ewcd_lq_c;
  logic [36:0]        ewcd_p_c;
- logic [63:0]        ewcd_idx_c;
  logic [2:0]         ewcd_lag_c;
  always_comb begin
   logic c_1;
@@ -124,7 +121,6 @@ module ntsc_fm_conj_phase #(
 
   ewcd_fire   = in_valid && h_v[5] && h_v[6];
   ewcd_supp_c = h_supp[5] && h_supp[6] && c_1;
-  ewcd_idx_c  = h_idx6_q;
 
   if (can_br) begin
    ewcd_ri_c   = ri_i_mux;
@@ -145,7 +141,7 @@ module ntsc_fm_conj_phase #(
   end
  end
 
- // Stage 1: octant fold + priority encoder + normalize to 18-bit a_norm in [2^17..2^18-1]
+ // Stage 1: octant fold + 4-range 27-bit pre-mux + 10-bit priority encoder + 2x m27x27 DSP normalize
  wire r_neg_c = s0_r[36];
  wire x_neg_c = s0_x[36];
  wire [36:0] ar_c = r_neg_c ? (37'd0 - s0_r) : s0_r;
@@ -154,26 +150,59 @@ module ntsc_fm_conj_phase #(
  wire [36:0] big_c = swap_c ? ax_c : ar_c;
  wire [36:0] sml_c = swap_c ? ar_c : ax_c;
 
- logic [5:0] msb_c;
- logic is_zero_c;
+ wire norm_r3_c = |big_c[36:27];
+ wire norm_r2_c = |big_c[26:17];
+ wire norm_r1_c = |big_c[16:7];
+ wire [26:0] pre_big_u27 = norm_r3_c ? big_c[36:10]
+                         : norm_r2_c ? big_c[26:0]
+                         : norm_r1_c ? {big_c[16:0], 10'd0}
+                                     : {big_c[6:0],  20'd0};
+ wire [26:0] pre_sml_u27 = norm_r3_c ? sml_c[36:10]
+                         : norm_r2_c ? sml_c[26:0]
+                         : norm_r1_c ? {sml_c[16:0], 10'd0}
+                                     : {sml_c[6:0],  20'd0};
+
+ logic [3:0] sh10_c;
+ logic       is_zero_c;
  always_comb begin
-  msb_c = 6'd0;
+  sh10_c    = 4'd0;
   is_zero_c = 1'b1;
-  for (int b = 0; b < 37; b++) begin
-   if (big_c[b]) begin
-    msb_c = 6'(b);
+  for (int k = 0; k < 10; k++) begin
+   if (pre_big_u27[17 + k]) begin
+    sh10_c    = 4'(9 - k);
     is_zero_c = 1'b0;
    end
   end
  end
+ wire [9:0]  mul_sh10_c = 10'd1 << sh10_c;
+ wire [63:0] norm_big_mac_q, norm_sml_mac_q;
+ wire        norm_mac_en = !reset && en;
 
- // Left-align big_c[msb_c] to bit 36, then take top 18 bits [36:19]!
- wire [5:0] lshift_c = 6'd36 - msb_c;
- wire [36:0] big_aligned_c = big_c << lshift_c;
- wire [36:0] sml_aligned_c = sml_c << lshift_c;
+ tennm_mac #(
+  .operation_mode("m27x27"), .ax_width(27), .ay_scan_in_width(27),
+  .signed_max("false"), .signed_may("false"), .result_a_width(64),
+  .chain_inout_width(64), .use_chainadder("false"),
+  .output_clken("0"), .clear_type("none")
+ ) norm_big_mac (
+  .clk(clk), .clr(2'b00), .ena({2'b00, norm_mac_en}),
+  .ax(pre_big_u27), .ay({17'd0, mul_sh10_c}),
+  .chainin(64'd0), .chainout(), .resulta(norm_big_mac_q)
+ );
+
+ tennm_mac #(
+  .operation_mode("m27x27"), .ax_width(27), .ay_scan_in_width(27),
+  .signed_max("false"), .signed_may("false"), .result_a_width(64),
+  .chain_inout_width(64), .use_chainadder("false"),
+  .output_clken("0"), .clear_type("none")
+ ) norm_sml_mac (
+  .clk(clk), .clr(2'b00), .ena({2'b00, norm_mac_en}),
+  .ax(pre_sml_u27), .ay({17'd0, mul_sh10_c}),
+  .chainin(64'd0), .chainout(), .resulta(norm_sml_mac_q)
+ );
 
  logic s1_valid, s1_good_base, s1_supp, s1_r_neg, s1_x_neg, s1_swap, s1_zero;
- logic [17:0] s1_a_norm, s1_b_norm;
+ wire [17:0] s1_a_norm = norm_big_mac_q[26:9];
+ wire [17:0] s1_b_norm = norm_sml_mac_q[26:9];
  logic [2:0]  s1_lag;
 
  // Stage 2: M20K reciprocal ROM read
@@ -204,13 +233,11 @@ module ntsc_fm_conj_phase #(
  logic [8:0]  s5_at_frac;
  logic [2:0]  s5_lag;
 
- // Compact 8-entry M20K circular delay for {s0_power[36:0], s0_index[63:0]} (replaces 606 FFs!)
- (* ramstyle = "M20K,no_rw_check" *) logic [100:0] pipe_meta_ram [0:7];
- logic [2:0]   pipe_meta_wp;
- logic [100:0] pipe_meta_q;
- wire  [2:0]   pipe_meta_rp = ENABLE_ML_EWCD ? (pipe_meta_wp - 3'd5) : (pipe_meta_wp - 3'd4);
- wire  [36:0]  pipe_power_q = pipe_meta_q[100:64];
- wire  [63:0]  pipe_index_q = pipe_meta_q[63:0];
+ // Compact 8-entry single-M20K circular delay for s0_power[36:0] (1 M20K instead of 3!)
+ (* ramstyle = "M20K,no_rw_check" *) logic [36:0] pipe_pwr_ram [0:7];
+ logic [2:0]  pipe_meta_wp;
+ logic [36:0] pipe_power_q;
+ wire  [2:0]  pipe_meta_rp = ENABLE_ML_EWCD ? (pipe_meta_wp - 3'd5) : (pipe_meta_wp - 3'd4);
 
  // Stage 6: PWL atan evaluation + octant unfold -> 24-bit phase delta [0, 2^24)
  (* multstyle = "dsp" *) wire [22:0] at_prod_c = s5_atan_word[13:0] * s5_at_frac;
@@ -252,15 +279,19 @@ module ntsc_fm_conj_phase #(
  // Guard: bridged frequency must sit cleanly inside valid NTSC FM band [5.8 .. 11.8] MHz
  wire ewcd_in_band_c = !ewcd_delta_c[23] && (ewcd_delta_c >= 24'd2432696) && (ewcd_delta_c <= 24'd4949279);
 
- // Pure data-history shift registers & M20K circular delay lines (no reset muxes -> dense packing!)
+ wire pop_idx = ENABLE_ML_EWCD ? s6_valid : s5_valid;
+
+ // Pure data-history shift registers, MLAB index FIFO, & 1-M20K power delay line (no reset muxes!)
  always_ff @(posedge clk) begin
   if (!reset && en) begin
-   pipe_meta_ram[pipe_meta_wp] <= {s0_power, s0_index};
-   pipe_meta_q                 <= pipe_meta_ram[pipe_meta_rp];
+   pipe_pwr_ram[pipe_meta_wp] <= s0_power;
+   pipe_power_q               <= pipe_pwr_ram[pipe_meta_rp];
+   if (in_valid) begin
+    idx_fifo[idx_wp] <= in_index;
+    last_in_idx      <= in_index;
+   end
+   if (pop_idx) out_index <= idx_fifo[idx_rp];
    if (ENABLE_ML_EWCD && in_valid) begin
-    h_idx_ram[h_idx_wp] <= in_index;
-    h_idx6_q            <= h_idx_ram[h_idx_wp - 3'd6];
-    h_idx0              <= in_index;
     h_i[0] <= in_i; h_q[0] <= in_q; h_p[0] <= cur_power;
     for (int k = 1; k < 12; k++) begin
      h_i[k] <= h_i[k-1]; h_q[k] <= h_q[k-1];
@@ -273,9 +304,9 @@ module ntsc_fm_conj_phase #(
  always_ff @(posedge clk) begin
   if (reset) begin
    prev_valid <= 0; prev_ok <= 0; prev_supp <= 0;
-   prev_i <= 0; prev_q <= 0; prev_power <= 0; prev_index <= 0;
+   prev_i <= 0; prev_q <= 0; prev_power <= 0;
    ewcd_typ_p <= 37'd0; ewcd_warm <= 6'd0;
-   h_idx_wp <= 3'd0; pipe_meta_wp <= 3'd0;
+   idx_wp <= 4'd0; idx_rp <= 4'd0; pipe_meta_wp <= 3'd0;
    for (int k = 0; k < 12; k++) begin
     h_v[k] <= 0; h_ok[k] <= 0; h_anc[k] <= 0; h_supp[k] <= 0;
    end
@@ -284,21 +315,21 @@ module ntsc_fm_conj_phase #(
    s4_valid <= 0; s5_valid <= 0; s6_valid <= 0; s7_valid <= 0;
    s0_lag <= 3'd1; s1_lag <= 3'd1; s2_lag <= 3'd1; s3_lag <= 3'd1;
    s4_lag <= 3'd1; s5_lag <= 3'd1; s6_lag <= 3'd1;
-   out_good <= 0; out_supported <= 0; out_delta <= 0; out_power <= 0; out_index <= 0;
+   out_good <= 0; out_supported <= 0; out_delta <= 0; out_power <= 0;
   end else if (en) begin
    pipe_meta_wp <= pipe_meta_wp + 3'd1;
+   if (in_valid) idx_wp <= idx_wp + 4'd1;
+   if (pop_idx)  idx_rp <= idx_rp + 4'd1;
    // Stage 0
    if (ENABLE_ML_EWCD) begin
     s0_valid <= ewcd_fire;
     if (in_valid) begin
-     h_idx_wp <= h_idx_wp + 3'd1;
      if (ewcd_fire) begin
       s0_r         <= 37'($signed(ewcd_ri_c) * $signed(ewcd_li_c)) + 37'($signed(ewcd_rq_c) * $signed(ewcd_lq_c));
       s0_x         <= 37'($signed(ewcd_rq_c) * $signed(ewcd_li_c)) - 37'($signed(ewcd_ri_c) * $signed(ewcd_lq_c));
       s0_good_base <= ewcd_good_c;
       s0_supp      <= ewcd_supp_c;
       s0_power     <= ewcd_p_c;
-      s0_index     <= ewcd_idx_c;
       s0_lag       <= ewcd_lag_c;
      end
      // Update typical power tracker on healthy samples only
@@ -329,7 +360,6 @@ module ntsc_fm_conj_phase #(
      s0_good_base <= cur_ok && prev_ok && contig;
      s0_supp      <= in_good && prev_supp && contig;
      s0_power     <= (cur_power < prev_power) ? cur_power : prev_power;
-     s0_index     <= prev_index;
      s0_lag       <= 3'd1;
      prev_valid   <= 1'b1;
      prev_ok      <= cur_ok;
@@ -337,11 +367,10 @@ module ntsc_fm_conj_phase #(
      prev_i       <= in_i;
      prev_q       <= in_q;
      prev_power   <= cur_power;
-     prev_index   <= in_index;
     end
    end
 
-   // Stage 1
+   // Stage 1 (s1_a_norm / s1_b_norm registered inside norm_big_mac / norm_sml_mac DSPs)
    s1_valid     <= s0_valid;
    s1_good_base <= s0_good_base;
    s1_supp      <= s0_supp;
@@ -349,8 +378,6 @@ module ntsc_fm_conj_phase #(
    s1_x_neg     <= x_neg_c;
    s1_swap      <= swap_c;
    s1_zero      <= is_zero_c;
-   s1_a_norm    <= big_aligned_c[36:19];
-   s1_b_norm    <= sml_aligned_c[36:19];
    s1_lag       <= s0_lag;
 
    // Stage 2 (M20K read)
@@ -426,13 +453,11 @@ module ntsc_fm_conj_phase #(
      out_power <= pipe_power_q;
     end
     out_supported <= s6_supp;
-    out_index     <= pipe_index_q;
    end else begin
     out_delta     <= ang24_c;
     out_good      <= s5_good_base && !ang24_c[23] && (ang24_c != 24'd0);
     out_supported <= s5_supp;
     out_power     <= pipe_power_q;
-    out_index     <= pipe_index_q;
    end
   end
  end

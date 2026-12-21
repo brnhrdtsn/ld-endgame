@@ -41,8 +41,8 @@ module comb3d_board_worker #(
  logic [4:0] load_index;
  logic [4:0] target_slot;
  integer target_row,group_id,field_number;
- logic [11:0] slot_good,slot_phase_good,slot_setup;
- logic [9:0] slot_y[0:11];logic signed [15:0] slot_phase[0:11];logic [63:0] slot_line[0:3];
+ logic [11:0] slot_good,slot_phase_good,slot_setup,slot_y_in_active;
+ logic signed [15:0] slot_phase[0:11];logic [63:0] slot_line[0:3];
  wire fetch_valid,fetch_ready,fetch_done,fetch_good;
  wire signed [15:0] fetch_phase;wire fetch_phase_good,fetch_parity,fetch_setup;wire [63:0] fetch_line;
  wire reader_fault,reader_idle;
@@ -106,7 +106,7 @@ module comb3d_board_worker #(
  localparam integer CENTRE[0:6]='{2,1,3,6,9,12,15};
  for(genvar i=0;i<17;i++)begin: mapped_rows
   assign row_data[i]=cache_q[map[i]][19:0];assign row_valid[i]=slot_good[map[i]];
-  assign row_phase[i]=slot_phase[map[i]];assign row_phase_good[i]=slot_phase_good[map[i]]&&slot_good[map[i]]&&slot_y[map[i]]>=40&&slot_y[map[i]]<525;
+  assign row_phase[i]=slot_phase[map[i]];assign row_phase_good[i]=slot_phase_good[map[i]]&&slot_good[map[i]]&&slot_y_in_active[map[i]];
  end
  for(genvar i=0;i<7;i++)assign cached_c2[i]={cache_q[map[CENTRE[i]]][39]&&slot_good[map[CENTRE[i]]],cache_q[map[CENTRE[i]]][38:20]};
  comb3d_board_line line_engine(.fast_clk,.clk,.reset(reset||job_cancel),.start(state==START_LINE&&line_ready&&!job_cancel),.ready(line_ready),
@@ -121,10 +121,11 @@ module comb3d_board_worker #(
  assign desc_valid=out_valid&&out_ready&&out_pixel==103;
  assign desc_good=slot_good[map[2]]&&slot_phase_good[map[2]];
  assign desc_phase=slot_phase[map[2]];
+ wire [9:0] target_y = {9'(target_row), 1'(field_number)};
  always_ff @(posedge clk)begin
   if(reset)begin
    lookup_loaded<=0;state<=IDLE;references<=0;parity<=0;row<=9'(FIRST_SLOT);loading<=0;waiting<=0;load_mode<=0;load_index<=0;
-   prefetch_complete<=0;line_finished<=0;slot_good<=0;slot_phase_good<=0;slot_setup<=0;scenes<=0;dup_prev_r<=2'b00;dup_next_r<=2'b00;scene_gains[0]<=4'd0;scene_gains[1]<=4'd0;job_done<=0;
+   prefetch_complete<=0;line_finished<=0;slot_good<=0;slot_phase_good<=0;slot_setup<=0;slot_y_in_active<=0;scenes<=0;dup_prev_r<=2'b00;dup_next_r<=2'b00;scene_gains[0]<=4'd0;scene_gains[1]<=4'd0;job_done<=0;
    for(int j=0;j<5;j++)heads[j]<=0;
    for(int j=0;j<12;j++)slot_phase[j]<=0;
    for(int j=0;j<4;j++)slot_line[j]<=0;
@@ -137,7 +138,8 @@ module comb3d_board_worker #(
     slot_good[target_slot]<=fetched_identity_good;
     slot_phase_good[target_slot]<=fetched_identity_good&&fetch_phase_good;
     slot_setup[target_slot]<=fetch_done&&fetch_setup;
-    slot_phase[target_slot]<=fetch_done?fetch_phase:16'sd0;slot_y[target_slot]<={9'(target_row),1'(field_number)};
+    slot_phase[target_slot]<=fetch_done?fetch_phase:16'sd0;
+    slot_y_in_active[target_slot]<=(target_y>=10'd40)&&(target_y<10'd525);
     if(target_slot<4)slot_line[target_slot[1:0]]<=fetch_done?fetch_line:64'd0;
     if((!load_mode&&load_index==6)||(load_mode&&load_index==4))begin
      loading<=0;
@@ -146,7 +148,7 @@ module comb3d_board_worker #(
    end
    case(state)
     IDLE:if(job_valid&&job_ready)begin
-     scenes<=job_scene_pair_good;dup_prev_r<=job_dup_prev;dup_next_r<=job_dup_next;scene_gains[0]<=job_scene_gain_even;scene_gains[1]<=job_scene_gain_odd;references<=job_reference_valid;parity<=!job_reference_valid[2];row<=9'(FIRST_SLOT);slot_good<=0;slot_phase_good<=0;
+     scenes<=job_scene_pair_good;dup_prev_r<=job_dup_prev;dup_next_r<=job_dup_next;scene_gains[0]<=job_scene_gain_even;scene_gains[1]<=job_scene_gain_odd;references<=job_reference_valid;parity<=!job_reference_valid[2];row<=9'(FIRST_SLOT);slot_good<=0;slot_phase_good<=0;slot_y_in_active<=0;
      for(int j=0;j<5;j++)heads[j]<=0;
      loading<=0;waiting<=0;load_mode<=0;load_index<=0;state<=READ_EVEN;
     end
@@ -164,7 +166,7 @@ module comb3d_board_worker #(
        for(int j=1;j<5;j++)heads[j]<={1'b0,!heads[j][0]};
        state<=START_LINE;
       end else if(!parity&&references[3])begin
-       parity<=1;row<=9'(FIRST_SLOT);slot_good<=0;slot_phase_good<=0;
+       parity<=1;row<=9'(FIRST_SLOT);slot_good<=0;slot_phase_good<=0;slot_y_in_active<=0;
        for(int j=0;j<5;j++)heads[j]<=0;
        loading<=1;load_mode<=0;load_index<=0;state<=INITIAL_ROWS;
       end else begin state<=IDLE;job_done<=1;end

@@ -19,79 +19,194 @@ module ntsc_resampler_mac #(
 );
 
     // Group-delay correction gives each fractional phase an asymmetric impulse response.
-    (* ramstyle="M20K" *) logic [143:0] rom [0:1023];
-    initial $readmemb(COEFFICIENT_FILE, rom);
-    logic [143:0] coeff;
-    logic [191:0] samples;
-    (* multstyle = "dsp" *) logic signed [41:0] product [0:7];
-    logic signed [42:0] sum4 [0:3];
-    logic signed [43:0] sum2 [0:1];
-    logic signed [44:0] sum1;
-    logic [4:0] valid_pipe, good_pipe;
-    logic [1:0] group_pipe [0:4];
-    logic [7:0] phase_pipe [0:4];
-    logic [63:0] index_pipe [0:4];
-    logic signed [48:0] accumulator, total, rounded;
-    logic accumulated_good, advance;
-    assign advance = !out_valid || out_ready;
-    assign in_ready = advance && !reset;
-    always_comb begin
-        total = accumulator + {{4{sum1[44]}},sum1};
-        rounded = (total + 49'sd65536) >>> 17;
-    end
-    always_ff @(posedge clk) begin
-        if (reset) begin
-            valid_pipe <= 0;
-            good_pipe <= 0;
-            out_valid <= 0;
-            out_good <= 0;
-            out_clipped <= 0;
-            out_sample <= 0;
-            out_index <= 0;
-            out_phase <= 0;
-            accumulator <= 0;
-            accumulated_good <= 0;
-        end else if (advance) begin
-            valid_pipe <= {valid_pipe[3:0],in_valid};
-            good_pipe <= {good_pipe[3:0],in_good};
-            group_pipe[0] <= in_group;
-            phase_pipe[0] <= in_phase;
-            index_pipe[0] <= in_index;
-            for (int i=1;i<5;i++) begin
-                group_pipe[i] <= group_pipe[i-1];
-                phase_pipe[i] <= phase_pipe[i-1];
-                index_pipe[i] <= index_pipe[i-1];
-            end
-            if (in_valid) begin
-                coeff <= rom[{in_phase,in_group}];
-                samples <= in_samples;
-            end
-            for (int i=0;i<8;i++)
-                product[i] <= $signed(samples[i*24+:24]) * $signed(coeff[i*18+:18]);
-            for (int i=0;i<4;i++) sum4[i] <= {product[2*i][41],product[2*i]} + {product[2*i+1][41],product[2*i+1]};
-            for (int i=0;i<2;i++) sum2[i] <= {sum4[2*i][42],sum4[2*i]} + {sum4[2*i+1][42],sum4[2*i+1]};
-            sum1 <= {sum2[0][43],sum2[0]} + {sum2[1][43],sum2[1]};
-            out_valid <= 0;
-            if (valid_pipe[4]) begin
-                if (group_pipe[4] == 0) begin
-                    accumulator <= {{4{sum1[44]}},sum1};
-                    accumulated_good <= good_pipe[4];
+    // Split into Inner (groups 1,2: 512x120 = 3 M20Ks) and Outer (groups 0,3: 512x107 = 3 M20Ks)
+    // to eliminate non-constant sign-extension MSB waste (6 M20Ks vs 8 M20Ks, 100% bit-exact).
+    (* ramstyle="M20K" *) logic [119:0] rom_inner [0:511];
+    (* ramstyle="M20K" *) logic [106:0] rom_outer [0:511];
+    initial begin : init_roms
+        logic [143:0] tmp_rom [0:1023];
+        $readmemb(COEFFICIENT_FILE, tmp_rom);
+        for (int ph = 0; ph < 256; ph++) begin
+            for (int half = 0; half < 2; half++) begin
+                logic [143:0] wi, wo;
+                wi = tmp_rom[{ph[7:0], (half ? 2'd2 : 2'd1)}];
+                if (half == 0) begin
+                    rom_inner[{ph[7:0], 1'b0}] = {
+                        wi[7*18 +: 16], wi[6*18 +: 15], wi[5*18 +: 15], wi[4*18 +: 15],
+                        wi[3*18 +: 15], wi[2*18 +: 15], wi[1*18 +: 15], wi[0*18 +: 14]
+                    };
                 end else begin
-                    accumulator <= total;
-                    accumulated_good <= accumulated_good && good_pipe[4];
-                    if (group_pipe[4] == 3) begin
-                        out_valid <= 1;
-                        out_index <= index_pipe[4];
-                        out_phase <= phase_pipe[4];
-                        out_clipped <= rounded > 49'sd8388607 || rounded < -49'sd8388608;
-                        out_good <= accumulated_good && good_pipe[4] && rounded <= 49'sd8388607 && rounded >= -49'sd8388608;
-                        if (rounded > 49'sd8388607) out_sample <= 24'sh7fffff;
-                        else if (rounded < -49'sd8388608) out_sample <= 24'sh800000;
-                        else out_sample <= rounded[23:0];
-                    end
+                    rom_inner[{ph[7:0], 1'b1}] = {
+                        wi[0*18 +: 16], wi[1*18 +: 15], wi[2*18 +: 15], wi[3*18 +: 15],
+                        wi[4*18 +: 15], wi[5*18 +: 15], wi[6*18 +: 15], wi[7*18 +: 14]
+                    };
                 end
+                wo = tmp_rom[{ph[7:0], (half ? 2'd3 : 2'd0)}];
+                rom_outer[{ph[7:0], half[0]}] = {
+                    wo[7*18 +: 14], wo[6*18 +: 14], wo[5*18 +: 14], wo[4*18 +: 14],
+                    wo[3*18 +: 13], wo[2*18 +: 13], wo[1*18 +: 13], wo[0*18 +: 12]
+                };
             end
         end
     end
-assign drain_idle=!(|valid_pipe)&&!out_valid&&!in_valid;
+
+    logic [119:0] rom_inner_q;
+    logic [106:0] rom_outer_q;
+    logic [191:0] samples;
+    logic v0, v1, v2, good0, good1, good2, emit_pend, accumulated_good;
+    logic [1:0] grp0, grp1, grp2;
+    logic [7:0] ph0, ph1, emit_ph;
+    logic [63:0] idx0, idx1, emit_idx;
+    logic signed [48:0] accumulator;
+    wire advance = !out_valid || out_ready;
+    assign in_ready = advance && !reset;
+
+    wire signed [17:0] in_k [0:7];
+    assign in_k[0] = {{4{rom_inner_q[13]}},  rom_inner_q[0   +: 14]};
+    assign in_k[1] = {{3{rom_inner_q[28]}},  rom_inner_q[14  +: 15]};
+    assign in_k[2] = {{3{rom_inner_q[43]}},  rom_inner_q[29  +: 15]};
+    assign in_k[3] = {{3{rom_inner_q[58]}},  rom_inner_q[44  +: 15]};
+    assign in_k[4] = {{3{rom_inner_q[73]}},  rom_inner_q[59  +: 15]};
+    assign in_k[5] = {3'b000,                rom_inner_q[74  +: 15]};
+    assign in_k[6] = {3'b000,                rom_inner_q[89  +: 15]};
+    assign in_k[7] = {2'b00,                 rom_inner_q[104 +: 16]};
+
+    wire signed [17:0] out_i [0:7];
+    assign out_i[0] = {{6{rom_outer_q[11]}},  rom_outer_q[0  +: 12]};
+    assign out_i[1] = {{5{rom_outer_q[24]}},  rom_outer_q[12 +: 13]};
+    assign out_i[2] = {{5{rom_outer_q[37]}},  rom_outer_q[25 +: 13]};
+    assign out_i[3] = {{5{rom_outer_q[50]}},  rom_outer_q[38 +: 13]};
+    assign out_i[4] = {{4{rom_outer_q[64]}},  rom_outer_q[51 +: 14]};
+    assign out_i[5] = {{4{rom_outer_q[78]}},  rom_outer_q[65 +: 14]};
+    assign out_i[6] = {{4{rom_outer_q[92]}},  rom_outer_q[79 +: 14]};
+    assign out_i[7] = {{4{rom_outer_q[106]}}, rom_outer_q[93 +: 14]};
+
+    // Split into two parallel 4-DSP hard chainout cascades (k=0..3 and k=4..7)
+    // so each chain spans only 4 DSPs (~8.0 ns << 12.5 ns @ 80 MHz, > +4.3 ns slack).
+    wire [63:0] chain_lo [0:4];
+    wire [63:0] chain_hi [0:4];
+    wire [63:0] dsp_lo, dsp_hi;
+    assign chain_lo[0] = 64'd0;
+    assign chain_hi[0] = 64'd0;
+    wire dsp_in_ce  = advance && v0 && !reset;
+    wire dsp_out_ce = advance && v1 && !reset;
+
+    for (genvar k = 0; k < 8; k++) begin : mac_chain
+        localparam bit IS_HEAD = (k == 0) || (k == 4);
+        localparam bit IS_TAIL = (k == 3) || (k == 7);
+        wire signed [17:0] ck = (grp0 == 2'd1) ? in_k[k] :
+                                (grp0 == 2'd2) ? in_k[7 - k] : out_i[k];
+        wire signed [26:0] ax_w = {{9{ck[17]}}, ck};
+        wire signed [26:0] ay_w = {{3{samples[k*24+23]}}, samples[k*24 +: 24]};
+        wire [63:0] res_w;
+        tennm_mac #(
+            .operation_mode("m27x27"),
+            .ax_width(27),
+            .ay_scan_in_width(27),
+            .signed_max("true"),
+            .signed_may("true"),
+            .result_a_width(64),
+            .chain_inout_width(64),
+            .use_chainadder(IS_HEAD ? "false" : "true"),
+            .ax_clken("0"),
+            .ay_scan_in_clken("0"),
+            .accumulate_clken("no_reg"),
+            .output_clken(IS_TAIL ? "1" : "no_reg"),
+            .clear_type("none")
+        ) dsp_u (
+            .clk(clk),
+            .clr(2'b00),
+            .ena(IS_TAIL ? {1'b0, dsp_out_ce, dsp_in_ce} : {2'b00, dsp_in_ce}),
+            .accumulate(1'b0),
+            .ax(ax_w),
+            .ay(ay_w),
+            .chainin((k < 4) ? chain_lo[k] : chain_hi[k - 4]),
+            .chainout((k < 4) ? chain_lo[k + 1] : chain_hi[k - 3]),
+            .resulta(res_w)
+        );
+        if (k == 3) assign dsp_lo = res_w;
+        if (k == 7) assign dsp_hi = res_w;
+    end
+
+    wire signed [45:0] sum8 = $signed(dsp_lo[44:0]) + $signed(dsp_hi[44:0]);
+    wire signed [48:0] sum8_ext = {{3{sum8[45]}}, sum8};
+    wire signed [32:0] rounded = ($signed(accumulator[48:16]) + 33'sd1) >>> 1;
+    wire clip_hi = rounded > 33'sd8388607;
+    wire clip_lo = rounded < -33'sd8388608;
+
+    always_ff @(posedge clk) begin
+        if (advance) begin
+            rom_inner_q <= rom_inner[{in_phase, in_group[1]}];
+            rom_outer_q <= rom_outer[{in_phase, in_group[1]}];
+            if (in_valid) samples <= in_samples;
+        end
+        if (reset) begin
+            v0 <= 1'b0;
+            v1 <= 1'b0;
+            v2 <= 1'b0;
+            good0 <= 1'b0;
+            good1 <= 1'b0;
+            good2 <= 1'b0;
+            grp0 <= 2'd0;
+            grp1 <= 2'd0;
+            grp2 <= 2'd0;
+            ph0 <= 8'd0;
+            ph1 <= 8'd0;
+            idx0 <= 64'd0;
+            idx1 <= 64'd0;
+            emit_pend <= 1'b0;
+            emit_ph <= 8'd0;
+            emit_idx <= 64'd0;
+            accumulator <= 49'sd0;
+            out_valid <= 1'b0;
+            out_good <= 1'b0;
+            out_clipped <= 1'b0;
+            out_sample <= 24'sd0;
+            out_index <= 64'd0;
+            out_phase <= 8'd0;
+            accumulated_good <= 1'b0;
+        end else if (advance) begin
+            v0 <= in_valid;
+            if (in_valid) begin
+                good0 <= in_good;
+                grp0 <= in_group;
+                if (in_group == 2'd3) begin
+                    ph0 <= in_phase;
+                    idx0 <= in_index;
+                end
+            end
+            v1 <= v0;
+            if (v0) begin
+                good1 <= good0;
+                grp1 <= grp0;
+                if (grp0 == 2'd3) begin
+                    ph1 <= ph0;
+                    idx1 <= idx0;
+                end
+            end
+            v2 <= v1;
+            if (v1) begin
+                good2 <= good1;
+                grp2 <= grp1;
+                if (grp1 == 2'd3) begin
+                    emit_idx <= idx1;
+                    emit_ph <= ph1;
+                end
+            end
+            if (v2) begin
+                accumulator <= (grp2 == 2'd0) ? sum8_ext : (accumulator + sum8_ext);
+                accumulated_good <= (grp2 == 2'd0) ? good2 : (accumulated_good && good2);
+            end
+            emit_pend <= v2 && (grp2 == 2'd3);
+            out_valid <= emit_pend;
+            if (emit_pend) begin
+                out_index <= emit_idx;
+                out_phase <= emit_ph;
+                out_clipped <= clip_hi || clip_lo;
+                out_good <= accumulated_good && !clip_hi && !clip_lo;
+                out_sample <= clip_hi ? 24'sh7fffff : (clip_lo ? 24'sh800000 : rounded[23:0]);
+            end
+        end
+    end
+assign drain_idle = !v0 && !v1 && !v2 && !emit_pend && !out_valid && !in_valid;
 endmodule

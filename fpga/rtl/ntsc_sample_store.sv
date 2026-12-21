@@ -55,7 +55,7 @@ module ntsc_sample_store (
     wire [8:0] row_base=read_start[11:3];
     wire [8:0] row_next=row_base+9'd1;
     for (genvar b=0;b<8;b++) begin: banks
-        (* ramstyle="M20K" *) logic [24:0] memory [0:511];
+        (* ramstyle="M20K, no_rw_check" *) logic [24:0] memory [0:511];
         wire [8:0] row_address=(3'(b)<read_start[2:0])?row_next:row_base;
         always_ff @(posedge clk) begin
             if (sample_valid && !reset && sample_index[2:0] == 3'(b))

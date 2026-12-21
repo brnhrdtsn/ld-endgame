@@ -32,11 +32,14 @@ module comb3d_ingest_scene_gate (
  output wire         idle
 );
  // 8 banks x 1024 slots x 10 bits = 81,920 bits -> exactly 4 M20Ks (SDP).
- // Address = {bank[2:0], row_idx[4:0], col_idx[4:0]} with row_idx 0..29, col_idx 0..31.
+ // Rows 0..29 ({bank[2:0], row_idx[4:0], col_idx[4:0]}) hold 30x32 LP7 samples;
+ // unused row 30 ({bank[2:0], 5'd30, row_idx[4:0]}[0]) stores per-bank row_written flags
+ // (eliminating 240 FFs + 240:1 mux + 240 write-enable LUTs with 0 extra M20Ks!).
  (* ramstyle = "M20K, no_rw_check" *) logic [9:0] lp_ram [0:8191];
-
- // Track which of the 30 sampled rows were completed for each bank (guards dropped lines).
- logic [29:0] row_written [0:7];
+ logic [7:0] bank_seen;
+ logic       clr_active, mark_row_pend;
+ logic [2:0] clr_bank, mark_bank;
+ logic [4:0] clr_row, mark_row;
 
  // ---------------------------------------------------------------------------
  // 1. Ingest-side zero-DSP shift-add LP7 sampler (30 rows x 32 cols = 960 pts)
@@ -73,14 +76,30 @@ module comb3d_ingest_scene_gate (
 
  always_ff @(posedge clk) begin
   if (reset) begin
-   col_idx    <= 5'd0;
-   next_col_x <= 10'd141;
-   sg         <= 6'd0;
+   col_idx       <= 5'd0;
+   next_col_x    <= 10'd141;
+   sg            <= 6'd0;
+   bank_seen     <= 8'd0;
+   clr_active    <= 1'b0;
+   clr_bank      <= 3'd0;
+   clr_row       <= 5'd0;
+   mark_row_pend <= 1'b0;
+   mark_bank     <= 3'd0;
+   mark_row      <= 5'd0;
    for (int k = 0; k < 6; k++) sr[k] <= 14'sd0;
-   for (int b = 0; b < 8; b++) row_written[b] <= 30'd0;
   end else begin
+   if (mark_row_pend && !hit_col) begin
+    mark_row_pend <= 1'b0;
+   end
    if (cap_new_field) begin
-    row_written[cap_bank] <= 30'd0;
+    bank_seen[cap_bank] <= 1'b1;
+    clr_active          <= 1'b1;
+    clr_bank            <= cap_bank;
+    clr_row             <= 5'd0;
+    if (mark_bank == cap_bank) mark_row_pend <= 1'b0;
+   end else if (clr_active && !hit_col && !mark_row_pend) begin
+    if (clr_row == 5'd29) clr_active <= 1'b0;
+    else                  clr_row    <= clr_row + 5'd1;
    end
    if (cap_valid) begin
     if (cap_pixel == 10'd0) begin
@@ -94,8 +113,10 @@ module comb3d_ingest_scene_gate (
      sg    <= (cap_pixel == 10'd0) ? {5'd0, cap_good} : {sg[4:0], cap_good};
      if (cap_pixel == next_col_x) begin
       if (col_idx == 5'd31) begin
-       row_written[cap_bank][row_idx] <= 1'b1;
-       next_col_x <= 10'd1023;
+       mark_row_pend <= 1'b1;
+       mark_bank     <= cap_bank;
+       mark_row      <= row_idx;
+       next_col_x    <= 10'd1023;
       end else begin
        col_idx    <= col_idx + 5'd1;
        next_col_x <= next_col_x + 10'd24;
@@ -117,20 +138,30 @@ module comb3d_ingest_scene_gate (
  logic [2:0] b_c [0:1], b_p [0:1], b_n [0:1];
  logic [9:0] idx;            // 0..959 ({row_idx[4:0], col_idx[4:0]})
  logic [1:0] sub;            // 0 = read center, 1 = read prev, 2 = read next
+ logic       row_chk;        // 1 = read row_written flag from row 30 before row's 32 cols
  logic       issue_active;
 
- logic       pipe_v, pipe_last, pipe_row_ok;
+ logic       pipe_v, pipe_last, pipe_is_chk, pipe_bank_seen;
  logic [1:0] pipe_sub;
+ logic [2:0] row_ok_vec;
 
  wire [2:0] cur_c_bank = b_c[pass];
  wire [2:0] cur_p_bank = b_p[pass];
  wire [2:0] cur_n_bank = b_n[pass];
  wire [2:0] rd_bank    = (sub == 2'd0) ? cur_c_bank : (sub == 2'd1) ? cur_p_bank : cur_n_bank;
- wire [12:0] rd_addr   = {rd_bank, idx};
+ wire [12:0] rd_addr   = {rd_bank, row_chk ? {5'd30, idx[9:5]} : idx};
+
+ wire        lp_we = hit_col || mark_row_pend || clr_active;
+ wire [12:0] lp_wa = hit_col       ? wr_addr :
+                     mark_row_pend ? {mark_bank, 5'd30, mark_row} :
+                                     {clr_bank,  5'd30, clr_row};
+ wire [9:0]  lp_wd = hit_col       ? wr_data :
+                     mark_row_pend ? 10'd1   :
+                                     10'd0;
 
  logic [9:0] ram_q;
  always_ff @(posedge clk) begin
-  if (hit_col) lp_ram[wr_addr] <= wr_data;
+  if (lp_we) lp_ram[lp_wa] <= lp_wd;
   ram_q <= lp_ram[rd_addr];
  end
 
@@ -205,11 +236,14 @@ module comb3d_ingest_scene_gate (
    pass_en             <= 2'b00;
    idx                 <= 10'd0;
    sub                 <= 2'd0;
+   row_chk             <= 1'b1;
    issue_active        <= 1'b0;
    pipe_v              <= 1'b0;
    pipe_last           <= 1'b0;
-   pipe_row_ok         <= 1'b0;
+   pipe_is_chk         <= 1'b0;
+   pipe_bank_seen      <= 1'b0;
    pipe_sub            <= 2'd0;
+   row_ok_vec          <= 3'd0;
    c_ok_r              <= 1'b0;
    p_ok_r              <= 1'b0;
    c_val_r             <= 9'sd0;
@@ -264,6 +298,7 @@ module comb3d_ingest_scene_gate (
       fg_sum_n            <= 20'd0;
       idx                 <= 10'd0;
       sub                 <= 2'd0;
+      row_chk             <= 1'b1;
       if (ev_en) begin
        pass         <= 1'b0;
        issue_active <= 1'b1;
@@ -279,34 +314,43 @@ module comb3d_ingest_scene_gate (
     end
 
     S_SCAN: begin
-     pipe_v      <= issue_active;
-     pipe_sub    <= sub;
-     pipe_row_ok <= row_written[rd_bank][idx[9:5]];
-     pipe_last   <= issue_active && (idx == 10'd959) && (sub == 2'd2);
+     pipe_v         <= issue_active;
+     pipe_is_chk    <= row_chk;
+     pipe_sub       <= sub;
+     pipe_bank_seen <= bank_seen[rd_bank];
+     pipe_last      <= issue_active && !row_chk && (idx == 10'd959) && (sub == 2'd2);
 
      if (issue_active) begin
       if (sub == 2'd2) begin
        sub <= 2'd0;
-       if (idx == 10'd959) issue_active <= 1'b0;
-       else                idx <= idx + 10'd1;
+       if (row_chk) begin
+        row_chk <= 1'b0;
+       end else if (idx == 10'd959) begin
+        issue_active <= 1'b0;
+       end else begin
+        idx <= idx + 10'd1;
+        if (idx[4:0] == 5'd31) row_chk <= 1'b1;
+       end
       end else begin
        sub <= sub + 2'd1;
       end
      end
 
      if (pipe_v) begin
-      if (pipe_sub == 2'd0) begin
-       c_ok_r  <= ram_q[9] && pipe_row_ok;
+      if (pipe_is_chk) begin
+       row_ok_vec[pipe_sub] <= ram_q[0] && pipe_bank_seen;
+      end else if (pipe_sub == 2'd0) begin
+       c_ok_r  <= ram_q[9] && row_ok_vec[0];
        c_val_r <= $signed(ram_q[8:0]);
       end else if (pipe_sub == 2'd1) begin
-       p_ok_r  <= ram_q[9] && pipe_row_ok;
+       p_ok_r  <= ram_q[9] && row_ok_vec[1];
        p_val_r <= $signed(ram_q[8:0]);
       end else begin
        logic               n_ok, ok, keep;
        logic signed [8:0]  n_val;
        logic signed [9:0]  dp_s, dn_s;
        logic [9:0]         dp, dn, min_d;
-       n_ok  = ram_q[9] && pipe_row_ok;
+       n_ok  = ram_q[9] && row_ok_vec[2];
        n_val = $signed(ram_q[8:0]);
        ok    = c_ok_r && p_ok_r && n_ok;
        dp_s  = 10'(c_val_r) - 10'(p_val_r);
@@ -343,6 +387,7 @@ module comb3d_ingest_scene_gate (
        pass         <= 1'b1;
        idx          <= 10'd0;
        sub          <= 2'd0;
+       row_chk      <= 1'b1;
        issue_active <= 1'b1;
        all_cnt      <= 10'd0;
        fg_cnt       <= 10'd0;

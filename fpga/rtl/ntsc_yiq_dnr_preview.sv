@@ -1,25 +1,13 @@
-// Active-line 3-row rolling YIQ buffer + zero-ringing Shadow-Weighted 5x3
-// Patch-NLM (Y) + Joint-Luma-Gated 5x3 C-NR (I/Q, horizontal stride 4) +
-// 13-tap De-Halo + 13-tap Luma-Guided Joint Bilateral Chroma (#5) +
-// YIQ->RGB8 output matrix. Zero DDR; 80 MHz clk I/O + 240 MHz fast_clk
-// 1-lane serial compute engine (1:3 phase-aligned core_pll clocks).
+// Active-line 3-row rolling YIQ buffer + Phase 2 PQ Preview Engine:
+//   - B5: RF-Envelope-Driven Heteroscedastic f^2-Subband Wiener Luma Denoiser
+//         (auto back-porch MAD noise floor + 7-tap Y_low/Y_hi splitter + 3x5 local variance Wiener)
+//   - Chroma 2-Pass Zero-Phase IIR + Joint-Luma-Gated 5x3 Shadow Chroma Bilateral + #2++ Ultra-Dark Coring
+//   - C3v2: 17-Tap Symmetric Bright+Dark Plateau-Verified De-Halo
+//   - B4c: 13-Tap Matched-LPF Chroma-from-Luma (CfL) Super-Resolution (with R^2 neutrality & gamut clamp)
+//   - C4: Direct 10-bit YCbCr10 / legacy RGB8+Bayer output with Broadcast AGC matrix calibration
 //
-// Each active pixel is time-folded across 14 fast_clk cycles (800*14 + 2400
-// S_BWD + ~220 overhead = ~13,820 fast clocks = ~4,607 core clocks < 5,084
-// core clocks/line = ~10% real-time headroom; >1,100 fast clk margin at -2% CLV):
-//   - S_BWD runs at 3 fast_clk/px (= 800 core clocks) with 1-op/cycle 240 MHz
-//     stages and 3 shared blend_q5 DSPs.
-//   - S_RUN collapses all 14 active Y/C bilateral taps into ONE serial lane
-//     (3 multipliers, 1 weight engine, 3 cap8_abs13, 4 smooth121_8, 1-M20K sr_y
-//     + 2-M20K sr_iq).
-//   - S4/S5 normalization shares ONE 10x5 + ONE 21x16 multiplier across Y/I/Q.
-//   - 13-tap De-Halo + 13-tap JB-Chroma (#5) share 2-M20K circular dh_mem,
-//     1-tap/clk serial min/max + 1-lane JB-Chroma, 1 shared 5x5 multiplier,
-//     and 1 shared 22x14 + 13x6 multiplier for JB norm/blend.
-//   - S7 YIQ->RGB8 + S_PREFILL calibration share ONE registered 14x14 DSP.
-// Every 240 MHz stage is cleanly pipelined (<=2-3 LUT levels, DSP-to-FF,
-// registered pipe_en_f) for clean 0.000 ns TNS timing closure.
-// 100% bit-exact (0-LSB diff) vs the original 80 MHz unrolled implementation.
+// Zero DDR; 80 MHz clk I/O + 240 MHz fast_clk 1-lane serial compute engine (1:3 phase-aligned core_pll).
+// Every 240 MHz stage is cleanly pipelined (<=2-3 LUT levels, FF->DSP->FF, registered pipe_en_f).
 module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OUTPUT_YCBCR10 = 0)(
  input logic clk,
  input wire  fast_clk,
@@ -29,10 +17,14 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
  input logic [1:0] dnr_y_mode, dnr_c_mode,
  input logic [1:0] dehalo_mode = 2'd0,
  input logic [1:0] cti_mode = 2'd0,
+ input logic cfl_en = 1'b0,
+ input logic b5_wiener_en = 1'b0,
+ input logic [3:0] b5_slope = 4'd4,
  output logic [1:0] dnr_y_applied, dnr_c_applied,
  output logic [1:0] dehalo_applied,
  output logic [1:0] cti_applied,
  output logic ire0_applied,
+ output logic [7:0] b5_sig_h0,
  input logic in_valid, output wire in_ready,
  input logic signed [26:0] in_y_iq, in_i_iq, in_q_iq,
  input logic in_luma_good, in_good, in_field_known, in_parity,
@@ -64,34 +56,6 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
   abs13 = m[11:0];
  endfunction
 
- function automatic logic [7:0] cap8_abs13(input logic signed [12:0] v);
-  logic [11:0] a;
-  a = abs13(v);
-  cap8_abs13 = (a >= 12'd255) ? 8'd255 : a[7:0];
- endfunction
-
- function automatic logic [7:0] smooth121_8(input logic [7:0] a, b, c);
-  logic [9:0] s;
-  s = 10'(a) + (10'(b) << 1) + 10'(c) + 10'd2;
-  smooth121_8 = s[9:2];
- endfunction
-
- function automatic logic [4:0] jb_gauss_lut(input logic [3:0] idx);
-  case (idx)
-   4'd0:  jb_gauss_lut = 5'd16;
-   4'd1:  jb_gauss_lut = 5'd15;
-   4'd2:  jb_gauss_lut = 5'd14;
-   4'd3:  jb_gauss_lut = 5'd11;
-   4'd4:  jb_gauss_lut = 5'd8;
-   4'd5:  jb_gauss_lut = 5'd6;
-   4'd6:  jb_gauss_lut = 5'd4;
-   4'd7:  jb_gauss_lut = 5'd2;
-   4'd8:  jb_gauss_lut = 5'd1;
-   4'd9:  jb_gauss_lut = 5'd1;
-   default: jb_gauss_lut = 5'd0;
-  endcase
- endfunction
-
  function automatic logic [4:0] clamp16(input logic signed [13:0] v);
   if (v <= 14'sd0) clamp16 = 5'd0;
   else if (v >= 14'sd16) clamp16 = 5'd16;
@@ -116,46 +80,6 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
   if (r > 17'sd4095) q8_to_q5 = 13'sd4095;
   else if (r < -17'sd4096) q8_to_q5 = -13'sd4096;
   else q8_to_q5 = r[12:0];
- endfunction
-
- function automatic logic signed [15:0] iir_step_q8(
-  input logic signed [15:0] state_q8,
-  input logic signed [15:0] target_q8,
-  input logic [2:0] alpha_q4
- );
-  logic signed [16:0] d, res;
-  logic signed [19:0] prod;
-  d = 17'(target_q8) - 17'(state_q8);
-  case (alpha_q4)
-   3'd1: prod = 20'(d);
-   3'd2: prod = 20'(d) <<< 1;
-   3'd3: prod = (20'(d) <<< 1) + 20'(d);
-   3'd4: prod = 20'(d) <<< 2;
-   default: prod = 20'sd0;
-  endcase
-  res = 17'(state_q8) + 17'((prod + 20'sd8) >>> 4);
-  if (res > 17'sd32767) iir_step_q8 = 16'sd32767;
-  else if (res < -17'sd32768) iir_step_q8 = -16'sd32768;
-  else iir_step_q8 = res[15:0];
- endfunction
-
- // Split iir_step_q8 helper for 240 MHz: part 1 computes (alpha * (target - state) + 8) >>> 4
- function automatic logic signed [16:0] iir_delta_q8(
-  input logic signed [15:0] state_q8,
-  input logic signed [15:0] target_q8,
-  input logic [2:0] alpha_q4
- );
-  logic signed [16:0] d;
-  logic signed [19:0] prod;
-  d = 17'(target_q8) - 17'(state_q8);
-  case (alpha_q4)
-   3'd1: prod = 20'(d);
-   3'd2: prod = 20'(d) <<< 1;
-   3'd3: prod = (20'(d) <<< 1) + 20'(d);
-   3'd4: prod = 20'(d) <<< 2;
-   default: prod = 20'sd0;
-  endcase
-  iir_delta_q8 = 17'((prod + 20'sd8) >>> 4);
  endfunction
 
  function automatic logic signed [15:0] clamp16s(input logic signed [16:0] res);
@@ -191,90 +115,77 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
   next_bank = b + 2'd1;
  endfunction
 
- function automatic logic [6:0] mul_sp_14ph(input logic [3:0] ph, input logic [4:0] rw);
-  logic [6:0] r;
-  r = {2'd0, rw};
-  case (ph)
-   4'd0, 4'd2, 4'd11, 4'd13: mul_sp_14ph = r;
-   4'd1, 4'd12:              mul_sp_14ph = r << 1;
-   4'd3, 4'd5, 4'd8, 4'd10:  mul_sp_14ph = (r << 1) + r;
-   4'd6, 4'd7:               mul_sp_14ph = r << 2;
-   default:                  mul_sp_14ph = (r << 2) + (r << 1);
-  endcase
+ function automatic logic [1:0] next_cbank(input logic [1:0] b);
+  next_cbank = (b == 2'd2) ? 2'd0 : (b + 2'd1);
  endfunction
 
- function automatic logic [6:0] mul_sp_c_14ph(input logic [3:0] ph, input logic [4:0] rw);
-  logic [6:0] r;
-  r = {2'd0, rw};
-  if (ph <= 4'd2 || ph >= 4'd11) mul_sp_c_14ph = (r << 1) + r;
-  else                           mul_sp_c_14ph = r << 2;
+ function automatic logic signed [8:0] clamp9s(input logic signed [13:0] v);
+  if (v > 14'sd255) clamp9s = 9'sd255;
+  else if (v < -14'sd256) clamp9s = -9'sd256;
+  else clamp9s = v[8:0];
  endfunction
 
- function automatic logic signed [11:0] core_dark_ch(
-  input logic signed [11:0] c_val,
-  input logic [4:0] keep5
- );
-  logic signed [17:0] acc;
-  if (keep5 >= 5'd16) return c_val;
-  acc = (keep5[0] ? 18'(c_val)         : 18'sd0)
-      + (keep5[1] ? (18'(c_val) <<< 1) : 18'sd0)
-      + (keep5[2] ? (18'(c_val) <<< 2) : 18'sd0)
-      + (keep5[3] ? (18'(c_val) <<< 3) : 18'sd0)
-      + 18'sd8;
-  return 12'(acc >>> 4);
+ function automatic logic signed [9:0] clamp10s(input logic signed [13:0] v);
+  if (v > 14'sd511) clamp10s = 10'sd511;
+  else if (v < -14'sd512) clamp10s = -10'sd512;
+  else clamp10s = v[9:0];
  endfunction
 
- function automatic logic [37:0] pick_bank(
-  input logic [1:0] b, input logic [37:0] d0, d1, d2, d3
+ function automatic logic signed [9:0] pick_yh_bank(
+  input logic [1:0] b, input logic [1:0][9:0] d01, input logic [1:0][9:0] d23
  );
   case (b)
-   2'd0: pick_bank = d0;
-   2'd1: pick_bank = d1;
-   2'd2: pick_bank = d2;
-   default: pick_bank = d3;
+   2'd0: pick_yh_bank = $signed(d01[0]);
+   2'd1: pick_yh_bank = $signed(d01[1]);
+   2'd2: pick_yh_bank = $signed(d23[0]);
+   default: pick_yh_bank = $signed(d23[1]);
+  endcase
+ endfunction
+
+ function automatic logic [37:0] pick_bank3(
+  input logic [1:0] b, input logic [37:0] d0, d1, d2
+ );
+  case (b)
+   2'd0: pick_bank3 = d0;
+   2'd1: pick_bank3 = d1;
+   default: pick_bank3 = d2;
   endcase
  endfunction
 
  // ---------------------------------------------------------------------------
- // Reciprocal ROMs (240 MHz fast_clk, 1 M20K each)
+ // Merged 1024x13 Reciprocal ROM (240 MHz fast_clk, 1 M20K instead of 2!):
+ //   [0..511]:    cfl_recip_rom (13b) — read ONLY at cfl_active && cfl_st==3 (slot 9 mod 14)
+ //   [512..1023]: recip_rom     (10b) — read ONLY at s4_v       && s4_step==3 (slot 5 mod 14)
  // ---------------------------------------------------------------------------
- (* ramstyle = "M20K" *) logic [12:0] jb_recip_rom [0:511];
+ (* ramstyle = "M20K" *) logic [12:0] shared_recip_rom [0:1023];
  initial begin
   for (int i = 0; i < 512; i++) begin
-   if (i < 16) jb_recip_rom[i] = 13'd4096;
-   else        jb_recip_rom[i] = 13'(65536 / i);
-  end
- end
-
- (* ramstyle = "M20K" *) logic [9:0] recip_rom [0:511];
- initial begin
-  for (int i = 0; i < 512; i++) begin
-   if (i == 0) recip_rom[i] = 10'd0;
+   if (i < 16) shared_recip_rom[i] = 13'd4096;
+   else        shared_recip_rom[i] = 13'(65536 / i);
+   if (i == 0) shared_recip_rom[512 + i] = 13'd0;
    else begin
     int val;
     val = (65536 + i) / (2 * i + 1);
-    recip_rom[i] = (val > 1023) ? 10'd1023 : val[9:0];
+    shared_recip_rom[512 + i] = (val > 1023) ? 13'd1023 : {3'd0, val[9:0]};
    end
   end
  end
 
  // ---------------------------------------------------------------------------
- // M20K Line & Window Memories (ALL single-clock fast_clk!)
+ // M20K Line & Window Memories (ALL single-clock fast_clk -> 15 M20Ks instead of 20!)
  // ---------------------------------------------------------------------------
  (* ramstyle = "M20K, no_rw_check" *) logic [37:0] bank0 [0:799];
  (* ramstyle = "M20K, no_rw_check" *) logic [37:0] bank1 [0:799];
  (* ramstyle = "M20K, no_rw_check" *) logic [37:0] bank2 [0:799];
- (* ramstyle = "M20K, no_rw_check" *) logic [37:0] bank3 [0:799];
- (* ramstyle = "M20K, no_rw_check" *) logic [38:0] iir_fwd [0:2047];
- (* ramstyle = "M20K, no_rw_check" *) logic [39:0] iir_v   [0:799];
- (* ramstyle = "M20K, no_rw_check" *) logic [38:0] sr_y_mem [0:31];
- (* ramstyle = "M20K, no_rw_check" *) logic [37:0] sr_iq_lo [0:31];
- (* ramstyle = "M20K, no_rw_check" *) logic [36:0] sr_iq_hi [0:31];
- (* ramstyle = "M20K, no_rw_check" *) logic [37:0] dh_mem_lo [0:15];
- (* ramstyle = "M20K, no_rw_check" *) logic [11:0] dh_mem_hi [0:15];
+ (* ramstyle = "M20K, no_rw_check" *) logic [19:0] iir_fwd [0:2047]; // 10b bounded Q5 deltas {df_i[9:0], df_q[9:0]} (2 M20Ks)
+ (* ramstyle = "M20K, no_rw_check" *) logic [39:0] iir_v   [0:799];  // {lg, cg, raw_y, iv_q5, qv_q5}
+ (* ramstyle = "M20K, no_rw_check" *) logic [3:0][9:0] dh_mem_lo [0:31]; // [3]=cfl_ylp9, [2:0]={4'd0,lg,cg,y_filt,i_filt} (1 M20K)
+ (* ramstyle = "M20K, no_rw_check" *) logic [31:0] dh_mem_hi [0:31]; // {q_filt, plat4, spr8} (1 M20K)
+ (* ramstyle = "M20K, no_rw_check" *) logic [1:0][9:0] yh_b01 [0:1023]; // [0..796]=y_hi, [800..999]=lg_quad4 (1 M20K)
+ (* ramstyle = "M20K, no_rw_check" *) logic [1:0][9:0] yh_b23 [0:1023]; // [0..796]=y_hi, [800..999]=lg_quad4 (1 M20K)
 
  // ===========================================================================
- // SECTION 1: 80 MHz (clk) Input Capture, Forward IIR, Job Dispatch & Output
+ // SECTION 1: 80 MHz (clk) Input Capture, Forward Chroma IIR, B5 Y_hi & Output
  // ===========================================================================
  logic collecting;
  logic [9:0] expected_pixel;
@@ -284,19 +195,22 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
 
  logic have_prev, have_cur;
  logic [1:0] bank_prev, bank_cur, bank_wr;
+ logic [1:0] c_bank_cur, c_bank_wr;
  logic [8:0] cur_slot;
  logic cur_parity, cur_setup;
  logic [63:0] cur_field_id, cur_line_id;
  logic flush_after_emit, clear_after_emit;
 
- // Active job metadata (written on 80 MHz clk while job_busy_80==0, captured into fast_clk regs at S_IDLE!)
- logic [1:0] e_top_bank, e_mid_bank, e_bot_bank;
+ logic [1:0] e_top_bank, e_mid_bank, e_bot_bank, e_mid_cbank;
  logic [8:0] e_slot;
  logic e_parity, e_setup;
  logic [63:0] e_field_id, e_line_id;
  logic [1:0] y_mode_active, c_mode_active, dehalo_mode_active, cti_mode_active;
+ logic cfl_en_active, b5_en_active;
+ logic [3:0] b5_slope_active;
  logic [8:0] e_luma_gain, e_chroma_gain;
- logic [1:0] bwd_bank_job;
+ logic [1:0] bwd_cbank_job;
+ logic bwd_fwd_bank_job;
  logic bwd_first_line_job, bwd_launch_prefill_job, job_is_bwd;
 
  assign dnr_y_applied = y_mode_active;
@@ -305,7 +219,12 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
  assign cti_applied = cti_mode_active;
  assign ire0_applied = ~e_setup;
 
- // 80 MHz <-> 240 MHz synchronous toggle bridges
+ wire [8:0] e_slot_rel = e_slot - 9'd21;
+ assign out_parity      = e_parity;
+ assign out_field_start = e_field_id;
+ assign out_line_index  = e_line_id;
+ assign out_y           = {e_slot_rel[7:0], 1'b0};
+
  logic job_busy_80;
  logic job_start_tog_80, job_done_tog_80;
  logic job_start_tog_240, job_done_tog_240;
@@ -317,7 +236,42 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
 
  logic f80_tog, f240_tog;
  logic [10:0] f80_wa;
- logic [38:0] f80_wd;
+ logic [19:0] f80_wd;
+
+ logic yh80_tog, yh240_tog;
+ logic [1:0] yh80_bank;
+ logic [9:0] yh80_addr;
+ logic signed [9:0] yh80_val;
+
+ logic [2:0] lg_quad_buf;
+ logic lg80_tog, lg240_tog;
+ logic [1:0] lg80_bank;
+ logic [9:0] lg80_addr;
+ logic [3:0] lg80_quad;
+
+ // 80 MHz B5 7-tap [1,4,7,8,7,4,1]/32 Y_low/Y_hi splitter + back-porch MAD noise floor
+ logic signed [11:0] b5_ysr [0:6];
+ logic [1:0] b5_wr_flush;
+ logic [1:0] b5_flush_bank;
+ logic [9:0] b5_flush_addr;
+ logic signed [11:0] b5_flush_y;
+
+ logic        bp_have_field, bp_new_field;
+ logic [8:0]  bp_prev_slot;
+ logic [7:0]  bp_line_cnt;
+ logic signed [9:0] bp_sr [0:7];
+ logic [7:0]  bp_ok_sr;
+ logic [16:0] bp_acc;
+ logic [9:0]  bp_cnt;
+ logic [7:0]  bp_meas_p2;
+ logic        bp_updated, bp_ever_locked;
+ logic        bp_s1_v, bp_s1_lg, bp_s1_last;
+ logic signed [9:0] bp_s1_yh;
+ logic        bp_s2_v;
+ logic [7:0]  bp_s2_meas;
+ logic [7:0]  sig_h0_q6;
+ logic [11:0] sig2_h0_q8;
+ assign b5_sig_h0 = sig_h0_q6;
 
  logic out_tog_240, out_tog_80, out_tog_80_f;
  logic [23:0] out_xfer_rgb;
@@ -348,9 +302,9 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
  wire wr_en = accepted && collecting && matches_line && in_pixel >= 10'd113 && in_pixel <= 10'd909;
  wire [9:0] wr_addr = in_pixel - 10'd113;
 
- // 80 MHz Forward IIR preset parameters
- logic [2:0] iir_a_c_80, iir_a_y_80;
- logic [11:0] iir_ty_c_80, iir_ty_y_80;
+ // 80 MHz Forward Chroma IIR preset parameters (Y is denoised exclusively by B5 f^2-Wiener!)
+ logic [2:0]  iir_a_c_80;
+ logic [11:0] iir_ty_c_80;
  logic [12:0] iir_tc_c_80;
  always_comb begin
   case (c_mode_active)
@@ -359,82 +313,253 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
    2'd3: begin iir_a_c_80 = 3'd1; iir_tc_c_80 = 13'd120; iir_ty_c_80 = 12'd96; end
    default: begin iir_a_c_80 = 3'd0; iir_tc_c_80 = 13'd0; iir_ty_c_80 = 12'd0; end
   endcase
-  case (y_mode_active)
-   2'd2: begin iir_a_y_80 = 3'd4; iir_ty_y_80 = 12'd32; end
-   2'd3: begin iir_a_y_80 = 3'd3; iir_ty_y_80 = 12'd45; end
-   default: begin iir_a_y_80 = 3'd0; iir_ty_y_80 = 12'd0; end
-  endcase
  end
- wire iir_enabled = (c_mode_active != 2'd0) || (y_mode_active >= 2'd2);
+ wire iir_enabled = (c_mode_active != 2'd0);
 
- logic signed [15:0] fwd_y_q8, fwd_i_q8, fwd_q_q8;
+ logic signed [15:0] fwd_i_q8, fwd_q_q8;
  logic signed [11:0] fwd_prev_y;
  logic fwd_prev_lg, fwd_prev_cg;
+
+ // DSP-mapped 80 MHz Forward Chroma IIR delta (1 Agilex 5 DSP -> eliminates 2x17b LUT mults!)
+ wire signed [16:0] fwd_di_d = 17'($signed({wr_i_q4, 4'b0})) - 17'(fwd_i_q8);
+ wire signed [16:0] fwd_dq_d = 17'($signed({wr_q_q4, 4'b0})) - 17'(fwd_q_q8);
+ (* multstyle = "dsp" *) wire signed [20:0] fwd_di_p = fwd_di_d * $signed({1'b0, iir_a_c_80});
+ (* multstyle = "dsp" *) wire signed [20:0] fwd_dq_p = fwd_dq_d * $signed({1'b0, iir_a_c_80});
 
  always_ff @(posedge clk) begin
   if (reset) begin
    collecting <= 1'b0;
    expected_pixel <= 10'd0;
-   cap_slot <= 9'd0; cap_parity <= 1'b0; cap_setup <= 1'b1; cap_field_id <= 64'd0; cap_line_id <= 64'd0;
+   cap_slot <= 9'd0; cap_parity <= 1'b0; cap_setup <= 1'b1;
+   cap_field_id <= 64'd0; cap_line_id <= 64'd0;
    have_prev <= 1'b0; have_cur <= 1'b0;
    bank_prev <= 2'd0; bank_cur <= 2'd0; bank_wr <= 2'd0;
-   cur_slot <= 9'd0; cur_parity <= 1'b0; cur_setup <= 1'b1; cur_field_id <= 64'd0; cur_line_id <= 64'd0;
+   c_bank_cur <= 2'd0; c_bank_wr <= 2'd0;
+   cur_slot <= 9'd0; cur_parity <= 1'b0; cur_setup <= 1'b1;
+   cur_field_id <= 64'd0; cur_line_id <= 64'd0;
    flush_after_emit <= 1'b0; clear_after_emit <= 1'b0;
-   e_top_bank <= 2'd0; e_mid_bank <= 2'd0; e_bot_bank <= 2'd0;
-   e_slot <= 9'd0; e_parity <= 1'b0; e_setup <= 1'b1; e_field_id <= 64'd0; e_line_id <= 64'd0;
+   e_top_bank <= 2'd0; e_mid_bank <= 2'd0; e_bot_bank <= 2'd0; e_mid_cbank <= 2'd0;
+   e_slot <= 9'd21; e_parity <= 1'b0; e_setup <= 1'b1;
+   e_field_id <= 64'd0; e_line_id <= 64'd0;
    e_luma_gain <= 9'd256; e_chroma_gain <= 9'd256;
    y_mode_active <= 2'd0; c_mode_active <= 2'd0; dehalo_mode_active <= 2'd0; cti_mode_active <= 2'd0;
-   bwd_bank_job <= 2'd0; bwd_first_line_job <= 1'b0; bwd_launch_prefill_job <= 1'b0; job_is_bwd <= 1'b0;
+   cfl_en_active <= 1'b0; b5_en_active <= 1'b0; b5_slope_active <= 4'd4;
+   bwd_cbank_job <= 2'd0; bwd_fwd_bank_job <= 1'b0;
+   bwd_first_line_job <= 1'b0; bwd_launch_prefill_job <= 1'b0; job_is_bwd <= 1'b0;
    job_busy_80 <= 1'b0; job_start_tog_80 <= 1'b0; job_done_tog_80 <= 1'b0;
-   w80_tog <= 1'b0; w80_bank <= 2'd0; w80_addr <= 10'd0; w80_word <= 38'd0;
-   f80_tog <= 1'b0; f80_wa <= 11'd0; f80_wd <= 39'd0;
-   fwd_y_q8 <= 16'sd0; fwd_i_q8 <= 16'sd0; fwd_q_q8 <= 16'sd0;
-   fwd_prev_y <= 12'sd0; fwd_prev_lg <= 1'b0; fwd_prev_cg <= 1'b0;
+   w80_tog <= 1'b0; f80_tog <= 1'b0; yh80_tog <= 1'b0; lg80_tog <= 1'b0;
+   lg_quad_buf <= 3'd0;
+   b5_wr_flush <= 2'd0;
+   bp_have_field <= 1'b0; bp_new_field <= 1'b1; bp_prev_slot <= 9'd0; bp_line_cnt <= 8'd0;
+   bp_ok_sr <= 8'd0;
+   bp_acc <= 17'd0; bp_cnt <= 10'd0; bp_meas_p2 <= 8'd32;
+   bp_updated <= 1'b0; bp_ever_locked <= 1'b0;
+   bp_s1_v <= 1'b0; bp_s2_v <= 1'b0;
+   sig_h0_q6 <= 8'd32; sig2_h0_q8 <= 12'd64;
+   fwd_prev_lg <= 1'b0; fwd_prev_cg <= 1'b0;
    out_tog_80 <= 1'b0;
-   out_valid <= 1'b0; out_rgb <= 24'd0; out_ycbcr10 <= {10'd0, 10'd512, 10'd512}; out_good <= 1'b0; out_colour_good <= 1'b0;
-   out_parity <= 1'b0; out_field_start <= 64'd0; out_line_index <= 64'd0;
-   out_x <= 10'd0; out_y <= 9'd0; line_rejected <= 1'b0;
+   out_valid <= 1'b0; out_good <= 1'b0; out_colour_good <= 1'b0;
+   out_x <= 10'd0; line_rejected <= 1'b0;
   end else begin
    line_rejected <= 1'b0;
+   bp_s1_v <= 1'b0;
+   bp_s2_v <= 1'b0;
+   sig2_h0_q8 <= 12'(((16'(sig_h0_q6) * 16'(sig_h0_q6)) + 16'd8) >> 4);
 
    if (wr_en) begin
-    w80_bank <= bank_wr;
+    w80_bank <= c_bank_wr;
     w80_addr <= wr_addr;
     w80_word <= wr_word;
     w80_tog  <= ~w80_tog;
+    case (wr_addr[1:0])
+     2'd0: begin
+      lg_quad_buf[0] <= in_luma_good;
+      if (wr_addr == 10'd796) begin
+       lg80_bank <= bank_wr;
+       lg80_addr <= 10'd999;
+       lg80_quad <= {3'b000, in_luma_good};
+       lg80_tog  <= ~lg80_tog;
+      end
+     end
+     2'd1: lg_quad_buf[1] <= in_luma_good;
+     2'd2: lg_quad_buf[2] <= in_luma_good;
+     default: begin
+      lg80_bank <= bank_wr;
+      lg80_addr <= 10'd800 + {2'd0, wr_addr[9:2]};
+      lg80_quad <= {in_luma_good, lg_quad_buf};
+      lg80_tog  <= ~lg80_tog;
+     end
+    endcase
    end
 
+   // 80 MHz B5 7-tap [-1, 2, 9, 12, 9, 2, -1]/32 symmetric-factored splitter + 3-stage bp MAD
+   if (wr_en || b5_wr_flush != 2'd0) begin
+    logic signed [11:0] y_in_s, ys0, ys1, ys2, ys3, ys4, ys5, ys6;
+    logic signed [12:0] s24, s15, s06;
+    logic signed [17:0] yl_sum;
+    logic signed [11:0] yl_q4;
+    logic signed [9:0]  yh_cur;
+    logic do_emit_yh;
+    logic [1:0] yh_b_cur;
+    logic [9:0] yh_a_cur;
+    y_in_s = wr_en ? wr_y_q4 : b5_flush_y;
+    if (wr_en && wr_addr == 10'd0) begin
+     ys0 = y_in_s; ys1 = y_in_s; ys2 = y_in_s; ys3 = y_in_s;
+     ys4 = y_in_s; ys5 = y_in_s; ys6 = y_in_s;
+     do_emit_yh = 1'b0;
+     yh_b_cur = bank_wr; yh_a_cur = 10'd0;
+     if (bp_new_field) begin
+      bp_have_field <= 1'b1;
+      bp_new_field  <= 1'b0;
+      bp_line_cnt <= 8'd0; bp_prev_slot <= 9'd0;
+      bp_ok_sr <= 8'd0;
+      bp_acc <= 17'd0; bp_cnt <= 10'd0; bp_meas_p2 <= 8'd32;
+      bp_updated <= 1'b0;
+     end
+    end else begin
+     ys0 = b5_ysr[1]; ys1 = b5_ysr[2]; ys2 = b5_ysr[3]; ys3 = b5_ysr[4];
+     ys4 = b5_ysr[5]; ys5 = b5_ysr[6]; ys6 = y_in_s;
+     if (wr_en) begin
+      do_emit_yh = (wr_addr >= 10'd3);
+      yh_b_cur = bank_wr; yh_a_cur = wr_addr - 10'd3;
+      if (wr_addr == 10'd796) begin
+       b5_wr_flush <= 2'd3; b5_flush_bank <= bank_wr;
+       b5_flush_addr <= 10'd794; b5_flush_y <= wr_y_q4;
+      end
+     end else begin
+      do_emit_yh = 1'b1;
+      yh_b_cur = b5_flush_bank; yh_a_cur = b5_flush_addr;
+      b5_flush_addr <= b5_flush_addr + 10'd1;
+      b5_wr_flush <= b5_wr_flush - 2'd1;
+     end
+    end
+    b5_ysr[0] <= ys0; b5_ysr[1] <= ys1; b5_ysr[2] <= ys2; b5_ysr[3] <= ys3;
+    b5_ysr[4] <= ys4; b5_ysr[5] <= ys5; b5_ysr[6] <= ys6;
+
+    s24    = 13'(ys2) + 13'(ys4);
+    s15    = 13'(ys1) + 13'(ys5);
+    s06    = 13'(ys0) + 13'(ys6);
+    yl_sum = (18'(ys3) <<< 3) + (18'(ys3) <<< 2)
+           + (18'(s24) <<< 3) + 18'(s24)
+           + (18'(s15) <<< 1) - 18'(s06) + 18'sd16;
+    yl_q4  = 12'(yl_sum >>> 5);
+    yh_cur = clamp10s(14'(ys3) - 14'(yl_q4));
+    if (do_emit_yh) begin
+     yh80_bank <= yh_b_cur;
+     yh80_addr <= yh_a_cur;
+     yh80_val  <= yh_cur;
+     yh80_tog  <= ~yh80_tog;
+
+     if (wr_en && yh_a_cur >= 10'd8 && yh_a_cur <= 10'd20 && yh_a_cur[1:0] == 2'd0) begin
+      bp_s1_v    <= 1'b1;
+      bp_s1_yh   <= yh_cur;
+      bp_s1_lg   <= in_luma_good;
+      bp_s1_last <= (yh_a_cur == 10'd20);
+     end
+    end
+   end
+
+   // Stage 2: Back-porch vertical 2nd-diff MAD tracker
+   if (bp_s1_v) begin
+    logic signed [12:0] d2_s;
+    logic [11:0] d2_a;
+    logic [7:0]  d2_cl;
+    logic [16:0] acc_n, p2_raw;
+    logic [9:0]  cnt_n;
+    logic [7:0]  p2_cl;
+    logic bp_use_line, p2_hit;
+    bp_use_line = (bp_line_cnt >= 8'd2) && (cap_slot == bp_prev_slot + 9'd1) &&
+                  bp_s1_lg && bp_ok_sr[3] && bp_ok_sr[7] && !bp_updated;
+    d2_s  = 13'(bp_s1_yh) - (13'(bp_sr[3]) <<< 1) + 13'(bp_sr[7]);
+    d2_a  = d2_s[12] ? 12'(-d2_s) : d2_s[11:0];
+    d2_cl = (|d2_a[11:8]) ? 8'd255 : d2_a[7:0];
+    acc_n = bp_use_line ? (bp_acc + {9'd0, d2_cl}) : bp_acc;
+    cnt_n = bp_use_line ? (bp_cnt + 10'd1) : bp_cnt;
+    bp_acc <= acc_n;
+    bp_cnt <= cnt_n;
+    p2_hit = 1'b0;
+    p2_raw = 17'd0;
+    if (bp_use_line) begin
+     case (cnt_n)
+      10'd16:  begin p2_hit = 1'b1; p2_raw = {3'd0, acc_n[16:3]}; end
+      10'd32:  begin p2_hit = 1'b1; p2_raw = {4'd0, acc_n[16:4]}; end
+      10'd64:  begin p2_hit = 1'b1; p2_raw = {5'd0, acc_n[16:5]}; end
+      10'd128: begin p2_hit = 1'b1; p2_raw = {6'd0, acc_n[16:6]}; end
+      10'd256: begin p2_hit = 1'b1; p2_raw = {7'd0, acc_n[16:7]}; end
+      10'd512: begin p2_hit = 1'b1; p2_raw = {8'd0, acc_n[16:8]}; end
+      default: ;
+     endcase
+    end
+    if (p2_raw < 17'd32)       p2_cl = 8'd32;
+    else if (p2_raw > 17'd255) p2_cl = 8'd255;
+    else                       p2_cl = p2_raw[7:0];
+    if (p2_hit) bp_meas_p2 <= p2_cl;
+    bp_sr[0] <= bp_s1_yh;
+    for (int k = 1; k < 8; k++) bp_sr[k] <= bp_sr[k - 1];
+    bp_ok_sr <= {bp_ok_sr[6:0], bp_s1_lg};
+
+    if (bp_s1_last) begin
+     if (cap_slot == bp_prev_slot + 9'd1 || bp_line_cnt == 8'd0) begin
+      if (bp_line_cnt < 8'd255) bp_line_cnt <= bp_line_cnt + 8'd1;
+     end else begin
+      bp_line_cnt <= 8'd1;
+     end
+     bp_prev_slot <= cap_slot;
+     if (!bp_updated && (cnt_n == 10'd512 || (cap_slot == 9'd260 && cnt_n >= 10'd16))) begin
+      bp_s2_v    <= 1'b1;
+      bp_s2_meas <= p2_hit ? p2_cl : bp_meas_p2;
+     end
+    end
+   end
+
+   // Stage 3: EMA update for sig_h0_q6
+   if (bp_s2_v) begin
+    logic [7:0] next_q6;
+    if (!bp_ever_locked) begin
+     next_q6 = bp_s2_meas;
+     bp_ever_locked <= 1'b1;
+    end else begin
+     logic signed [9:0] d_ema;
+     d_ema = (10'($signed({2'd0, bp_s2_meas})) - 10'($signed({2'd0, sig_h0_q6}))) >>> 2;
+     next_q6 = 8'($signed({2'd0, sig_h0_q6}) + d_ema);
+     if (next_q6 < 8'd32) next_q6 = 8'd32;
+    end
+    sig_h0_q6  <= next_q6;
+    bp_updated <= 1'b1;
+   end
+
+   // 80 MHz Forward Shadow-Adaptive Chroma-Only IIR (DSP-mapped delta!)
    if (wr_en && iir_enabled) begin
-    logic signed [15:0] fy_n, fi_n, fq_n;
-    logic signed [11:0] fy_q4, fi_q4, fq_q4;
-    logic [11:0] dy_f, dy_fy;
-    logic [12:0] dc_f;
-    logic ok_fc, ok_fy;
+    logic signed [15:0] fi_n, fq_n;
+    logic signed [11:0] fi_q4, fq_q4;
+    logic [11:0] dy_f;
+    logic [12:0] dc_f, tc_eff_f;
+    logic ok_fc;
     if (wr_addr == 10'd0) begin
-     fy_n = {wr_y_q4, 4'b0};
      fi_n = {wr_i_q4, 4'b0};
      fq_n = {wr_q_q4, 4'b0};
     end else begin
-     fy_q4 = 12'((fwd_y_q8 + 16'sd8) >>> 4);
-     fi_q4 = 12'((fwd_i_q8 + 16'sd8) >>> 4);
-     fq_q4 = 12'((fwd_q_q8 + 16'sd8) >>> 4);
-     dy_f  = abs13(13'(wr_y_q4) - 13'(fwd_prev_y));
-     dc_f  = {1'b0, abs13(13'(wr_i_q4) - 13'(fi_q4))} +
-             {1'b0, abs13(13'(wr_q_q4) - 13'(fq_q4))};
-     ok_fc = (c_mode_active != 2'd0) && in_luma_good && in_good &&
-             fwd_prev_lg && fwd_prev_cg && (dy_f <= iir_ty_c_80) && (dc_f <= iir_tc_c_80);
-     fi_n  = ok_fc ? iir_step_q8(fwd_i_q8, {wr_i_q4, 4'b0}, iir_a_c_80) : {wr_i_q4, 4'b0};
-     fq_n  = ok_fc ? iir_step_q8(fwd_q_q8, {wr_q_q4, 4'b0}, iir_a_c_80) : {wr_q_q4, 4'b0};
-     dy_fy = abs13(13'(wr_y_q4) - 13'(fy_q4));
-     ok_fy = (y_mode_active >= 2'd2) && in_luma_good && fwd_prev_lg &&
-             (dy_f <= iir_ty_y_80) && (dy_fy <= iir_ty_y_80);
-     fy_n  = ok_fy ? iir_step_q8(fwd_y_q8, {wr_y_q4, 4'b0}, iir_a_y_80) : {wr_y_q4, 4'b0};
+     fi_q4    = 12'((fwd_i_q8 + 16'sd8) >>> 4);
+     fq_q4    = 12'((fwd_q_q8 + 16'sd8) >>> 4);
+     dy_f     = abs13(13'(wr_y_q4) - 13'(fwd_prev_y));
+     dc_f     = {1'b0, abs13(13'(wr_i_q4) - 13'(fi_q4))} +
+                {1'b0, abs13(13'(wr_q_q4) - 13'(fq_q4))};
+     tc_eff_f = (wr_y_q4 < 12'sd640) ? (iir_tc_c_80 + {1'b0, iir_tc_c_80[12:1]}) : iir_tc_c_80;
+     ok_fc    = (c_mode_active != 2'd0) && in_luma_good && in_good &&
+                fwd_prev_lg && fwd_prev_cg && (dy_f <= iir_ty_c_80) && (dc_f <= tc_eff_f);
+     fi_n     = ok_fc ? clamp16s(17'(fwd_i_q8) + 17'((fwd_di_p + 21'sd8) >>> 4)) : {wr_i_q4, 4'b0};
+     fq_n     = ok_fc ? clamp16s(17'(fwd_q_q8) + 17'((fwd_dq_p + 21'sd8) >>> 4)) : {wr_q_q4, 4'b0};
     end
-    fwd_y_q8 <= fy_n; fwd_i_q8 <= fi_n; fwd_q_q8 <= fq_n;
-    fwd_prev_y <= wr_y_q4; fwd_prev_lg <= in_luma_good; fwd_prev_cg <= in_good;
-    f80_wa <= {bank_wr[0], wr_addr};
-    f80_wd <= {q8_to_q5(fy_n), q8_to_q5(fi_n), q8_to_q5(fq_n)};
-    f80_tog <= ~f80_tog;
+    begin
+     logic signed [13:0] df_i_s, df_q_s;
+     df_i_s = 14'(q8_to_q5(fi_n)) - 14'($signed({wr_i_q4, 1'b0}));
+     df_q_s = 14'(q8_to_q5(fq_n)) - 14'($signed({wr_q_q4, 1'b0}));
+     fwd_i_q8 <= fi_n; fwd_q_q8 <= fq_n;
+     fwd_prev_y <= wr_y_q4; fwd_prev_lg <= in_luma_good; fwd_prev_cg <= in_good;
+     f80_wa <= {bank_wr[0], wr_addr};
+     f80_wd <= {df_i_s[9:0], df_q_s[9:0]};
+     f80_tog <= ~f80_tog;
+    end
    end
 
    if (!out_valid || out_ready) begin
@@ -444,21 +569,18 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
      out_ycbcr10     <= out_xfer_ycbcr;
      out_good        <= out_xfer_good;
      out_colour_good <= out_xfer_cgood;
-     out_parity      <= e_parity;
-     out_field_start <= e_field_id;
-     out_line_index  <= e_line_id;
      out_x           <= out_xfer_x;
-     out_y           <= 9'((e_slot - 9'd21) * 9'd2);
      out_tog_80      <= out_tog_240;
     end else begin
      out_valid <= 1'b0;
     end
    end
 
-   if (job_done_tog_240 != job_done_tog_80) begin
+   if ((job_done_tog_240 != job_done_tog_80) && (!flush_after_emit || ((!out_valid || out_ready) && (out_tog_240 == out_tog_80)))) begin
     job_done_tog_80 <= job_done_tog_240;
     if (flush_after_emit) begin
      e_top_bank <= bank_prev; e_mid_bank <= bank_cur; e_bot_bank <= bank_cur;
+     e_mid_cbank <= c_bank_cur;
      e_slot <= cur_slot; e_parity <= cur_parity; e_setup <= cur_setup;
      e_field_id <= cur_field_id; e_line_id <= cur_line_id;
      e_luma_gain <= luma_gain_q8; e_chroma_gain <= chroma_gain_q8;
@@ -475,12 +597,14 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
    if (!have_cur && !collecting && !emit_busy && !out_valid) begin
     y_mode_active <= dnr_y_mode; c_mode_active <= dnr_c_mode;
     dehalo_mode_active <= dehalo_mode; cti_mode_active <= cti_mode;
+    cfl_en_active <= cfl_en; b5_en_active <= b5_wiener_en; b5_slope_active <= b5_slope;
     e_setup <= setup_75;
    end
 
    if (need_pre_flush) begin
     e_top_bank <= have_prev ? bank_prev : bank_cur;
     e_mid_bank <= bank_cur; e_bot_bank <= bank_cur;
+    e_mid_cbank <= c_bank_cur;
     e_slot <= cur_slot; e_parity <= cur_parity; e_setup <= cur_setup;
     e_field_id <= cur_field_id; e_line_id <= cur_line_id;
     e_luma_gain <= luma_gain_q8; e_chroma_gain <= chroma_gain_q8;
@@ -493,12 +617,14 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
     if (in_pixel == 10'd0) begin
      if (collecting) line_rejected <= 1'b1;
      collecting <= eligible; expected_pixel <= 10'd1;
+     if (!bp_have_field || (in_field_start != cap_field_id)) bp_new_field <= 1'b1;
      cap_slot <= in_slot; cap_parity <= in_parity;
      cap_setup <= USE_LINE_SETUP ? in_setup : setup_75;
      cap_field_id <= in_field_start; cap_line_id <= in_line_index;
      if (eligible && !have_cur && !emit_busy && !out_valid) begin
       y_mode_active <= dnr_y_mode; c_mode_active <= dnr_c_mode;
       dehalo_mode_active <= dehalo_mode; cti_mode_active <= cti_mode;
+      cfl_en_active <= cfl_en; b5_en_active <= b5_wiener_en; b5_slope_active <= b5_slope;
      end
     end else if (collecting) begin
      if (!matches_line) begin
@@ -506,23 +632,27 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
      end else if (in_pixel == 10'd909) begin
       collecting <= 1'b0;
       if (!have_cur) begin
-       bank_cur <= bank_wr; cur_slot <= cap_slot; cur_parity <= cap_parity;
+       bank_cur <= bank_wr; c_bank_cur <= c_bank_wr;
+       cur_slot <= cap_slot; cur_parity <= cap_parity;
        cur_setup <= cap_setup; cur_field_id <= cap_field_id; cur_line_id <= cap_line_id;
-       bank_wr <= next_bank(bank_wr);
+       bank_wr <= next_bank(bank_wr); c_bank_wr <= next_cbank(c_bank_wr);
        if (cap_slot == 9'd260) begin
         have_cur <= 1'b1; have_prev <= 1'b0;
         e_top_bank <= bank_wr; e_mid_bank <= bank_wr; e_bot_bank <= bank_wr;
+        e_mid_cbank <= c_bank_wr;
         e_slot <= cap_slot; e_parity <= cap_parity; e_setup <= cap_setup;
         e_field_id <= cap_field_id; e_line_id <= cap_line_id;
         e_luma_gain <= luma_gain_q8; e_chroma_gain <= chroma_gain_q8;
         clear_after_emit <= 1'b1; flush_after_emit <= 1'b0;
-        bwd_bank_job <= bank_wr; bwd_first_line_job <= 1'b1; bwd_launch_prefill_job <= 1'b1;
+        bwd_cbank_job <= c_bank_wr; bwd_fwd_bank_job <= bank_wr[0];
+        bwd_first_line_job <= 1'b1; bwd_launch_prefill_job <= 1'b1;
         job_is_bwd <= iir_enabled; job_busy_80 <= 1'b1;
         job_start_tog_80 <= ~job_start_tog_80;
        end else begin
         have_cur <= 1'b1; have_prev <= 1'b0;
         if (iir_enabled) begin
-         bwd_bank_job <= bank_wr; bwd_first_line_job <= 1'b1; bwd_launch_prefill_job <= 1'b0;
+         bwd_cbank_job <= c_bank_wr; bwd_fwd_bank_job <= bank_wr[0];
+         bwd_first_line_job <= 1'b1; bwd_launch_prefill_job <= 1'b0;
          job_is_bwd <= 1'b1; job_busy_80 <= 1'b1;
          job_start_tog_80 <= ~job_start_tog_80;
         end
@@ -530,14 +660,17 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
       end else begin
        e_top_bank <= have_prev ? bank_prev : bank_cur;
        e_mid_bank <= bank_cur; e_bot_bank <= bank_wr;
+       e_mid_cbank <= c_bank_cur;
        e_slot <= cur_slot; e_parity <= cur_parity; e_setup <= cur_setup;
        e_field_id <= cur_field_id; e_line_id <= cur_line_id;
        e_luma_gain <= luma_gain_q8; e_chroma_gain <= chroma_gain_q8;
        have_prev <= 1'b1; bank_prev <= bank_cur; bank_cur <= bank_wr; bank_wr <= next_bank(bank_wr);
+       c_bank_cur <= c_bank_wr; c_bank_wr <= next_cbank(c_bank_wr);
        cur_slot <= cap_slot; cur_parity <= cap_parity; cur_setup <= cap_setup;
        cur_field_id <= cap_field_id; cur_line_id <= cap_line_id;
        flush_after_emit <= (cap_slot == 9'd260); clear_after_emit <= 1'b0;
-       bwd_bank_job <= bank_wr; bwd_first_line_job <= 1'b0; bwd_launch_prefill_job <= 1'b1;
+       bwd_cbank_job <= c_bank_wr; bwd_fwd_bank_job <= bank_wr[0];
+       bwd_first_line_job <= 1'b0; bwd_launch_prefill_job <= 1'b1;
        job_is_bwd <= iir_enabled; job_busy_80 <= 1'b1;
        job_start_tog_80 <= ~job_start_tog_80;
       end
@@ -565,27 +698,25 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
 
  emit_state_t emit_state;
 
- // Fast-clock registered copies of job metadata (eliminates ALL 80->240 skew on datapaths!)
- logic [1:0] f_top_bank, f_mid_bank, f_bot_bank, f_bwd_bank;
+ logic [1:0] f_top_bank, f_mid_bank, f_bot_bank, f_mid_cbank, f_bwd_cbank;
+ logic f_bwd_fwd_bank;
  logic [8:0] f_slot;
  logic f_parity, f_setup, f_bwd_first, f_bwd_launch_pre;
  logic [1:0] f_y_mode, f_c_mode, f_dh_mode, f_cti_mode;
+ logic f_cfl_en, f_b5_en;
+ logic [3:0] f_b5_slope;
+ logic [13:0] f_b5_n2_base;
  logic [8:0] f_luma_gain, f_chroma_gain;
 
- // Fast-clock registered preset tables (decoded once at S_IDLE job launch!)
- logic [2:0] f_iir_a_c, f_iir_a_y;
- logic [11:0] f_iir_ty_c, f_iir_ty_y;
+ logic [2:0] f_iir_a_c;
+ logic [11:0] f_iir_ty_c;
  logic [12:0] f_iir_tc_c;
  logic [4:0] f_iir_bl_c, f_iir_av_c;
- logic signed [12:0] f_Ty_md, f_Tc_md, f_Ty_diff, f_Tc_diff, f_Tyc;
- logic [4:0] f_Sy_md, f_Sc_md, f_Sy_diff, f_Sc_diff;
- logic [1:0] f_rsh_y, f_rsh_c;
- logic [4:0] f_dhb_str5, f_jb_str_m;
+ logic [4:0] f_dhb_str5;
  logic [8:0] f_dhb_cap_q4;
 
- // Registered stall gate: s7_bayer_v && s7_bayer_ch==2 is 1 cycle BEFORE emit!
- // Instead of gating 5000+ FFs combinationally from out_tog_240!=out_tog_80_f,
- // use a 1-entry skid register (s7_skid_v) right before out_xfer -> pipe_en_f_r is a PURE FF!
+ wire cfl_en_eff = f_cfl_en || (f_cti_mode != 2'd0);
+
  logic s7_skid_v;
  logic [23:0] s7_skid_rgb;
  logic [29:0] s7_skid_ycbcr;
@@ -595,839 +726,535 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
  wire out_buf_full_f = (out_tog_240 != out_tog_80_f);
 
  // ---------------------------------------------------------------------------
- // 2A. S_BWD @ 240 MHz: 3 fast_clk/px (= 800 core clocks, 1-op/cycle stages!)
+ // 2A. S_BWD @ 240 MHz: Chroma-Only 2-Pass Zero-Phase IIR (3 fast_clk/px!)
  // ---------------------------------------------------------------------------
  logic [2:0] bwd_warmup_cnt;
  logic bwd_rd_done;
- logic [1:0] bwd_ph; // 0, 1, 2
- logic [9:0] bwd_x;
+ logic [1:0] bwd_ph;
+ logic [9:0] bwd_x, b2m_x, b3w_x;
 
- // Stage B0: M20K output register (separates M20K access from arithmetic!)
- logic b0_v, b0_first_px, b0_second_px, b0_last;
- logic [9:0] b0_x;
- logic b0r_v, b0r_first_px, b0r_second_px, b0r_last;
- logic [9:0] b0r_x;
+ logic b0r_v, b0r_first_px, b0r_last;
  logic [37:0] b0r_raw;
- logic [38:0] b0r_fwd;
- logic [39:0] b0r_vword;
 
- // 3-cycle IIR feedback loop: B1A (sub+abs) -> B1B (gate+iir_delta) -> B1C (update bwd_q8!)
- logic b1a_v, b1a_first_px, b1a_last, b1a_lg, b1a_cg;
- logic [9:0] b1a_x;
- logic signed [11:0] b1a_raw_y, b1a_raw_i, b1a_raw_q;
- logic [11:0] b1a_dy_b, b1a_dy_by, b1a_di_b, b1a_dq_b, b1a_hd1, b1a_hd2;
- logic [38:0] b1a_fwd;
- logic [39:0] b1a_vword;
+ // Shared across 3-cycle-spaced b1a/b1b/b1c (only 1 pixel in {b1a,b1b,b1c} at any cycle!)
+ logic b1a_v, b1_first_px, b1_last, b1_lg, b1_cg;
+ logic signed [11:0] b1_raw_y, b1_raw_i, b1_raw_q;
+ logic [11:0] b1a_dy_b, b1a_di_b, b1a_dq_b;
+ logic signed [16:0] b1a_di_d_r, b1a_dq_d_r;
 
- logic b1b_v, b1b_first_px, b1b_last, b1b_lg, b1b_cg, b1b_ok_bc, b1b_ok_by;
- logic [9:0] b1b_x;
- logic signed [11:0] b1b_raw_y, b1b_raw_i, b1b_raw_q;
- logic signed [16:0] b1b_dy_q8, b1b_di_q8, b1b_dq_q8;
- logic [11:0] b1b_hd_y;
- logic [38:0] b1b_fwd;
- logic [39:0] b1b_vword;
+ logic b1b_v, b1b_ok_bc;
+ logic signed [16:0] b1b_di_q8, b1b_dq_q8;
 
- logic signed [15:0] bwd_y_q8, bwd_i_q8, bwd_q_q8;
- logic signed [11:0] bwd_prev_y, bwd_prev2_y;
- logic bwd_prev_lg, bwd_prev2_lg, bwd_prev_cg;
+ logic signed [15:0] bwd_i_q8, bwd_q_q8;
+ logic signed [11:0] bwd_prev_y;
+ logic bwd_prev_lg, bwd_prev_cg;
 
- // Feed-forward B1C (q8_to_q5 + vd_y) -> B1D (sym + bl_y_eff) -> B2 (DSP in reg) -> B2M (DSP out reg)
- logic b1c_v, b1c_last, b1c_lg, b1c_cg, b1c_v_lg, b1c_v_cg;
- logic [9:0] b1c_x;
- logic signed [11:0] b1c_raw_y, b1c_raw_i, b1c_raw_q, b1c_v_y;
- logic signed [15:0] b1c_by_q8, b1c_bi_q8, b1c_bq_q8;
- logic [11:0] b1c_hd_y;
- logic signed [12:0] b1c_ef_y, b1c_ef_i, b1c_ef_q, b1c_v_i, b1c_v_q;
+ // DSP-mapped 240 MHz Backward Chroma IIR delta (pre-registered diff -> pure FF->DSP->FF!)
+ (* multstyle = "dsp" *) wire signed [20:0] bwd_di_p = b1a_di_d_r * $signed({1'b0, f_iir_a_c});
+ (* multstyle = "dsp" *) wire signed [20:0] bwd_dq_p = b1a_dq_d_r * $signed({1'b0, f_iir_a_c});
 
- logic b1d_v, b1d_last, b1d_lg, b1d_cg, b1d_v_lg, b1d_v_cg;
- logic [9:0] b1d_x;
- logic signed [11:0] b1d_raw_y, b1d_raw_i, b1d_raw_q, b1d_v_y;
- logic signed [12:0] b1d_ef_y, b1d_ef_i, b1d_ef_q, b1d_eb_y, b1d_eb_i, b1d_eb_q, b1d_v_i, b1d_v_q;
- logic [11:0] b1d_vh_y;
+ logic b1c_v;
+ logic signed [14:0] b1c_ef_i_m4r, b1c_ef_q_m4r;
 
- // B2: 2 phases (ph=0: Y & I blend, ph=1: Q blend) with ZERO-MUX REGISTERED DSP inputs!
- logic b2_v, b2_ph, b2_last, b2_lg, b2_cg, b2_v_lg, b2_v_cg;
- logic [9:0] b2_x;
- logic signed [11:0] b2_raw_y, b2_raw_i, b2_raw_q, b2_v_y;
- logic signed [13:0] b2_dy_in_r, b2_dc_in_r, b2_dq_hold_r;
- logic [4:0] b2_bl_y_eff;
- logic signed [12:0] b2_v_i, b2_v_q;
+ logic b2_v, b2_ph, b2_last, b2_lg, b2_cg;
+ logic signed [11:0] b2_raw_y, b2_raw_i, b2_raw_q;
+ logic signed [13:0] b2_dc_in_r, b2_dq_hold_r;
 
- // B2M: pure DSP output register!
- logic b2m_v, b2m_ph, b2m_last, b2m_lg, b2m_cg, b2m_v_lg, b2m_v_cg;
- logic [9:0] b2m_x;
- logic signed [11:0] b2m_raw_y, b2m_raw_i, b2m_raw_q, b2m_v_y;
- logic signed [12:0] b2m_v_i, b2m_v_q;
- (* multstyle = "dsp" *) logic signed [19:0] b2_prod_y, b2_prod_c;
+ logic b2m_v, b2m_ph;
+ logic signed [19:0] b2_prod_c;
 
- // B2P: finish horizontal blend -> reg ih/qh -> B3A0 (abs diffs) -> B3A1 (ok_vc + DSP in reg) -> B3M (DSP out reg) -> B3B -> B3W (M20K wr reg)
- logic b2p_v, b2p_last, b2p_lg, b2p_cg, b2p_v_lg, b2p_v_cg;
- logic [9:0] b2p_x;
- logic signed [11:0] b2p_raw_y, b2p_raw_i, b2p_raw_q, b2p_v_y, b2p_y_out;
- logic signed [12:0] b2p_ih, b2p_qh, b2p_v_i, b2p_v_q;
+ // Shared across non-overlapping b2p and b3a0 stages
+ logic b2p_v, b2p_last, b2p_lg, b2p_cg;
+ logic signed [11:0] b2p_raw_y;
+ logic signed [12:0] b2p_ih, b2p_qh;
 
- logic b3a0_v, b3a0_last, b3a0_lg, b3a0_cg, b3a0_v_lg, b3a0_v_cg;
- logic [9:0] b3a0_x;
- logic signed [11:0] b3a0_raw_y, b3a0_raw_i, b3a0_raw_q, b3a0_y_out;
- logic signed [12:0] b3a0_ih, b3a0_qh, b3a0_v_i, b3a0_v_q;
+ logic b3a0_v, b3a0_v_lg, b3a0_v_cg;
+ logic signed [12:0] b3a0_v_i, b3a0_v_q;
  logic [11:0] b3a0_dy_vc, b3a0_di_vc, b3a0_dq_vc;
 
  logic b3a1_v, b3a1_ph, b3a1_last, b3a1_lg, b3a1_cg, b3a1_ok_vc;
- logic [9:0] b3a1_x;
- logic signed [11:0] b3a1_raw_y, b3a1_raw_i, b3a1_raw_q, b3a1_y_out;
+ logic signed [11:0] b3a1_raw_y;
  logic signed [12:0] b3a1_ih, b3a1_qh, b3a1_v_i, b3a1_v_q;
  logic signed [13:0] b3a1_dc_in_r, b3a1_dq_hold_r;
 
- logic b3m_v, b3m_ph, b3m_last, b3m_lg, b3m_cg, b3m_ok_vc;
- logic [9:0] b3m_x;
- logic signed [11:0] b3m_raw_y, b3m_raw_i, b3m_raw_q, b3m_y_out;
- logic signed [12:0] b3m_ih, b3m_qh, b3m_v_i, b3m_v_q;
- (* multstyle = "dsp" *) logic signed [19:0] b3_prod_c;
+ logic b3m_v, b3m_ph;
+ logic signed [19:0] b3_prod_c;
 
  logic b3b_v, b3b_last, b3b_lg, b3b_cg;
- logic [9:0] b3b_x;
- logic signed [11:0] b3b_raw_y, b3b_raw_i, b3b_raw_q, b3b_y_out;
+ logic signed [11:0] b3b_raw_y;
  logic signed [12:0] b3b_iv_n, b3b_qv_n;
 
- // B3W: registered M20K write data (0 logic before M20K write port!)
- logic b3w_v, b3w_last;
- logic [9:0]  b3w_wa;
- logic [37:0] b3w_wd;
- logic [39:0] b3w_v_wd;
+ wire signed [11:0] b3b_bi_o = clamp12((14'(b3b_iv_n) + 14'sd1) >>> 1);
+ wire signed [11:0] b3b_bq_o = clamp12((14'(b3b_qv_n) + 14'sd1) >>> 1);
+ wire [37:0] b3b_wd   = {b3b_lg, b3b_cg, b3b_raw_y, b3b_bi_o, b3b_bq_o};
+ wire [39:0] b3b_v_wd = {b3b_lg, b3b_cg, b3b_raw_y, b3b_iv_n, b3b_qv_n};
 
- wire bwd_we = !reset_f && pipe_en_f && (emit_state == S_BWD) && b3w_v;
- wire bwd_rd_en = !reset_f && pipe_en_f && (emit_state == S_BWD) && (bwd_warmup_cnt == 3'd0) && !bwd_rd_done && (bwd_ph == 2'd0);
+ wire bwd_we        = pipe_en_f && (emit_state == S_BWD) && b3b_v;
+ wire bwd_rd_en     = pipe_en_f && (emit_state == S_BWD) && (bwd_warmup_cnt == 3'd0) && !bwd_rd_done && (bwd_ph == 2'd0);
+ wire bwd_fwd_rd_en = pipe_en_f && (emit_state == S_BWD) && b0r_v;
+ wire bwd_v_rd_en   = pipe_en_f && (emit_state == S_BWD) && b2m_v && !b2m_ph;
 
- wire w240_fire = !reset_f && (w80_tog != w240_tog);
- wire f240_fire = !reset_f && (f80_tog != f240_tog);
- wire b0_we = (w240_fire && w80_bank == 2'd0) || (bwd_we && f_bwd_bank == 2'd0);
- wire b1_we = (w240_fire && w80_bank == 2'd1) || (bwd_we && f_bwd_bank == 2'd1);
- wire b2_we = (w240_fire && w80_bank == 2'd2) || (bwd_we && f_bwd_bank == 2'd2);
- wire b3_we = (w240_fire && w80_bank == 2'd3) || (bwd_we && f_bwd_bank == 2'd3);
- wire [9:0]  b0_wa = (w240_fire && w80_bank == 2'd0) ? w80_addr : b3w_wa;
- wire [9:0]  b1_wa = (w240_fire && w80_bank == 2'd1) ? w80_addr : b3w_wa;
- wire [9:0]  b2_wa = (w240_fire && w80_bank == 2'd2) ? w80_addr : b3w_wa;
- wire [9:0]  b3_wa = (w240_fire && w80_bank == 2'd3) ? w80_addr : b3w_wa;
- wire [37:0] b0_wd = (w240_fire && w80_bank == 2'd0) ? w80_word : b3w_wd;
- wire [37:0] b1_wd = (w240_fire && w80_bank == 2'd1) ? w80_word : b3w_wd;
- wire [37:0] b2_wd = (w240_fire && w80_bank == 2'd2) ? w80_word : b3w_wd;
- wire [37:0] b3_wd = (w240_fire && w80_bank == 2'd3) ? w80_word : b3w_wd;
+ wire w240_fire  = !reset_f && (w80_tog != w240_tog);
+ wire f240_fire  = !reset_f && (f80_tog != f240_tog);
+ wire yh240_fire = !reset_f && (yh80_tog != yh240_tog);
+ wire lg240_fire = !reset_f && !yh240_fire && (lg80_tog != lg240_tog);
+ wire yh_wr_en   = yh240_fire || lg240_fire;
+ wire [1:0] yh_wr_bank = yh240_fire ? yh80_bank : lg80_bank;
+ wire [9:0] yh_wr_addr = yh240_fire ? yh80_addr : lg80_addr;
+ wire [9:0] yh_wr_data = yh240_fire ? 10'(yh80_val) : {6'd0, lg80_quad};
 
- logic [9:0] rd_addr;
- logic rd_en;
- logic [37:0] b0_q, b1_q, b2_q, b3_q;
- logic [38:0] iir_fwd_q;
+ wire b0_we = (w240_fire && w80_bank == 2'd0) || (bwd_we && f_bwd_cbank == 2'd0);
+ wire b1_we = (w240_fire && w80_bank == 2'd1) || (bwd_we && f_bwd_cbank == 2'd1);
+ wire b2_we = (w240_fire && w80_bank == 2'd2) || (bwd_we && f_bwd_cbank == 2'd2);
+ wire [9:0]  b0_wa = (w240_fire && w80_bank == 2'd0) ? w80_addr : b3w_x;
+ wire [9:0]  b1_wa = (w240_fire && w80_bank == 2'd1) ? w80_addr : b3w_x;
+ wire [9:0]  b2_wa = (w240_fire && w80_bank == 2'd2) ? w80_addr : b3w_x;
+ wire [37:0] b0_wd = (w240_fire && w80_bank == 2'd0) ? w80_word : b3b_wd;
+ wire [37:0] b1_wd = (w240_fire && w80_bank == 2'd1) ? w80_word : b3b_wd;
+ wire [37:0] b2_wd = (w240_fire && w80_bank == 2'd2) ? w80_word : b3b_wd;
+
+ logic [9:0] rd_addr, yh_rd_addr;
+ logic rd_en, yh_rd_en;
+ logic [37:0] b0_q, b1_q, b2_q;
+ logic [1:0][9:0] yh_b01_q, yh_b23_q;
+ logic [19:0] iir_fwd_q;
  logic [39:0] iir_v_q;
 
  always_ff @(posedge fast_clk) begin
   if (b0_we) bank0[b0_wa] <= b0_wd;
   if (b1_we) bank1[b1_wa] <= b1_wd;
   if (b2_we) bank2[b2_wa] <= b2_wd;
-  if (b3_we) bank3[b3_wa] <= b3_wd;
   if (rd_en) begin
    b0_q <= bank0[rd_addr];
    b1_q <= bank1[rd_addr];
    b2_q <= bank2[rd_addr];
-   b3_q <= bank3[rd_addr];
   end
-  if (f240_fire) iir_fwd[f80_wa] <= f80_wd;
-  if (bwd_rd_en) iir_fwd_q <= iir_fwd[{f_bwd_bank[0], bwd_x}];
-  if (bwd_we)    iir_v[b3w_wa] <= b3w_v_wd;
-  if (bwd_rd_en) iir_v_q <= iir_v[bwd_x];
+  if (yh_wr_en && yh_wr_bank == 2'd0) yh_b01[yh_wr_addr][0] <= yh_wr_data;
+  if (yh_wr_en && yh_wr_bank == 2'd1) yh_b01[yh_wr_addr][1] <= yh_wr_data;
+  if (yh_wr_en && yh_wr_bank == 2'd2) yh_b23[yh_wr_addr][0] <= yh_wr_data;
+  if (yh_wr_en && yh_wr_bank == 2'd3) yh_b23[yh_wr_addr][1] <= yh_wr_data;
+  if (yh_rd_en) begin
+   yh_b01_q <= yh_b01[yh_rd_addr];
+   yh_b23_q <= yh_b23[yh_rd_addr];
+  end
+  if (f240_fire)     iir_fwd[f80_wa] <= f80_wd;
+  if (bwd_fwd_rd_en) iir_fwd_q <= iir_fwd[{f_bwd_fwd_bank, bwd_x}];
+  if (bwd_we)        iir_v[b3w_x] <= b3b_v_wd;
+  if (bwd_v_rd_en)   iir_v_q <= iir_v[b2m_x];
  end
 
- wire [37:0] top_rd_word = pick_bank(f_top_bank, b0_q, b1_q, b2_q, b3_q);
- wire [37:0] mid_rd_word = pick_bank(f_mid_bank, b0_q, b1_q, b2_q, b3_q);
- wire [37:0] bot_rd_word = pick_bank(f_bot_bank, b0_q, b1_q, b2_q, b3_q);
- wire [37:0] bwd_rd_word = pick_bank(f_bwd_bank, b0_q, b1_q, b2_q, b3_q);
+ wire [37:0] mid_rd_word = pick_bank3(f_mid_cbank, b0_q, b1_q, b2_q);
+ wire [37:0] bwd_rd_word = pick_bank3(f_bwd_cbank, b0_q, b1_q, b2_q);
+ wire signed [9:0] top_yh_rd = pick_yh_bank(f_top_bank, yh_b01_q, yh_b23_q);
+ wire signed [9:0] mid_yh_rd = pick_yh_bank(f_mid_bank, yh_b01_q, yh_b23_q);
+ wire signed [9:0] bot_yh_rd = pick_yh_bank(f_bot_bank, yh_b01_q, yh_b23_q);
 
  // ---------------------------------------------------------------------------
- // 2B. S_PREFILL & S_RUN (14 fast_clk/px, 1-Lane Serial + 1-M20K sr_y + 2-M20K sr_iq)
+ // 2B. S_PREFILL (12 cycles) & S_RUN (14 fast_clk/px: Zero-Mean B5 Wiener!)
  // ---------------------------------------------------------------------------
- logic [12:0] wy_top [0:5], wy_mid [0:5], wy_bot [0:5];
- logic [38:0] in_y15, in_y16;
- logic [38:0] sr_y_q;
- logic [4:0]  iq_wp;
- logic [74:0] iq_tap16_r, iq_center_r, iq_col_r;
- logic [37:0] iq_rd_lo_q;
- logic [36:0] iq_rd_hi_q;
-
- // S_PREFILL counter (0..55):
- //   cnt 1..7:   cal DSP inputs -> cnt 2..8: DSP prod -> cnt 3..9: cal_cy..cal_cqb!
- //   cnt 4..18:  15 shifts into sr_y_mem/sr_iq
- //   cnt 18..23: read sr_y_mem[4..9] -> wy[0..5] (arrives cnt 19..24)
- //   cnt 24..37: NLM warmup pass 1 (14 cycles: diff_r on cnt, cap8+shift on cnt+1 -> completes cnt 38!)
- //   cnt 38:     shift #16 (m=15)
- //   cnt 39..52: NLM warmup pass 2 (14 cycles: diff_r on cnt, cap8+shift on cnt+1 -> completes cnt 53!)
- //   cnt 53:     shift #17 (m=16) + enter S_RUN!
- logic [5:0] prefill_cnt;
+ logic [4:0] lg_sr_t, lg_sr_m, lg_sr_b; // [0..4] = x-2..x+2 luma_good for B5 wh!
+ logic lg_nxt_t, lg_nxt_m, lg_nxt_b;
+ logic signed [9:0] wh_top [0:4], wh_mid [0:4], wh_bot [0:4];
+ logic [3:0] prefill_cnt; // 0..11
  logic [9:0] run_x;
  logic [3:0] run_ph;
  logic [7:0] drain_cnt;
 
- wire [38:0] y_wr_pack = {
-  top_rd_word[37], top_rd_word[35:24],
-  mid_rd_word[37], mid_rd_word[35:24],
-  bot_rd_word[37], bot_rd_word[35:24]
- };
- wire [74:0] iq_wr_pack = {
-  top_rd_word[36], top_rd_word[23:0],
-  mid_rd_word[36], mid_rd_word[23:0],
-  bot_rd_word[36], bot_rd_word[23:0]
- };
- wire [74:0] iq_rd_pack = {iq_rd_lo_q, iq_rd_hi_q};
-
- wire sr_shift_en = !reset_f && pipe_en_f && (
-  (emit_state == S_PREFILL && (
-   (prefill_cnt >= 6'd4 && prefill_cnt <= 6'd18) ||
-   (prefill_cnt == 6'd38) || (prefill_cnt == 6'd53)
-  )) ||
-  (emit_state == S_RUN && run_ph == 4'd13 && run_x < 10'd796)
- );
-
  always_comb begin
   rd_en = 1'b0;
   rd_addr = 10'd0;
-  if (!reset_f && pipe_en_f) begin
+  if (pipe_en_f) begin
    if (bwd_rd_en) begin
     rd_en = 1'b1;
     rd_addr = bwd_x;
-   end else if (emit_state == S_PREFILL && prefill_cnt >= 6'd3 && prefill_cnt <= 6'd17) begin
+   end else if (emit_state == S_RUN && run_ph == 4'd1) begin
     rd_en = 1'b1;
-    rd_addr = (prefill_cnt <= 6'd11) ? 10'd0 : {4'd0, prefill_cnt - 6'd11};
-   end else if (emit_state == S_PREFILL && prefill_cnt == 6'd37) begin
-    rd_en = 1'b1;
-    rd_addr = 10'd7;
-   end else if (emit_state == S_PREFILL && prefill_cnt == 6'd52) begin
-    rd_en = 1'b1;
-    rd_addr = 10'd8;
+    rd_addr = (run_x > 10'd796) ? 10'd796 : run_x; // center pixel -> s2_pix_* at run_ph==2!
+   end
+  end
+ end
+
+ wire [9:0] run_nx_cl = (run_x + 10'd3 > 10'd796) ? 10'd796 : (run_x + 10'd3);
+ always_comb begin
+  yh_rd_en = 1'b0;
+  yh_rd_addr = 10'd0;
+  if (pipe_en_f) begin
+   if (emit_state == S_PREFILL && prefill_cnt == 4'd4) begin
+    yh_rd_en = 1'b1;
+    yh_rd_addr = 10'd800; // 4-px lg quad for x=0..3!
+   end else if (emit_state == S_PREFILL && prefill_cnt >= 4'd5 && prefill_cnt <= 4'd9) begin
+    yh_rd_en = 1'b1;
+    yh_rd_addr = (prefill_cnt <= 4'd7) ? 10'd0 : {6'd0, prefill_cnt - 4'd7}; // 0,0,0,1,2
+   end else if (emit_state == S_RUN && run_ph == 4'd10 && run_x < 10'd796) begin
+    yh_rd_en = 1'b1;
+    yh_rd_addr = 10'd800 + {2'd0, run_nx_cl[9:2]}; // 4-px lg quad for run_nx_cl!
    end else if (emit_state == S_RUN && run_ph == 4'd12) begin
-    rd_en = 1'b1;
-    rd_addr = (run_x + 10'd9 > 10'd796) ? 10'd796 : (run_x + 10'd9);
+    yh_rd_en = 1'b1;
+    yh_rd_addr = run_nx_cl;
    end
   end
  end
 
- logic [4:0] sry_raddr;
- logic sry_ren;
- always_comb begin
-  sry_ren = 1'b0;
-  sry_raddr = 5'd0;
-  if (!reset_f && pipe_en_f) begin
-   if (emit_state == S_PREFILL) begin
-    if (prefill_cnt >= 6'd18 && prefill_cnt <= 6'd23) begin
-     sry_ren = 1'b1; sry_raddr = prefill_cnt[4:0] - 5'd14; // items 4..9
-    end else if (prefill_cnt == 6'd37) begin
-     sry_ren = 1'b1; sry_raddr = 5'd10; // item 10 -> shifts into wy[5] at cnt=38
-    end else if (prefill_cnt == 6'd50) begin
-     sry_ren = 1'b1; sry_raddr = 5'd0;  // m=0 -> arrives cnt=51 for cy_col0
-    end else if (prefill_cnt == 6'd51) begin
-     sry_ren = 1'b1; sry_raddr = 5'd1;  // m=1 -> arrives cnt=52 for cy_col0
-    end else if (prefill_cnt == 6'd52) begin
-     sry_ren = 1'b1; sry_raddr = 5'd11; // item 11 -> shifts into wy[5] at cnt=53
-    end else if (prefill_cnt == 6'd53) begin
-     sry_ren = 1'b1; sry_raddr = 5'd3;  // m=3 -> arrives S_RUN ph=0 for cy_col4
-    end
-   end else if (emit_state == S_RUN) begin
-    case (run_ph)
-     4'd0: begin sry_ren = 1'b1; sry_raddr = iq_wp - 5'd13; end // m=4
-     4'd1: begin sry_ren = 1'b1; sry_raddr = iq_wp - 5'd12; end // m=5
-     4'd4: begin sry_ren = 1'b1; sry_raddr = iq_wp - 5'd6;  end // m=11
-     4'd5: begin sry_ren = 1'b1; sry_raddr = iq_wp - 5'd5;  end // m=12
-     4'd6: begin sry_ren = 1'b1; sry_raddr = iq_wp - 5'd4;  end // m=13
-     4'd9: begin
-      sry_ren = 1'b1;
-      sry_raddr = (run_x < 10'd796) ? (iq_wp - 5'd16) : (iq_wp - 5'd17);
-     end
-     4'd10: begin
-      sry_ren = 1'b1;
-      sry_raddr = (run_x < 10'd796) ? (iq_wp - 5'd15) : (iq_wp - 5'd16);
-     end
-     4'd12: begin
-      sry_ren = 1'b1;
-      sry_raddr = iq_wp - 5'd5;
-     end
-     4'd13: begin
-      sry_ren = 1'b1;
-      sry_raddr = (run_x < 10'd796) ? (iq_wp - 5'd13) : (iq_wp - 5'd14);
-     end
-     default: ;
-    endcase
-   end
-  end
- end
-
- logic [4:0] iq_raddr;
- logic iq_ren;
- always_comb begin
-  iq_ren = 1'b0;
-  iq_raddr = 5'd0;
-  if (!reset_f && pipe_en_f) begin
-   if (emit_state == S_PREFILL) begin
-    if (prefill_cnt == 6'd51) begin
-     iq_ren = 1'b1; iq_raddr = 5'd8; // m=8 (center) -> arrives cnt=52
-    end else if (prefill_cnt == 6'd52) begin
-     iq_ren = 1'b1; iq_raddr = 5'd0; // m=0 -> arrives cnt=53
-    end
-   end else if (emit_state == S_RUN) begin
-    case (run_ph)
-     4'd1: begin iq_ren = 1'b1; iq_raddr = iq_wp - 5'd13; end // m=4
-     4'd6: begin iq_ren = 1'b1; iq_raddr = iq_wp - 5'd5;  end // m=12
-     4'd11: begin
-      iq_ren = 1'b1;
-      iq_raddr = (run_x < 10'd796) ? (iq_wp - 5'd16) : (iq_wp - 5'd17);
-     end
-     4'd12: begin
-      iq_ren = 1'b1;
-      iq_raddr = (run_x < 10'd796) ? (iq_wp - 5'd8) : (iq_wp - 5'd9);
-     end
-     default: ;
-    endcase
-   end
-  end
- end
-
- always_ff @(posedge fast_clk) begin
-  if (sr_shift_en) begin
-   sr_y_mem[iq_wp] <= y_wr_pack;
-   sr_iq_lo[iq_wp] <= iq_wr_pack[74:37];
-   sr_iq_hi[iq_wp] <= iq_wr_pack[36:0];
-  end
-  if (sry_ren) sr_y_q <= sr_y_mem[sry_raddr];
-  if (iq_ren) begin
-   iq_rd_lo_q <= sr_iq_lo[iq_raddr];
-   iq_rd_hi_q <= sr_iq_hi[iq_raddr];
-  end
- end
-
- logic signed [13:0] cy_acc_t, cy_acc_m, cy_acc_b;
- logic signed [11:0] cy_cur_t, cy_cur_m, cy_cur_b;
- logic [2:0] clg_cur;
- logic signed [11:0] cy_col0_next_t, cy_col0_next_m, cy_col0_next_b;
- logic [2:0] clg_col0_next;
-
- wire c_lg_s0 = wy_mid[2][12];
- wire c_cg_s0 = iq_center_r[49];
- wire signed [11:0] c_y_s0 = $signed(wy_mid[2][11:0]);
- wire signed [11:0] c_i_s0 = $signed(iq_center_r[48:37]);
- wire signed [11:0] c_q_s0 = $signed(iq_center_r[36:25]);
- wire signed [11:0] c_yv_s0 = 12'((14'($signed(wy_top[2][11:0])) +
-                                   14'($signed(wy_bot[2][11:0])) + 14'sd1) >>> 1);
- wire signed [11:0] c_yh_s0 = 12'((14'($signed(wy_mid[1][11:0])) + (14'(c_y_s0) <<< 1) +
-                                   14'($signed(wy_mid[3][11:0])) + 14'sd2) >>> 2);
-
- // Per-pixel Shadow/FlatY setup (shallow 1-op/cycle stages across ph=0..6, registered DSP!)
- //   ph=0: y_lp_r, gv_r, gh1_r, gh2_r
- //   ph=1: spread_r, sh_r
- //   ph=2: eff_shy_r
- //   ph=3: sh_m1_a/b, sh_m2_a/b (Ty/Tc inputs)
- //   ph=4: sh_p1_r, sh_p2_r (Ty/Tc DSP out); sh_m1_a/b, sh_m2_a/b (Sy/Sc inputs)
- //   ph=5: Ty_r, Tc_r READY! sh_p1_r, sh_p2_r (Sy/Sc DSP out)
- //   ph=6: Sy_r, Sc_r READY!
- logic signed [11:0] y_lp_r;
- logic [11:0] gv_r, gh1_r, gh2_r, spread_r;
- logic [4:0] sh_r, eff_shy_r;
- logic signed [12:0] sh_m1_b, sh_m2_b;
- (* multstyle = "dsp" *) logic signed [18:0] sh_p1_r, sh_p2_r;
- logic signed [12:0] Ty_r, Tc_r;
- logic [4:0] Sy_r, Sc_r;
-
- // 1-Lane Serial Tap Selection (S0A)
- logic [12:0] tap_y_s0;
- logic [24:0] tap_iq_s0;
- logic tap_clg_s0;
- logic signed [11:0] tap_cy_s0;
+ // 1-Lane Serial B5 Tap Selection (14 outer taps of 3x5 wh window; center squared via b5_mul!)
+ logic tap_lg_s0;
+ logic signed [9:0] tap_wh_s0;
  always_comb begin
   case (run_ph)
-   4'd0:  begin tap_y_s0 = wy_top[0]; tap_iq_s0 = iq_col_r[74:50];    tap_clg_s0 = clg_cur[2]; tap_cy_s0 = cy_cur_t; end
-   4'd1:  begin tap_y_s0 = wy_mid[0]; tap_iq_s0 = iq_col_r[49:25];    tap_clg_s0 = clg_cur[1]; tap_cy_s0 = cy_cur_m; end
-   4'd2:  begin tap_y_s0 = wy_bot[0]; tap_iq_s0 = iq_col_r[24:0];     tap_clg_s0 = clg_cur[0]; tap_cy_s0 = cy_cur_b; end
-   4'd3:  begin tap_y_s0 = wy_top[1]; tap_iq_s0 = iq_col_r[74:50];    tap_clg_s0 = clg_cur[2]; tap_cy_s0 = cy_cur_t; end
-   4'd4:  begin tap_y_s0 = wy_mid[1]; tap_iq_s0 = iq_col_r[49:25];    tap_clg_s0 = clg_cur[1]; tap_cy_s0 = cy_cur_m; end
-   4'd5:  begin tap_y_s0 = wy_bot[1]; tap_iq_s0 = iq_col_r[24:0];     tap_clg_s0 = clg_cur[0]; tap_cy_s0 = cy_cur_b; end
-   4'd6:  begin tap_y_s0 = wy_top[2]; tap_iq_s0 = iq_center_r[74:50]; tap_clg_s0 = clg_cur[2]; tap_cy_s0 = cy_cur_t; end
-   4'd7:  begin tap_y_s0 = wy_bot[2]; tap_iq_s0 = iq_center_r[24:0];  tap_clg_s0 = clg_cur[0]; tap_cy_s0 = cy_cur_b; end
-   4'd8:  begin tap_y_s0 = wy_top[3]; tap_iq_s0 = iq_col_r[74:50];    tap_clg_s0 = clg_cur[2]; tap_cy_s0 = cy_cur_t; end
-   4'd9:  begin tap_y_s0 = wy_mid[3]; tap_iq_s0 = iq_col_r[49:25];    tap_clg_s0 = clg_cur[1]; tap_cy_s0 = cy_cur_m; end
-   4'd10: begin tap_y_s0 = wy_bot[3]; tap_iq_s0 = iq_col_r[24:0];     tap_clg_s0 = clg_cur[0]; tap_cy_s0 = cy_cur_b; end
-   4'd11: begin tap_y_s0 = wy_top[4]; tap_iq_s0 = iq_tap16_r[74:50];  tap_clg_s0 = clg_cur[2]; tap_cy_s0 = cy_cur_t; end
-   4'd12: begin tap_y_s0 = wy_mid[4]; tap_iq_s0 = iq_tap16_r[49:25];  tap_clg_s0 = clg_cur[1]; tap_cy_s0 = cy_cur_m; end
-   default: begin tap_y_s0 = wy_bot[4]; tap_iq_s0 = iq_tap16_r[24:0]; tap_clg_s0 = clg_cur[0]; tap_cy_s0 = cy_cur_b; end
+   4'd0:    begin tap_lg_s0 = lg_sr_t[0]; tap_wh_s0 = wh_top[0]; end
+   4'd1:    begin tap_lg_s0 = lg_sr_m[0]; tap_wh_s0 = wh_mid[0]; end
+   4'd2:    begin tap_lg_s0 = lg_sr_b[0]; tap_wh_s0 = wh_bot[0]; end
+   4'd3:    begin tap_lg_s0 = lg_sr_t[1]; tap_wh_s0 = wh_top[1]; end
+   4'd4:    begin tap_lg_s0 = lg_sr_m[1]; tap_wh_s0 = wh_mid[1]; end
+   4'd5:    begin tap_lg_s0 = lg_sr_b[1]; tap_wh_s0 = wh_bot[1]; end
+   4'd6:    begin tap_lg_s0 = lg_sr_t[2]; tap_wh_s0 = wh_top[2]; end
+   4'd7:    begin tap_lg_s0 = lg_sr_b[2]; tap_wh_s0 = wh_bot[2]; end
+   4'd8:    begin tap_lg_s0 = lg_sr_t[3]; tap_wh_s0 = wh_top[3]; end
+   4'd9:    begin tap_lg_s0 = lg_sr_m[3]; tap_wh_s0 = wh_mid[3]; end
+   4'd10:   begin tap_lg_s0 = lg_sr_b[3]; tap_wh_s0 = wh_bot[3]; end
+   4'd11:   begin tap_lg_s0 = lg_sr_t[4]; tap_wh_s0 = wh_top[4]; end
+   4'd12:   begin tap_lg_s0 = lg_sr_m[4]; tap_wh_s0 = wh_mid[4]; end
+   default: begin tap_lg_s0 = lg_sr_b[4]; tap_wh_s0 = wh_bot[4]; end
   endcase
  end
 
- // Pipelined 1-Lane Systolic Patch-NLM (#7):
- //   Cycle 0 (S0A): mux + sub13 -> nlm_diff_r[0..2] (<= 2 LUT levels!)
- //   Cycle 1 (S0B): cap8_abs13(nlm_diff_r) -> nlm_d + shift history + select smooth121 inputs!
- logic [7:0] nlm_tm_h [0:4][0:1], nlm_mb_h [0:4][0:1];
- logic [7:0] nlm_bm_h [0:4][0:1], nlm_mt_h [0:4][0:1];
- logic [7:0] nlm_d1_h [0:2][0:2];
- logic [7:0] nlm_d2_h [0:2][0:3];
- logic [7:0] nlm_d1_now_r [0:2], nlm_d2_now_r [0:2];
- logic signed [12:0] nlm_diff_r [0:2];
- logic nlm_s0b_shift;
- logic [3:0] nlm_s0b_ph;
-
- logic [3:0] nlm_warm_ph;
- wire nlm_warmup_pass1 = (emit_state == S_PREFILL) && (prefill_cnt >= 6'd24 && prefill_cnt <= 6'd37);
- wire nlm_warmup_pass2 = (emit_state == S_PREFILL) && (prefill_cnt >= 6'd39 && prefill_cnt <= 6'd52);
- wire nlm_eval_en = nlm_warmup_pass1 || nlm_warmup_pass2 || (emit_state == S_RUN);
- wire [3:0] nlm_eval_ph = (emit_state == S_RUN) ? run_ph : nlm_warm_ph;
-
- logic signed [11:0] nlm_sA [0:2], nlm_rA [0:2];
- always_comb begin
-  for (int m = 0; m < 3; m++) begin nlm_sA[m] = 12'sd0; nlm_rA[m] = 12'sd0; end
-  case (nlm_eval_ph)
-   4'd0:  begin nlm_sA[0] = $signed(wy_top[1][11:0]); nlm_rA[0] = $signed(wy_mid[3][11:0]); nlm_sA[1] = $signed(wy_mid[1][11:0]); nlm_rA[1] = $signed(wy_bot[3][11:0]); end
-   4'd1:  begin nlm_sA[0] = $signed(wy_top[5][11:0]); nlm_rA[0] = $signed(wy_top[3][11:0]); nlm_sA[1] = $signed(wy_mid[5][11:0]); nlm_rA[1] = $signed(wy_mid[3][11:0]); nlm_sA[2] = $signed(wy_bot[5][11:0]); nlm_rA[2] = $signed(wy_bot[3][11:0]); end
-   4'd2:  begin nlm_sA[0] = $signed(wy_bot[1][11:0]); nlm_rA[0] = $signed(wy_mid[3][11:0]); nlm_sA[1] = $signed(wy_mid[1][11:0]); nlm_rA[1] = $signed(wy_top[3][11:0]); end
-   4'd3:  begin nlm_sA[0] = $signed(wy_top[2][11:0]); nlm_rA[0] = $signed(wy_mid[3][11:0]); nlm_sA[1] = $signed(wy_mid[2][11:0]); nlm_rA[1] = $signed(wy_bot[3][11:0]); end
-   4'd4:  begin nlm_sA[0] = $signed(wy_top[4][11:0]); nlm_rA[0] = $signed(wy_top[3][11:0]); nlm_sA[1] = $signed(wy_mid[4][11:0]); nlm_rA[1] = $signed(wy_mid[3][11:0]); nlm_sA[2] = $signed(wy_bot[4][11:0]); nlm_rA[2] = $signed(wy_bot[3][11:0]); end
-   4'd5:  begin nlm_sA[0] = $signed(wy_bot[2][11:0]); nlm_rA[0] = $signed(wy_mid[3][11:0]); nlm_sA[1] = $signed(wy_mid[2][11:0]); nlm_rA[1] = $signed(wy_top[3][11:0]); end
-   4'd6:  begin nlm_sA[0] = $signed(wy_top[3][11:0]); nlm_rA[0] = $signed(wy_mid[3][11:0]); nlm_sA[1] = $signed(wy_mid[3][11:0]); nlm_rA[1] = $signed(wy_bot[3][11:0]); end
-   4'd7:  begin nlm_sA[0] = $signed(wy_bot[3][11:0]); nlm_rA[0] = $signed(wy_mid[3][11:0]); nlm_sA[1] = $signed(wy_mid[3][11:0]); nlm_rA[1] = $signed(wy_top[3][11:0]); end
-   4'd8:  begin nlm_sA[0] = $signed(wy_top[4][11:0]); nlm_rA[0] = $signed(wy_mid[3][11:0]); nlm_sA[1] = $signed(wy_mid[4][11:0]); nlm_rA[1] = $signed(wy_bot[3][11:0]); end
-   4'd10: begin nlm_sA[0] = $signed(wy_bot[4][11:0]); nlm_rA[0] = $signed(wy_mid[3][11:0]); nlm_sA[1] = $signed(wy_mid[4][11:0]); nlm_rA[1] = $signed(wy_top[3][11:0]); end
-   4'd11: begin nlm_sA[0] = $signed(wy_top[5][11:0]); nlm_rA[0] = $signed(wy_mid[3][11:0]); nlm_sA[1] = $signed(wy_mid[5][11:0]); nlm_rA[1] = $signed(wy_bot[3][11:0]); end
-   4'd13: begin nlm_sA[0] = $signed(wy_bot[5][11:0]); nlm_rA[0] = $signed(wy_mid[3][11:0]); nlm_sA[1] = $signed(wy_mid[5][11:0]); nlm_rA[1] = $signed(wy_top[3][11:0]); end
-   default: ;
-  endcase
- end
-
- // 240 MHz 1-Lane S_RUN pipeline: S0B -> S0C -> S0D -> S0E -> S1 -> S2 -> S3
- //   Tap 0 timing alignment:
- //     run_ph==0 (posedge): S0B latched (tap 0); y_lp_r/gv/gh1/gh2 latched
- //     run_ph==1 (posedge): S0C latched (tap 0: nlm_d + smooth inputs); spread_r/sh_r latched
- //     run_ph==2 (posedge): S0D latched (tap 0: h0/h1/h2); eff_shy_r latched
- //     run_ph==3 (posedge): S0E latched (tap 0: pdist); sh_m1/m2 Ty/Tc inputs latched
- //     run_ph==4 (posedge): S0F latched (tap 0: hold 1 cyc); sh_p1/p2 Ty/Tc DSP out latched
- //     run_ph==5 (posedge): Ty_r/Tc_r latched! WAIT: S0F reads Ty_r/Tc_r ON run_ph==5? No, Ty_r latched at posedge 5 -> valid DURING run_ph==6!
- //     CHECK THAT!!
- //       posedge 0: y_lp_r, gv_r, gh1_r, gh2_r | s0b (tap 0)
- //       posedge 1: spread_r, sh_r             | s0c (tap 0)
- //       posedge 2: eff_shy_r                  | s0d (tap 0)
- //       posedge 3: sh_m1/m2 (Ty/Tc inputs)    | s0e (tap 0)
- //       posedge 4: sh_p1/p2 (Ty/Tc DSP)       | s0f (tap 0) -> WAIT: let's compute Ty_r/Tc_r directly at posedge 4 (only 1 add after DSP? No, keep DSP->FF!)
- //       Even cleaner: compute y_lp/gv/gh at ph=0 -> spread/sh at ph=1 -> eff_shy at ph=2 -> DSP out at ph=3 (mux->DSP? No, sh_r->DSP is 1 reg->DSP, only 2ns!)
- //       WAIT A SECOND! Look at eff_shy_r -> sh_p1_r:
- //         On ph=2 (posedge): eff_shy_r & sh_r are BOTH REGISTERED! And f_Ty_diff / f_Tc_diff are REGISTERED!
- //         So on ph=3: `eff_shy_r * f_Ty_diff` is ALREADY **PURE FF -> DSP -> FF**!! We DON'T need a separate input-register cycle `ph=3`!
- //       CHECK THAT!!
- //         posedge 0: y_lp_r, gv_r, gh1_r, gh2_r | s0b (tap 0: dy/dyc/di/dq, nlm_diff_r)
- //         posedge 1: spread_r, sh_r             | s0c (tap 0: ady/adyc/cd, nlm_d + smooth inputs)
- //         posedge 2: eff_shy_r                  | s0d (tap 0: h0/h1/h2)
- //         posedge 3: sh_p1_r <= eff_shy_r * f_Ty_diff (PURE FF->DSP->FF!), sh_p2_r <= sh_r * f_Tc_diff | s0e (tap 0: pdist!)
- //         posedge 4: Ty_r <= f_Ty_md + (sh_p1_r>>>4), Tc_r <= f_Tc_md + (sh_p2_r>>>4); sh_p1_r <= eff_shy_r * f_Sy_diff, sh_p2_r <= sh_r * f_Sc_diff! | s0f (tap 0: 1-cycle align!)
- //         posedge 5: Sy_r, Sc_r latched! | s0g (tap 0: rw0_y, rw0_c using REGISTERED Ty_r, Tc_r!)
- //         posedge 6:                     | s1  (tap 0: wy, wc = mul_sp_14ph(rw0)!)
- //       CHECK TAP 13 (last tap of pixel x):
- //         tap 13 enters s0g on run_ph == (5 + 13) % 14 = run_ph == 4 of pixel x+1!
- //         At run_ph == 4 of pixel x+1: Ty_r, Tc_r STILL hold pixel x's values (overwritten at posedge 4!) -> EXACT!
- //         And Sy_r, Sc_r STILL hold pixel x's values (overwritten at posedge 5!) -> latched into s0g_Sy/Sc on s0f_ph==13 (at posedge 4 of pixel x+1!) -> EXACT!!
- logic s0b_v, s0b_y_lg, s0b_c_ok, s0b_is_mid;
- logic [3:0] s0b_ph;
- logic [9:0] s0b_x;
- logic s0b_lg, s0b_cg;
- logic signed [11:0] s0b_cy, s0b_ci, s0b_cq, s0b_yv;
- logic signed [12:0] s0b_dy, s0b_dyc, s0b_di, s0b_dq;
-
- logic s0c_v, s0c_y_lg, s0c_c_ok, s0c_is_mid;
- logic [3:0] s0c_ph;
- logic [9:0] s0c_x;
- logic s0c_lg, s0c_cg;
- logic signed [11:0] s0c_cy, s0c_ci, s0c_cq, s0c_yv;
- logic [11:0] s0c_ady, s0c_adyc;
- logic [12:0] s0c_cd;
- logic signed [8:0] s0c_dy;
- logic signed [9:0] s0c_di, s0c_dq;
- logic [7:0] s0c_sm_a0, s0c_sm_b0, s0c_sm_c0;
- logic [7:0] s0c_sm_a1, s0c_sm_b1, s0c_sm_c1;
- logic [7:0] s0c_sm_a2, s0c_sm_b2, s0c_sm_c2;
-
- logic s0d_v, s0d_y_lg, s0d_c_ok, s0d_is_mid;
- logic [3:0] s0d_ph;
- logic [9:0] s0d_x;
- logic s0d_lg, s0d_cg;
- logic signed [11:0] s0d_cy, s0d_ci, s0d_cq, s0d_yv;
- logic [11:0] s0d_ady, s0d_adyc;
- logic [12:0] s0d_cd;
- logic signed [8:0] s0d_dy;
- logic signed [9:0] s0d_di, s0d_dq;
- logic [7:0] s0d_h0, s0d_h1, s0d_h2;
-
- logic s0e_v, s0e_y_lg, s0e_c_ok;
- logic [3:0] s0e_ph;
- logic [9:0] s0e_x;
- logic s0e_lg, s0e_cg;
- logic signed [11:0] s0e_cy, s0e_ci, s0e_cq, s0e_yv;
- logic [11:0] s0e_ady, s0e_adyc;
- logic [12:0] s0e_cd;
- logic signed [8:0] s0e_dy;
- logic signed [9:0] s0e_di, s0e_dq;
- logic [7:0] s0e_pdist;
-
- logic s0f_v, s0f_y_lg, s0f_c_ok;
- logic [3:0] s0f_ph;
- logic [9:0] s0f_x;
- logic s0f_lg, s0f_cg;
- logic signed [11:0] s0f_cy, s0f_ci, s0f_cq, s0f_yv;
- logic [11:0] s0f_ady, s0f_adyc;
- logic [12:0] s0f_cd;
- logic signed [8:0] s0f_dy;
- logic signed [9:0] s0f_di, s0f_dq;
- logic [7:0] s0f_pdist;
-
- // S0G: rw0_y & rw0_c (separates clamp16 from mul_sp_14ph!)
- logic s0g_v, s0g_y_lg, s0g_c_ok;
- logic [3:0] s0g_ph;
- logic [9:0] s0g_x;
- logic s0g_lg, s0g_cg;
- logic signed [11:0] s0g_cy, s0g_ci, s0g_cq, s0g_yv;
- logic [4:0] s0g_Sy, s0g_Sc, s0g_rw0_y, s0g_rw0_c;
- logic signed [8:0] s0g_dy;
- logic signed [9:0] s0g_di, s0g_dq;
+ // Ultra-lean 2-stage S_RUN pipeline: S1 (FF) -> S2 (wh^2 DSP) -> acc_s2!
+ logic [9:0] s2_pix_x;
+ logic s2_pix_lg, s2_pix_cg;
+ logic signed [11:0] s2_pix_cy, s2_pix_ci, s2_pix_cq;
+ logic signed [9:0]  s2_pix_wh_c;
 
  logic s1_v;
  logic [3:0] s1_ph;
- logic [9:0] s1_x;
- logic s1_lg, s1_cg;
- logic signed [11:0] s1_cy, s1_ci, s1_cq, s1_yv;
- logic [4:0] s1_Sy, s1_Sc;
- logic [6:0] s1_wy, s1_wc;
- logic signed [8:0] s1_dy;
- logic signed [9:0] s1_di, s1_dq;
+ logic signed [9:0] s1_wh;
 
  logic s2_v;
  logic [3:0] s2_ph;
- logic [9:0] s2_x;
- logic s2_lg, s2_cg;
- logic signed [11:0] s2_cy, s2_ci, s2_cq, s2_yv;
- logic [4:0] s2_Sy, s2_Sc;
- (* multstyle = "dsp" *) logic signed [16:0] s2_py;
- (* multstyle = "dsp" *) logic signed [17:0] s2_pi, s2_pq;
- logic [6:0] s2_wy, s2_wc;
-
- logic signed [19:0] acc_y;
- logic signed [20:0] acc_i, acc_q;
- logic [9:0] acc_dy, acc_dc;
+ logic signed [19:0] s2_py;
+ logic [22:0] b5_acc_s2, b5_tot_s2;
 
  // ---------------------------------------------------------------------------
- // 2C. Stage S4/S5 Normalization (1 shared 10x5 + 1 shared 21x16 DSP, 10 steps)
+ // 2C. Stage S4/S5 Zero-Mean B5 f^2-Subband Wiener (ONE shared 15x12 DSP!)
  // ---------------------------------------------------------------------------
- logic s4_v;
- logic [3:0] s4_step; // 0..9 (DSP inputs registered so 100% FF->DSP->FF!)
- logic [9:0] s4_x;
+ logic s4_v, s4p_v, s4w_v;
+ logic [3:0] s4_step; // 0..12
+ logic [9:0] s4_x, s4w_x;
  logic s4_lg, s4_cg;
- logic signed [11:0] s4_cy, s4_ci, s4_cq, s4_yv;
- logic [4:0] s4_Sy, s4_Sc;
- logic signed [19:0] tot_y;
- logic signed [20:0] tot_i, tot_q;
- logic [9:0] tot_dy, tot_dc;
- logic [9:0] recip_q, recip_y_r, recip_c_r;
- logic [9:0] s4_m10_a_r;
- logic [4:0] s4_m10_b_r;
- (* multstyle = "dsp" *) logic [14:0] s4_mul10_r;
- logic signed [20:0] s4_m21_a_r;
- logic [14:0] s4_m21_b_r;
- (* multstyle = "dsp" *) logic signed [36:0] s5_prod;
- logic signed [11:0] y_filt_r, i_filt_r;
+ logic signed [11:0] s4_cy, s4_ci, s4_cq, s4w_cq;
+ logic signed [12:0] s4_yl_r;
+ logic signed [9:0]  s4_b5_yh_c;
+ logic [9:0] recip_q_d;
 
- // recip_rom address: step 2 reads Y recip, step 3 reads C recip
- wire [10:0] s4_den_y = 11'd128 + 11'((s4_mul10_r + 15'd8) >> 4);
- wire [10:0] s4_den_c = 11'd64  + 11'((s4_mul10_r + 15'd8) >> 4);
- wire [8:0]  recip_addr = (s4_step == 4'd2) ? s4_den_y[9:1] : s4_den_c[9:1];
- always_ff @(posedge fast_clk) if (pipe_en_f) recip_q <= recip_rom[recip_addr];
+ logic [18:0] b5_vloc_r, b5_diff_vn_r;
+ logic [9:0]  b5_es_r, b5_diff_sh_r;
+ logic [3:0]  b5_vsh_r;
+ logic [8:0]  b5_vnorm9_r;
+ logic        b5_high_snr_r;
+ logic signed [14:0] b5_mul_a, b5_mul_a_d;
+ logic signed [11:0] b5_mul_b, b5_mul_b_d;
+ logic signed [26:0] b5_mul_p;
 
  // ---------------------------------------------------------------------------
- // 2D. 13-Tap De-Halo + 13-Tap JB-Chroma (#5) (2-M20K dh_mem + 1-tap/clk!)
+ // 2D. 17-Tap C3v2 Symmetric De-Halo + 13-Tap B4c Matched-LPF CfL Chroma-SR
  // ---------------------------------------------------------------------------
- logic [37:0] dh_rd_lo_q;
- logic [11:0] dh_rd_hi_q;
+ logic [3:0][9:0] dh_rd_lo_full_q;
+ wire  [25:0] dh_rd_lo_q = {dh_rd_lo_full_q[2][5:0], dh_rd_lo_full_q[1], dh_rd_lo_full_q[0]};
+ logic [31:0] dh_rd_hi_q;
+ wire signed [8:0] cfl_ylp_q = $signed(dh_rd_lo_full_q[3][8:0]);
  logic dh_mem_we;
- logic [3:0] dh_mem_wa;
- logic [37:0] dh_mem_wlo;
- logic [11:0] dh_mem_whi;
+ logic [4:0] dh_mem_wa;
+ logic [25:0] dh_mem_wlo;
+ logic [31:0] dh_mem_whi;
+
+ logic signed [11:0] p4_y1, p4_y2, p4_y3, p4_y4;
+ logic signed [11:0] p4_plat_r, p4_hi_r, p4_lo_r;
+
+ logic signed [11:0] cfl_ysr [0:6];
+ logic cfl_lp_v;
+ logic [4:0] cfl_lp_wa;
+ logic signed [15:0] cfl_lp_ab;
+ logic signed [12:0] cfl_lp_c;
+ logic signed [11:0] cfl_lp_d;
+ logic [1:0] cfl_lp_flush;
+ logic [4:0] cfl_lp_fwa;
+ logic cfl_ylp_we;
+ logic [4:0] cfl_ylp_wa;
+ logic signed [8:0] cfl_ylp_wd;
 
  logic dh_active;
- logic [3:0] dh_ph;
+ logic [3:0] dh_ph; // 0..13 (14 cycles: 0, -6..-1, +1..+6, +8)
  logic [9:0] dh_cx;
- logic [2:0] dh_tail;
+ logic [3:0] dh_tail;
  logic [3:0] dh_tail_ph;
  logic [9:0] dh_tail_cx;
 
- // 1-cycle M20K output register for dh_mem (separates M20K access from JB/DH comparators!)
+ logic dh_rd_v;
+ logic [3:0] dh_rd_ph;
  logic dh_tap_v;
  logic [3:0] dh_tap_ph;
- logic [9:0] dh_tap_cx;
- logic [37:0] dh_tap_lo_r;
- logic [11:0] dh_tap_hi_r;
+ logic [25:0] dh_tap_lo_r;
+ logic [31:0] dh_tap_hi_r;
+ logic signed [8:0] dh_tap_ylp_r;
 
  logic dh_c_lg, dh_c_cg;
- logic signed [11:0] dh_c_y, dh_c_ym, dh_c_i, dh_c_q;
+ logic signed [11:0] dh_c_y, dh_c_i, dh_c_q;
 
- logic signed [13:0] dh_l_sum3, dh_r_sum3;
- logic signed [11:0] dh_l_hi3, dh_l_lo3, dh_l_bm2, dh_l_pkn, dh_l_pkf;
- logic signed [11:0] dh_r_hi3, dh_r_lo3, dh_r_bm2, dh_r_pkn, dh_r_pkf;
+ // C3v2 tapped samples captured during dh_tap_ph = 0..13
+ logic signed [11:0] c3_ym4, c3_ym1, c3_yp1, c3_yp4;
+ logic signed [11:0] c3_c1_pl, c3_c2_pl, c3_c2_pr;
+ logic [7:0] c3_c1_sl, c3_c2_sl, c3_c2_sr;
 
- // De-Halo Stage B (14 shallow 1-op steps: 0..6 left, 7..13 right)
- //   step 0 / 7:  bg, bg_max -> regs! (l_peak/r_peak precomputed on launch!)
- //   step 1 / 8:  w_rim..w_depth, def_c -> regs!
- //   step 2..6 / 9..13: 5 steps through 1 shared 5x5 mult -> dhb_w_eff!
+ // C3v2 Stage B (13 shallow 1-op steps: 0..12) -> S5D!
  logic dhb_active;
- logic [3:0] dhb_step; // 0..13
- logic dhb_c_lg;
- logic signed [11:0] dhb_c_y;
- logic signed [13:0] dhb_l_sum3, dhb_r_sum3;
- logic signed [11:0] dhb_l_hi3, dhb_l_lo3, dhb_l_bm2, dhb_l_pkn, dhb_l_peak;
- logic signed [11:0] dhb_r_hi3, dhb_r_lo3, dhb_r_bm2, dhb_r_pkn, dhb_r_peak;
- logic signed [11:0] dhb_bg_r, dhb_hi3_r, dhb_lo3_r, dhb_bgmax_r, dhb_pkn_r, dhb_peak_r;
- logic [4:0] dhb_w_rim, dhb_w_flat, dhb_w_opp, dhb_w_near, dhb_w_depth;
- logic [4:0] dhb_w1, dhb_w2, dhb_w3, dhb_w4, dhb_w_eff;
- logic [8:0] dhb_def_c, dhb_def_c_prev, dhb_lift_l;
+ logic [3:0] dhb_step; // 0..12
+ logic dhb_c_lg, dhb_c_cg;
+ logic signed [11:0] dhb_c_y, dhb_c_i, dhb_c_q;
+ logic signed [11:0] dhb_c1_pr, dhb_c2_pl;
+ logic [7:0] dhb_c1_sr, dhb_c2_sl;
+ logic dhb_is_mono_r;
+ logic [11:0] dhb_ghere_r, dhb_astep_r, dhb_astep_l;
+ logic signed [12:0] dhb_step_r, dhb_step_l, dhb_pstep_r, dhb_ov_r;
+ logic [11:0] dhb_ap_r, dhb_ap1_r, dhb_best_ap_r, dhb_aov_r, dhb_max_st_r;
+ logic [8:0]  dhb_mag_in_r, dhb_c1_mag_r, dhb_best_mag_r;
+ logic        dhb_sgn1_r, dhb_sgn2_r, dhb_best_neg_r;
+ logic signed [10:0] dhb_best_corr_r;
+ logic [13:0] dhb_lift_prod_r;
+ (* multstyle = "dsp" *) wire [13:0] dhb_lift_prod_w = dhb_mag_in_r * f_dhb_str5;
 
- // 1 single shared 5x5 multiplier for De-Halo Stage B (steps 2..6, 9..13)
- logic [4:0] m5_a, m5_b;
- wire [4:0] m5_out = 5'((10'(m5_a) * 10'(m5_b) + 10'd8) >> 4);
- always_comb begin
-  case (dhb_step)
-   4'd2, 4'd9:  begin m5_a = dhb_w_rim;  m5_b = dhb_w_flat;  end
-   4'd3, 4'd10: begin m5_a = dhb_w_opp;  m5_b = dhb_w_near;  end
-   4'd4, 4'd11: begin m5_a = dhb_w1;     m5_b = dhb_w2;      end
-   4'd5, 4'd12: begin m5_a = dhb_w3;     m5_b = dhb_w_depth; end
-   default:     begin m5_a = dhb_w4;     m5_b = f_dhb_str5;  end // step 6, 13
-  endcase
- end
- // Pure registered 9x4 DSP for De-Halo lift (shared left on step 7, right on S5D step 0!)
- (* multstyle = "dsp" *) logic [12:0] dhb_lift_prod_r;
-
- // Feed-forward Stage S5D (5 shallow 1-op cycles after dhb_step==13: right lift -> y_dh_fin -> ud4/cs4 -> keep5 -> core_dark_ch -> S6!)
+ // Feed-forward Stage S5D (10 shallow 1-op cycles: CfL-I -> CfL-Q -> cm -> ud4/cs4 -> uc4 -> keep5 -> DSP core -> S6!)
  logic s5d_v;
- logic [2:0] s5d_step; // 0..4
- logic s5d_lg, s5d_cg;
- logic [9:0] s5d_x;
- logic signed [11:0] s5d_cy, s5d_i, s5d_q, s5d_y_dh;
- logic [8:0] s5d_lift_l, s5d_def_r;
- logic [4:0] s5d_weff_r;
+ logic [3:0] s5d_step;
+ logic s5d_lg, s5d_cg, s5d_use_cfl;
+ logic signed [11:0] s5d_y_dh, s5d_i, s5d_q, s5d_imin, s5d_imax, s5d_qmin, s5d_qmax;
+ logic signed [14:0] s5d_pred;
  logic [12:0] s5d_cm;
  logic [4:0] s5d_ud4, s5d_cs4, s5d_keep5;
+ logic [9:0] s5d_uc4_prod_r;
+ logic signed [17:0] s5d_core_i_r, s5d_core_q_r;
+ (* multstyle = "dsp" *) wire [9:0] s5d_uc4_prod_w = {5'd0, s5d_ud4} * {5'd0, s5d_cs4};
+ (* multstyle = "dsp" *) wire signed [17:0] s5d_core_i_w = s5d_i * $signed({1'b0, s5d_keep5});
+ (* multstyle = "dsp" *) wire signed [17:0] s5d_core_q_w = s5d_q * $signed({1'b0, s5d_keep5});
 
- // 1-Lane Serial JB-Chroma (#5) pipeline
- logic jb1_v, jb1_ok, jb1_first, jb1_last;
- logic [2:0] jb1_abs_d;
- logic [11:0] jb1_dy;
- logic signed [12:0] jb1_di, jb1_dq;
- logic [9:0] jb1_x;
- logic jb1_c_lg, jb1_c_cg;
- logic signed [11:0] jb1_c_i, jb1_c_q;
+ // B4c Matched-LPF CfL Chroma-SR pipeline (compact Q1 9-bit regression, FULL Q4 output!)
+ logic signed [8:0]  cfl_y0_r, cfl_i0_r, cfl_q0_r;
+ logic signed [11:0] cfl_yhi_c_r;
+ logic signed [11:0] cfl_imin_r, cfl_imax_r, cfl_qmin_r, cfl_qmax_r;
+ logic cfl1_v, cfl1_first, cfl1_last;
+ logic signed [8:0]  cfl1_dy, cfl1_di, cfl1_dq;
+ logic cfl2_v, cfl2_first, cfl2_last;
+ logic [17:0] cfl2_pyy, cfl2_pii, cfl2_pqq;
+ logic signed [17:0] cfl2_pyi, cfl2_pyq;
+ logic signed [12:0] cfl_sy, cfl_si, cfl_sq;
+ logic [19:0] cfl_syy, cfl_sii, cfl_sqq;
+ logic signed [19:0] cfl_syi, cfl_syq;
 
- logic jb2_v, jb2_first, jb2_last;
- logic [4:0] jb2_w;
- logic signed [12:0] jb2_di, jb2_dq;
- logic [9:0] jb2_x;
- logic jb2_c_lg, jb2_c_cg;
- logic signed [11:0] jb2_c_i, jb2_c_q;
- logic [8:0] jb_ws_r;
- logic signed [11:0] jb_ymin_r, jb_ymax_r;
- logic [4:0] jb_g_rng_r;
+ logic cfl_active;
+ logic [3:0] cfl_st; // 0..12
+ logic signed [11:0] cfl_yhi_s, cfl_imin_s, cfl_imax_s, cfl_qmin_s, cfl_qmax_s;
+ logic signed [12:0] cfl_sy_s, cfl_sq_s;
+ logic signed [19:0] cfl_syi_s, cfl_syq_s;
+ logic [14:0] cfl_vy_s, cfl_vi_s, cfl_vq_s;
+ logic signed [15:0] cfl_covi_s, cfl_covq_s;
+ logic [2:0]  cfl_dsh_r;
+ logic [8:0]  cfl_dnorm9_r;
+ logic [12:0] shared_rom_q, cfl_inv_d, cfl_inv_dd;
+ logic signed [23:0] cfl_t13_r;
+ logic [2:0]  cfl_conf_r;
+ logic [23:0] cfl_vv_hold, cfl_vv_th4, cfl_vv_th3;
+ logic signed [9:0]  cfl_ai_r, cfl_aq_r;
+ logic signed [15:0] cfl_m_a, cfl_m_b;
+ logic signed [31:0] cfl_p;
+ logic signed [11:0] cfl_norm_a_r;
+ logic signed [9:0]  cfl_gp_a_r;
+ logic [5:0]         cfl_gp_b_r;
+ logic signed [16:0] cfl_gp_p;
+ logic signed [12:0] cfl_bl_a_r;
+ logic signed [9:0]  cfl_bl_b_r;
+ logic signed [25:0] cfl_norm_p;
+ logic signed [22:0] cfl_bl_p;
 
- logic jb3_v, jb3_first, jb3_last;
- (* multstyle = "dsp" *) logic signed [18:0] jb3_pi, jb3_pq;
- logic [9:0] jb3_x;
- logic jb3_c_lg, jb3_c_cg;
- logic signed [11:0] jb3_c_i, jb3_c_q;
- logic [12:0] jb_inv_r;
- logic [4:0] jb_bl_hold;
+ // Shared 19-bit B5 shifter (serves BOTH b5_vnorm9_r at st=2 AND b5_diff_sh_r at st=5!)
+ wire [18:0] b5_sh_out = ((s4_step == 4'd2) ? b5_vloc_r : b5_diff_vn_r) >> b5_vsh_r;
 
- logic signed [21:0] jb_ni_r, jb_nq_r;
+ // DSP-mapped CfL gain scaler (unconditional AX/AY -> OUT hard DSP!)
+ wire        cfl_gp_is_q = (cfl_st == 4'd10);
+ wire [3:0]  cfl_base_g  = (f_cfl_en || f_cti_mode == 2'd3) ? (cfl_gp_is_q ? 4'd10 : 4'd14)
+                         : (f_cti_mode == 2'd2)             ? (cfl_gp_is_q ? 4'd8  : 4'd11)
+                                                            : (cfl_gp_is_q ? 4'd6  : 4'd8);
+ logic [5:0] cfl_g6;
+ always_comb begin
+  case (cfl_conf_r)
+   3'd1: cfl_g6 = {2'd0, cfl_base_g};
+   3'd2: cfl_g6 = {1'd0, cfl_base_g, 1'b0};
+   3'd3: cfl_g6 = {1'd0, cfl_base_g, 1'b0} + {2'd0, cfl_base_g};
+   3'd4: cfl_g6 = {cfl_base_g, 2'b00};
+   default: cfl_g6 = 6'd0;
+  endcase
+ end
+ wire signed [9:0] cfl_a_sel = cfl_gp_is_q ? cfl_aq_r : cfl_ai_r;
+ (* multstyle = "dsp" *) wire signed [16:0] cfl_gp_w = cfl_gp_a_r * $signed({1'b0, cfl_gp_b_r});
 
- // JB5: 6-step serial norm (registered inputs -> 1 shared 22x14 DSP) + blend (1 shared 13x6 DSP)!
- logic jb5_v;
- logic [2:0] jb5_step;
- logic [9:0] jb5_x;
- logic jb5_lg, jb5_cg, jb5_en;
- logic signed [11:0] jb5_i, jb5_q, jb5_i_out;
- logic signed [21:0] jb5_ni, jb5_nq, jb5_norm_a_r;
- logic [12:0] jb5_inv;
- logic [4:0] jb5_bl;
- logic signed [12:0] jb5_di, jb5_dq, jb5_bl_a_r;
- (* multstyle = "dsp" *) logic signed [35:0] jb5_norm_p;
- (* multstyle = "dsp" *) logic signed [18:0] jb5_bl_p;
-
- // dh_mem read address
- logic [3:0] dh_raddr;
+ // dh_mem + cfl_ylp_mem read address (dh_ph = 0..13 -> 0, -6..-1, +1..+6, +8)
+ logic [4:0] dh_raddr;
  logic dh_ren;
  always_comb begin
   dh_ren = 1'b0;
-  dh_raddr = 4'd0;
-  if (!reset_f && pipe_en_f && dh_active && dh_ph <= 4'd12) begin
-   integer rel_d, px_i;
+  dh_raddr = 5'd0;
+  if (pipe_en_f && dh_active) begin
+   logic signed [11:0] rel_d, px_i;
    dh_ren = 1'b1;
    case (dh_ph)
-    4'd0:  rel_d =  0;
-    4'd1:  rel_d = -6;
-    4'd2:  rel_d = -5;
-    4'd3:  rel_d = -4;
-    4'd4:  rel_d = -3;
-    4'd5:  rel_d = -2;
-    4'd6:  rel_d = -1;
-    4'd7:  rel_d =  1;
-    4'd8:  rel_d =  2;
-    4'd9:  rel_d =  3;
-    4'd10: rel_d =  4;
-    4'd11: rel_d =  5;
-    default: rel_d = 6;
+    4'd0:  rel_d =  12'sd0;
+    4'd1:  rel_d = -12'sd6;
+    4'd2:  rel_d = -12'sd5;
+    4'd3:  rel_d = -12'sd4;
+    4'd4:  rel_d = -12'sd3;
+    4'd5:  rel_d = -12'sd2;
+    4'd6:  rel_d = -12'sd1;
+    4'd7:  rel_d =  12'sd1;
+    4'd8:  rel_d =  12'sd2;
+    4'd9:  rel_d =  12'sd3;
+    4'd10: rel_d =  12'sd4;
+    4'd11: rel_d =  12'sd5;
+    4'd12: rel_d =  12'sd6;
+    default: rel_d = 12'sd8;
    endcase
-   px_i = integer'(dh_cx) + rel_d;
-   if (px_i < 0) px_i = 0;
-   else if (px_i > 799) px_i = 799;
-   dh_raddr = px_i[3:0];
+   px_i = $signed({2'd0, dh_cx}) + rel_d;
+   if (px_i < 12'sd0) px_i = 12'sd0;
+   else if (px_i > 12'sd799) px_i = 12'sd799;
+   dh_raddr = px_i[4:0];
   end
  end
+
+ wire [4:0] dh_lo_wa    = dh_mem_we ? dh_mem_wa : cfl_ylp_wa;
+ wire       use_cfl_rom = cfl_active && (cfl_st == 4'd3);
+ wire [9:0] shared_rom_addr = use_cfl_rom ? {1'b0, cfl_dnorm9_r} : {1'b1, b5_vnorm9_r};
 
  always_ff @(posedge fast_clk) begin
   if (dh_mem_we) begin
-   dh_mem_lo[dh_mem_wa] <= dh_mem_wlo;
-   dh_mem_hi[dh_mem_wa] <= dh_mem_whi;
+   dh_mem_lo[dh_lo_wa][0] <= dh_mem_wlo[9:0];
+   dh_mem_lo[dh_lo_wa][1] <= dh_mem_wlo[19:10];
+   dh_mem_lo[dh_lo_wa][2] <= {4'd0, dh_mem_wlo[25:20]};
+   dh_mem_hi[dh_mem_wa]   <= dh_mem_whi;
+  end
+  if (cfl_ylp_we) begin
+   dh_mem_lo[dh_lo_wa][3] <= {cfl_ylp_wd[8], cfl_ylp_wd};
   end
   if (dh_ren) begin
-   dh_rd_lo_q <= dh_mem_lo[dh_raddr];
-   dh_rd_hi_q <= dh_mem_hi[dh_raddr];
+   dh_rd_lo_full_q <= dh_mem_lo[dh_raddr];
+   dh_rd_hi_q      <= dh_mem_hi[dh_raddr];
+  end
+  if (pipe_en_f) begin
+   shared_rom_q <= shared_recip_rom[shared_rom_addr];
+   if (s4_v && s4_step == 4'd4)      recip_q_d <= shared_rom_q[9:0];
+   if (cfl_active && cfl_st == 4'd4) cfl_inv_d <= shared_rom_q;
   end
  end
-
- wire [8:0] jb_ws_next = (jb2_first ? 9'd16 : jb_ws_r) + {4'd0, jb2_w};
- always_ff @(posedge fast_clk) if (pipe_en_f && jb2_v && jb2_last) jb_inv_r <= jb_recip_rom[jb_ws_next];
+ // synthesis translate_off
+ always @(posedge fast_clk) if (!reset_f && pipe_en_f) begin
+  assert(!(dh_mem_we && cfl_ylp_we)) else $fatal(1, "dh_mem_lo write port collision");
+  assert(!(s4_v && s4_step == 4'd3 && cfl_active && cfl_st == 4'd3)) else $fatal(1, "shared_recip_rom read port collision");
+ end
+ // synthesis translate_on
 
  // ---------------------------------------------------------------------------
- // 2E. Stage S6/S7 YIQ -> RGB8 + S_PREFILL Calibration (1 REGISTERED 14x14 DSP!)
- //   Stage S6A: mux inputs -> s7_ma_r, s7_mb_r (pure mux -> FF!)
- //   Stage S6B: s7_prod_r <= s7_ma_r * s7_mb_r (pure FF -> DSP -> FF!)
- //   Stage S7A: accumulate s7_y_term / s7_acc / s7_sum_r (1 add -> FF!)
- //   Stage S7B: clamp8_dither(s7_sum_r, b_idx) -> rgb_r_hold / rgb_g_hold / s7_skid!
+ // 2E. Stage S6/S7 YIQ -> YCbCr10 / RGB8 + S_PREFILL Calibration (1 DSP!)
  // ---------------------------------------------------------------------------
  logic signed [13:0] cal_cy, cal_cir, cal_cqr, cal_cig, cal_cqg, cal_cib, cal_cqb;
  logic s6_v;
- logic [2:0] s6_step; // 0..6
- logic [9:0] s6_x;
+ logic [2:0] s6_step;
  logic s6_lg, s6_cg;
  logic signed [11:0] s6_y, s6_i, s6_q;
 
  logic signed [13:0] s7_ma_r, s7_mb_r, s7_ma_d, s7_mb_d;
  logic s7m_v, s7m2_v;
  logic [2:0] s7m_step, s7m2_step;
- logic [9:0] s7m_x, s7m2_x;
  logic s7m_lg, s7m_cg, s7m2_lg, s7m2_cg;
 
- (* multstyle = "dsp" *) logic signed [27:0] s7_prod_r;
+ logic signed [27:0] s7_prod_r;
  logic s7_v;
  logic [2:0] s7_step;
- logic [9:0] s7_x;
  logic s7_lg, s7_cg;
  logic signed [26:0] s7_y_term, s7_acc;
 
- // Stage S7B: registered sum -> clamp8_dither -> rgb_r/g/skid (splits 28-bit add from dither+clamp!)
  logic s7b_v;
- logic [1:0] s7b_ch; // 0: R, 1: G, 2: B
- logic [9:0] s7b_x;
+ logic [1:0] s7b_ch;
+ logic [9:0] out_x_cnt;
  logic s7b_lg, s7b_cg;
  logic signed [27:0] s7b_sum;
  logic [7:0] rgb_r_hold, rgb_g_hold;
  logic [9:0] y10_hold, cr10_hold;
 
- wire fast_pipe_empty = !s0b_v && !s0c_v && !s0d_v && !s0e_v && !s0f_v && !s0g_v &&
-                        !s1_v && !s2_v && !s4_v &&
-                        !dh_active && !dh_tap_v && (dh_tail == 3'd0) && !dhb_active && !s5d_v &&
-                        !jb1_v && !jb2_v && !jb3_v && !jb5_v &&
+ wire fast_pipe_empty = !s1_v && !s2_v && !s4_v && !s4p_v && !s4w_v && !cfl_lp_v && (cfl_lp_flush == 2'd0) &&
+                        !dh_active && !dh_rd_v && !dh_tap_v && (dh_tail == 4'd0) && !dhb_active && !s5d_v &&
+                        !cfl1_v && !cfl2_v && !cfl_active &&
                         !s6_v && !s7m_v && !s7m2_v && !s7_v && !s7b_v && !s7_skid_v &&
                         !out_buf_full_f;
 
+ wire dh_launch_s4   = s4w_v && (s4w_x >= 10'd9);
+ wire dh_launch_tail = !dh_launch_s4 && (dh_tail != 4'd0) && (dh_tail_ph == 4'd13);
+ wire dh_launch_now  = dh_launch_s4 || dh_launch_tail;
+ wire [9:0] dh_launch_cx = dh_launch_s4 ? (s4w_x - 10'd9) : dh_tail_cx;
+
  // ===========================================================================
- // Main 240 MHz Sequential Process
+ // Main 240 MHz Sequential Process (Split: Control/Reset vs Reset-Free Datapath!)
  // ===========================================================================
- // Track 80 MHz toggle in fast_clk without a reset mux (out_tog_80 resets to 0 on core reset;
- // keeping out_tog_80_f mux-free avoids false-positive structural CDC-50004 warnings on same-PLL transfer).
  always_ff @(posedge fast_clk) begin
   out_tog_80_f <= out_tog_80;
  end
 
+ // ---------------------------------------------------------------------------
+ // Block A: Compact Control & Reset FSM (~150 FFs -> eliminates reset_f fanout!)
+ // ---------------------------------------------------------------------------
  always_ff @(posedge fast_clk) begin
   if (reset_f) begin
    emit_state <= S_IDLE;
    job_start_tog_240 <= 1'b0; job_done_tog_240 <= 1'b0;
-   w240_tog <= 1'b0; f240_tog <= 1'b0;
+   w240_tog <= 1'b0; f240_tog <= 1'b0; yh240_tog <= 1'b0; lg240_tog <= 1'b0;
    out_tog_240 <= 1'b0;
    out_xfer_rgb <= 24'd0; out_xfer_ycbcr <= {10'd0, 10'd512, 10'd512}; out_xfer_good <= 1'b0; out_xfer_cgood <= 1'b0; out_xfer_x <= 10'd0;
    s7_skid_v <= 1'b0; s7_skid_rgb <= 24'd0; s7_skid_ycbcr <= {10'd0, 10'd512, 10'd512}; s7_skid_lg <= 1'b0; s7_skid_cg <= 1'b0; s7_skid_x <= 10'd0;
    pipe_en_f <= 1'b1;
 
-   f_top_bank <= 2'd0; f_mid_bank <= 2'd0; f_bot_bank <= 2'd0; f_bwd_bank <= 2'd0;
+   f_top_bank <= 2'd0; f_mid_bank <= 2'd0; f_bot_bank <= 2'd0;
+   f_mid_cbank <= 2'd0; f_bwd_cbank <= 2'd0; f_bwd_fwd_bank <= 1'b0;
    f_slot <= 9'd0; f_parity <= 1'b0; f_setup <= 1'b1; f_bwd_first <= 1'b0; f_bwd_launch_pre <= 1'b0;
    f_y_mode <= 2'd0; f_c_mode <= 2'd0; f_dh_mode <= 2'd0; f_cti_mode <= 2'd0;
+   f_cfl_en <= 1'b0; f_b5_en <= 1'b0; f_b5_slope <= 4'd4; f_b5_n2_base <= 14'd128;
    f_luma_gain <= 9'd256; f_chroma_gain <= 9'd256;
-   f_iir_a_c <= 3'd0; f_iir_a_y <= 3'd0; f_iir_ty_c <= 12'd0; f_iir_ty_y <= 12'd0;
-   f_iir_tc_c <= 13'd0; f_iir_bl_c <= 5'd0; f_iir_av_c <= 5'd16;
-   f_Ty_md <= 13'sd0; f_Tc_md <= 13'sd0; f_Ty_diff <= 13'sd0; f_Tc_diff <= 13'sd0; f_Tyc <= 13'sd0;
-   f_Sy_md <= 5'd0; f_Sc_md <= 5'd0; f_Sy_diff <= 5'd0; f_Sc_diff <= 5'd0;
-   f_rsh_y <= 2'd2; f_rsh_c <= 2'd3; f_dhb_str5 <= 5'd0; f_dhb_cap_q4 <= 9'd0; f_jb_str_m <= 5'd0;
+   f_iir_a_c <= 3'd0; f_iir_ty_c <= 12'd0; f_iir_tc_c <= 13'd0; f_iir_bl_c <= 5'd0; f_iir_av_c <= 5'd16;
+   f_dhb_str5 <= 5'd0; f_dhb_cap_q4 <= 9'd0;
 
    cal_cy <= 14'sd2823; cal_cir <= 14'sd2700; cal_cqr <= 14'sd1753;
    cal_cig <= -14'sd769; cal_cqg <= -14'sd1826; cal_cib <= -14'sd3119; cal_cqb <= 14'sd4802;
 
-   bwd_warmup_cnt <= 3'd0; bwd_rd_done <= 1'b0; bwd_ph <= 2'd0; bwd_x <= 10'd0;
-   b0_v <= 1'b0; b0r_v <= 1'b0; b1a_v <= 1'b0; b1b_v <= 1'b0; b1c_v <= 1'b0; b1d_v <= 1'b0;
-   b2_v <= 1'b0; b2_ph <= 1'b0; b2m_v <= 1'b0; b2p_v <= 1'b0;
-   b3a0_v <= 1'b0; b3a1_v <= 1'b0; b3a1_ph <= 1'b0; b3m_v <= 1'b0; b3b_v <= 1'b0; b3w_v <= 1'b0;
-   bwd_y_q8 <= 16'sd0; bwd_i_q8 <= 16'sd0; bwd_q_q8 <= 16'sd0;
-   bwd_prev_y <= 12'sd0; bwd_prev2_y <= 12'sd0; bwd_prev_lg <= 1'b0; bwd_prev2_lg <= 1'b0; bwd_prev_cg <= 1'b0;
+   bwd_warmup_cnt <= 3'd0; bwd_rd_done <= 1'b0; bwd_ph <= 2'd0; bwd_x <= 10'd0; b2m_x <= 10'd0; b3w_x <= 10'd0;
+   b0r_v <= 1'b0; b1a_v <= 1'b0; b1b_v <= 1'b0; b1c_v <= 1'b0;
+   b2_v <= 1'b0; b2_ph <= 1'b0; b2m_v <= 1'b0; b2m_ph <= 1'b0; b2p_v <= 1'b0;
+   b3a0_v <= 1'b0; b3a1_v <= 1'b0; b3a1_ph <= 1'b0; b3m_v <= 1'b0; b3m_ph <= 1'b0; b3b_v <= 1'b0;
+   bwd_prev_lg <= 1'b0; bwd_prev_cg <= 1'b0;
 
-   prefill_cnt <= 6'd0; run_x <= 10'd0; run_ph <= 4'd0; drain_cnt <= 8'd0;
-   iq_wp <= 5'd0; iq_tap16_r <= 75'd0; iq_center_r <= 75'd0; iq_col_r <= 75'd0;
-   in_y15 <= 39'd0; in_y16 <= 39'd0;
-   cy_acc_t <= 14'sd0; cy_acc_m <= 14'sd0; cy_acc_b <= 14'sd0;
-   cy_cur_t <= 12'sd0; cy_cur_m <= 12'sd0; cy_cur_b <= 12'sd0; clg_cur <= 3'd0;
-   cy_col0_next_t <= 12'sd0; cy_col0_next_m <= 12'sd0; cy_col0_next_b <= 12'sd0; clg_col0_next <= 3'd0;
-   y_lp_r <= 12'sd0; gv_r <= 12'd0; gh1_r <= 12'd0; gh2_r <= 12'd0; spread_r <= 12'd0;
-   sh_r <= 5'd0; eff_shy_r <= 5'd0; sh_m1_b <= 13'sd0; sh_m2_b <= 13'sd0; sh_p1_r <= 19'sd0; sh_p2_r <= 19'sd0;
-   Ty_r <= 13'sd0; Tc_r <= 13'sd0; Sy_r <= 5'd0; Sc_r <= 5'd0;
-   nlm_warm_ph <= 4'd0;
-
-   for (int k = 0; k < 5; k++) begin
-    for (int j = 0; j < 2; j++) begin
-     nlm_tm_h[k][j] <= 8'd0; nlm_mb_h[k][j] <= 8'd0;
-     nlm_bm_h[k][j] <= 8'd0; nlm_mt_h[k][j] <= 8'd0;
-    end
-   end
-   for (int r = 0; r < 3; r++) begin
-    for (int j = 0; j < 3; j++) nlm_d1_h[r][j] <= 8'd0;
-    for (int j = 0; j < 4; j++) nlm_d2_h[r][j] <= 8'd0;
-    nlm_d1_now_r[r] <= 8'd0; nlm_d2_now_r[r] <= 8'd0; nlm_diff_r[r] <= 13'sd0;
-   end
-   nlm_s0b_shift <= 1'b0; nlm_s0b_ph <= 4'd0;
-
-   s0b_v <= 1'b0; s0c_v <= 1'b0; s0d_v <= 1'b0; s0e_v <= 1'b0; s0f_v <= 1'b0; s0g_v <= 1'b0;
+   prefill_cnt <= 4'd0; run_x <= 10'd0; run_ph <= 4'd0; drain_cnt <= 8'd0; out_x_cnt <= 10'd0;
    s1_v <= 1'b0; s2_v <= 1'b0;
-   acc_y <= 20'sd0; acc_i <= 21'sd0; acc_q <= 21'sd0; acc_dy <= 10'd0; acc_dc <= 10'd0;
-   s4_v <= 1'b0; s4_step <= 4'd0; s4_mul10_r <= 15'd0; s5_prod <= 37'sd0;
-   y_filt_r <= 12'sd0; i_filt_r <= 12'sd0;
+   s4_v <= 1'b0; s4_step <= 4'd0; s4p_v <= 1'b0; s4w_v <= 1'b0;
 
-   dh_mem_we <= 1'b0; dh_mem_wa <= 4'd0; dh_mem_wlo <= 38'd0; dh_mem_whi <= 12'd0;
-   dh_active <= 1'b0; dh_ph <= 4'd0; dh_cx <= 10'd0;
-   dh_tap_v <= 1'b0; dh_tap_ph <= 4'd0; dh_tap_cx <= 10'd0; dh_tap_lo_r <= 38'd0; dh_tap_hi_r <= 12'd0;
-   dh_tail <= 3'd0; dh_tail_ph <= 4'd0; dh_tail_cx <= 10'd0;
-   dh_c_lg <= 1'b0; dh_c_cg <= 1'b0; dh_c_y <= 12'sd0; dh_c_ym <= 12'sd0; dh_c_i <= 12'sd0; dh_c_q <= 12'sd0;
-   dhb_active <= 1'b0; dhb_step <= 4'd0; dhb_w_eff <= 5'd0; dhb_def_c_prev <= 9'd0; dhb_lift_prod_r <= 13'd0;
-   s5d_v <= 1'b0; s5d_step <= 3'd0;
-   jb1_v <= 1'b0; jb2_v <= 1'b0; jb3_v <= 1'b0; jb5_v <= 1'b0; jb5_step <= 3'd0;
-   jb_ws_r <= 9'd16; jb_ni_r <= 22'sd0; jb_nq_r <= 22'sd0; jb_g_rng_r <= 5'd0;
+   dh_mem_we <= 1'b0;
+   cfl_lp_v <= 1'b0; cfl_lp_flush <= 2'd0; cfl_ylp_we <= 1'b0;
+   dh_active <= 1'b0; dh_ph <= 4'd0;
+   dh_rd_v <= 1'b0; dh_rd_ph <= 4'd0;
+   dh_tap_v <= 1'b0; dh_tap_ph <= 4'd0;
+   dh_tail <= 4'd0; dh_tail_ph <= 4'd0;
+   dhb_active <= 1'b0; dhb_step <= 4'd0;
+   s5d_v <= 1'b0; s5d_step <= 4'd0;
+   cfl1_v <= 1'b0; cfl2_v <= 1'b0; cfl_active <= 1'b0; cfl_st <= 4'd0;
    s6_v <= 1'b0; s6_step <= 3'd0; s7m_v <= 1'b0; s7m2_v <= 1'b0; s7_v <= 1'b0; s7b_v <= 1'b0;
    rgb_r_hold <= 8'd0; rgb_g_hold <= 8'd0;
    y10_hold   <= 10'd0; cr10_hold <= 10'd512;
   end else begin
-   // Track 80 MHz toggle handshakes unconditionally
    if (w80_tog != w240_tog) w240_tog <= w80_tog;
    if (f80_tog != f240_tog) f240_tog <= f80_tog;
+   if (yh80_tog != yh240_tog) yh240_tog <= yh80_tog;
+   else if (lg80_tog != lg240_tog) lg240_tog <= lg80_tog;
 
-   // Drain 1-entry skid buffer to 80 MHz out_xfer whenever out_xfer is free!
    if (s7_skid_v && !out_buf_full_f) begin
     out_xfer_rgb   <= s7_skid_rgb;
     out_xfer_ycbcr <= s7_skid_ycbcr;
@@ -1437,585 +1264,144 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
     out_tog_240    <= ~out_tog_240;
     s7_skid_v      <= 1'b0;
    end
-   // Pure registered pipe_en_f: stalls ONLY while skid buffer is occupied and out_xfer is still full!
    pipe_en_f <= !(s7_skid_v && out_buf_full_f);
 
    if (pipe_en_f) begin
-    s0b_v <= 1'b0;
-    nlm_s0b_shift <= 1'b0;
     dh_mem_we <= 1'b0;
+    cfl_ylp_we <= 1'b0;
+    s1_v <= 1'b0;
 
     case (emit_state)
      S_IDLE: begin
       if (job_start_tog_80 != job_start_tog_240) begin
        job_start_tog_240 <= job_start_tog_80;
-       // Capture ALL job parameters onto fast_clk registers once per line!
-       f_top_bank <= e_top_bank; f_mid_bank <= e_mid_bank; f_bot_bank <= e_bot_bank; f_bwd_bank <= bwd_bank_job;
+       f_top_bank <= e_top_bank; f_mid_bank <= e_mid_bank; f_bot_bank <= e_bot_bank;
+       f_mid_cbank <= e_mid_cbank; f_bwd_cbank <= bwd_cbank_job; f_bwd_fwd_bank <= bwd_fwd_bank_job;
        f_slot <= e_slot; f_parity <= e_parity; f_setup <= e_setup;
        f_bwd_first <= bwd_first_line_job; f_bwd_launch_pre <= bwd_launch_prefill_job;
        f_y_mode <= y_mode_active; f_c_mode <= c_mode_active;
        f_dh_mode <= dehalo_mode_active; f_cti_mode <= cti_mode_active;
+       f_cfl_en <= cfl_en_active; f_b5_en <= b5_en_active; f_b5_slope <= b5_slope_active;
+       case (y_mode_active)
+        2'd1:    f_b5_n2_base <= {2'd0, sig2_h0_q8} + {4'd0, sig2_h0_q8[11:2]};
+        2'd2:    f_b5_n2_base <= {1'd0, sig2_h0_q8, 1'b0};
+        2'd3:    f_b5_n2_base <= {sig2_h0_q8, 2'b00} + {3'd0, sig2_h0_q8[11:1]};
+        default: f_b5_n2_base <= 14'd0;
+       endcase
        f_luma_gain <= e_luma_gain; f_chroma_gain <= e_chroma_gain;
        case (c_mode_active)
-        2'd1: begin f_iir_a_c <= 3'd3; f_iir_tc_c <= 13'd64;  f_iir_ty_c <= 12'd72; f_iir_bl_c <= 5'd10; f_iir_av_c <= 5'd8;
-                    f_Tc_md <= 13'sd112; f_Tc_diff <= 13'sd96;  f_Tyc <= 13'sd176; f_rsh_c <= 2'd3; f_Sc_md <= 5'd9;  f_Sc_diff <= 5'd5; end
-        2'd2: begin f_iir_a_c <= 3'd2; f_iir_tc_c <= 13'd88;  f_iir_ty_c <= 12'd80; f_iir_bl_c <= 5'd14; f_iir_av_c <= 5'd6;
-                    f_Tc_md <= 13'sd144; f_Tc_diff <= 13'sd144; f_Tyc <= 13'sd192; f_rsh_c <= 2'd3; f_Sc_md <= 5'd12; f_Sc_diff <= 5'd4; end
-        2'd3: begin f_iir_a_c <= 3'd1; f_iir_tc_c <= 13'd120; f_iir_ty_c <= 12'd96; f_iir_bl_c <= 5'd16; f_iir_av_c <= 5'd4;
-                    f_Tc_md <= 13'sd192; f_Tc_diff <= 13'sd192; f_Tyc <= 13'sd224; f_rsh_c <= 2'd3; f_Sc_md <= 5'd14; f_Sc_diff <= 5'd2; end
-        default: begin f_iir_a_c <= 3'd0; f_iir_tc_c <= 13'd0; f_iir_ty_c <= 12'd0; f_iir_bl_c <= 5'd0; f_iir_av_c <= 5'd16;
-                       f_Tc_md <= 13'sd0; f_Tc_diff <= 13'sd0; f_Tyc <= 13'sd0; f_rsh_c <= 2'd3; f_Sc_md <= 5'd0; f_Sc_diff <= 5'd0; end
-       endcase
-       case (y_mode_active)
-        2'd1: begin f_iir_a_y <= 3'd0; f_iir_ty_y <= 12'd0;
-                    f_Ty_md <= 13'sd24; f_Ty_diff <= 13'sd40;  f_rsh_y <= 2'd2; f_Sy_md <= 5'd3; f_Sy_diff <= 5'd6;  end
-        2'd2: begin f_iir_a_y <= 3'd4; f_iir_ty_y <= 12'd32;
-                    f_Ty_md <= 13'sd30; f_Ty_diff <= 13'sd66;  f_rsh_y <= 2'd2; f_Sy_md <= 5'd4; f_Sy_diff <= 5'd7;  end
-        2'd3: begin f_iir_a_y <= 3'd3; f_iir_ty_y <= 12'd45;
-                    f_Ty_md <= 13'sd44; f_Ty_diff <= 13'sd108; f_rsh_y <= 2'd3; f_Sy_md <= 5'd5; f_Sy_diff <= 5'd10; end
-        default: begin f_iir_a_y <= 3'd0; f_iir_ty_y <= 12'd0;
-                       f_Ty_md <= 13'sd0; f_Ty_diff <= 13'sd0; f_rsh_y <= 2'd2; f_Sy_md <= 5'd0; f_Sy_diff <= 5'd0; end
+        2'd1: begin f_iir_a_c <= 3'd3; f_iir_tc_c <= 13'd64;  f_iir_ty_c <= 12'd72; f_iir_bl_c <= 5'd10; f_iir_av_c <= 5'd8; end
+        2'd2: begin f_iir_a_c <= 3'd2; f_iir_tc_c <= 13'd88;  f_iir_ty_c <= 12'd80; f_iir_bl_c <= 5'd14; f_iir_av_c <= 5'd6; end
+        2'd3: begin f_iir_a_c <= 3'd1; f_iir_tc_c <= 13'd120; f_iir_ty_c <= 12'd96; f_iir_bl_c <= 5'd16; f_iir_av_c <= 5'd4; end
+        default: begin f_iir_a_c <= 3'd0; f_iir_tc_c <= 13'd0; f_iir_ty_c <= 12'd0; f_iir_bl_c <= 5'd0; f_iir_av_c <= 5'd16; end
        endcase
        case (dehalo_mode_active)
-        2'd1:    begin f_dhb_str5 <= 5'd9;  f_dhb_cap_q4 <= 9'd192; end
-        2'd2:    begin f_dhb_str5 <= 5'd13; f_dhb_cap_q4 <= 9'd256; end
-        2'd3:    begin f_dhb_str5 <= 5'd15; f_dhb_cap_q4 <= 9'd320; end
+        2'd1:    begin f_dhb_str5 <= 5'd9;  f_dhb_cap_q4 <= 9'd256; end
+        2'd2:    begin f_dhb_str5 <= 5'd13; f_dhb_cap_q4 <= 9'd352; end
+        2'd3:    begin f_dhb_str5 <= 5'd15; f_dhb_cap_q4 <= 9'd448; end
         default: begin f_dhb_str5 <= 5'd0;  f_dhb_cap_q4 <= 9'd0;   end
-       endcase
-       case (cti_mode_active)
-        2'd1:    f_jb_str_m <= 5'd9;
-        2'd2:    f_jb_str_m <= 5'd14;
-        2'd3:    f_jb_str_m <= 5'd16;
-        default: f_jb_str_m <= 5'd0;
        endcase
 
        if (job_is_bwd) begin
-        bwd_warmup_cnt <= 3'd6; bwd_rd_done <= 1'b0; bwd_ph <= 2'd0; bwd_x <= 10'd796;
-        b0_v <= 1'b0; b0r_v <= 1'b0; b1a_v <= 1'b0; b1b_v <= 1'b0; b1c_v <= 1'b0; b1d_v <= 1'b0;
-        b2_v <= 1'b0; b2_ph <= 1'b0; b2m_v <= 1'b0; b2p_v <= 1'b0;
-        b3a0_v <= 1'b0; b3a1_v <= 1'b0; b3a1_ph <= 1'b0; b3m_v <= 1'b0; b3b_v <= 1'b0; b3w_v <= 1'b0;
+        bwd_warmup_cnt <= 3'd6; bwd_rd_done <= 1'b0; bwd_ph <= 2'd0;
+        bwd_x <= 10'd796; b2m_x <= 10'd796; b3w_x <= 10'd796;
+        b0r_v <= 1'b0; b1a_v <= 1'b0; b1b_v <= 1'b0; b1c_v <= 1'b0;
+        b2_v <= 1'b0; b2_ph <= 1'b0; b2m_v <= 1'b0; b2m_ph <= 1'b0; b2p_v <= 1'b0;
+        b3a0_v <= 1'b0; b3a1_v <= 1'b0; b3a1_ph <= 1'b0; b3m_v <= 1'b0; b3m_ph <= 1'b0; b3b_v <= 1'b0;
         emit_state <= S_BWD;
        end else begin
-        prefill_cnt <= 6'd0;
+        prefill_cnt <= 4'd0;
         emit_state <= S_PREFILL;
        end
       end
      end
 
-     // -----------------------------------------------------------------------
-     // S_BWD: 3 fast_clk/px (every stage 1 op <= 2.2 ns, 3 shared blend DSPs!)
-     // -----------------------------------------------------------------------
      S_BWD: begin
       if (bwd_warmup_cnt != 3'd0) begin
        bwd_warmup_cnt <= bwd_warmup_cnt - 3'd1;
-       b0_v <= 1'b0;
+       b0r_v <= 1'b0;
       end else if (!bwd_rd_done) begin
        if (bwd_ph == 2'd0) begin
-        b0_v <= 1'b1; b0_x <= bwd_x;
-        b0_first_px  <= (bwd_x == 10'd796);
-        b0_second_px <= (bwd_x == 10'd795);
-        b0_last      <= (bwd_x == 10'd0);
-        bwd_ph <= 2'd1;
+        b0r_v <= 1'b0; bwd_ph <= 2'd1;
        end else if (bwd_ph == 2'd1) begin
-        b0_v <= 1'b0; bwd_ph <= 2'd2;
+        b0r_v <= 1'b1; bwd_ph <= 2'd2;
        end else begin
-        b0_v <= 1'b0; bwd_ph <= 2'd0;
+        b0r_v <= 1'b0; bwd_ph <= 2'd0;
         if (bwd_x == 10'd0) bwd_rd_done <= 1'b1;
         else bwd_x <= bwd_x - 10'd1;
        end
       end else begin
-       b0_v <= 1'b0;
+       b0r_v <= 1'b0;
       end
 
-      // B0 -> B0R: register M20K outputs cleanly (0 logic after M20K!)
-      b0r_v <= b0_v;
-      if (b0_v) begin
-       b0r_x <= b0_x; b0r_first_px <= b0_first_px; b0r_second_px <= b0_second_px; b0r_last <= b0_last;
-       b0r_raw <= bwd_rd_word; b0r_fwd <= iir_fwd_q; b0r_vword <= iir_v_q;
-      end
-
-      // B0R -> B1A (Loop Cycle 0): sub + abs13 only! (bwd_*_q8 already updated from prev px!)
       b1a_v <= b0r_v;
-      if (b0r_v) begin
-       logic raw_lg, raw_cg;
-       logic signed [11:0] raw_y, raw_i, raw_q, by_q4, bi_q4, bq_q4;
-       raw_lg = b0r_raw[37]; raw_cg = b0r_raw[36];
-       raw_y  = $signed(b0r_raw[35:24]); raw_i = $signed(b0r_raw[23:12]); raw_q = $signed(b0r_raw[11:0]);
-       b1a_first_px <= b0r_first_px; b1a_last <= b0r_last; b1a_x <= b0r_x;
-       b1a_lg <= raw_lg; b1a_cg <= raw_cg;
-       b1a_raw_y <= raw_y; b1a_raw_i <= raw_i; b1a_raw_q <= raw_q;
-       b1a_fwd <= b0r_fwd; b1a_vword <= b0r_vword;
-       if (b0r_first_px) begin
-        b1a_dy_b <= 12'd0; b1a_dy_by <= 12'd0; b1a_di_b <= 12'd0; b1a_dq_b <= 12'd0;
-        b1a_hd1 <= 12'd0; b1a_hd2 <= 12'd0;
-       end else begin
-        by_q4 = 12'((bwd_y_q8 + 16'sd8) >>> 4);
-        bi_q4 = 12'((bwd_i_q8 + 16'sd8) >>> 4);
-        bq_q4 = 12'((bwd_q_q8 + 16'sd8) >>> 4);
-        b1a_dy_b  <= abs13(13'(raw_y) - 13'(bwd_prev_y));
-        b1a_dy_by <= abs13(13'(raw_y) - 13'(by_q4));
-        b1a_di_b  <= abs13(13'(raw_i) - 13'(bi_q4));
-        b1a_dq_b  <= abs13(13'(raw_q) - 13'(bq_q4));
-        b1a_hd1   <= bwd_prev_lg ? abs13(13'(raw_y) - 13'(bwd_prev_y)) : 12'd0;
-        b1a_hd2   <= (!b0r_second_px && bwd_prev2_lg) ? abs13(13'(raw_y) - 13'(bwd_prev2_y)) : (bwd_prev_lg ? abs13(13'(raw_y) - 13'(bwd_prev_y)) : 12'd0);
-       end
-      end
-
-      // B1A -> B1B (Loop Cycle 1): gate checks + iir_delta_q8!
       b1b_v <= b1a_v;
-      if (b1a_v) begin
-       logic [12:0] dc_b;
-       dc_b = {1'b0, b1a_di_b} + {1'b0, b1a_dq_b};
-       b1b_first_px <= b1a_first_px; b1b_last <= b1a_last; b1b_x <= b1a_x;
-       b1b_lg <= b1a_lg; b1b_cg <= b1a_cg;
-       b1b_raw_y <= b1a_raw_y; b1b_raw_i <= b1a_raw_i; b1b_raw_q <= b1a_raw_q;
-       b1b_fwd <= b1a_fwd; b1b_vword <= b1a_vword;
-       b1b_hd_y <= (b1a_hd1 > b1a_hd2) ? b1a_hd1 : b1a_hd2;
-       b1b_ok_bc <= !b1a_first_px && (f_c_mode != 2'd0) && b1a_lg && b1a_cg &&
-                    bwd_prev_lg && bwd_prev_cg && (b1a_dy_b <= f_iir_ty_c) && (dc_b <= f_iir_tc_c);
-       b1b_ok_by <= !b1a_first_px && (f_y_mode >= 2'd2) && b1a_lg && bwd_prev_lg &&
-                    (b1a_dy_b <= f_iir_ty_y) && (b1a_dy_by <= f_iir_ty_y);
-       b1b_dy_q8 <= iir_delta_q8(bwd_y_q8, {b1a_raw_y, 4'b0}, f_iir_a_y);
-       b1b_di_q8 <= iir_delta_q8(bwd_i_q8, {b1a_raw_i, 4'b0}, f_iir_a_c);
-       b1b_dq_q8 <= iir_delta_q8(bwd_q_q8, {b1a_raw_q, 4'b0}, f_iir_a_c);
-      end
-
-      // B1B -> B1C (Loop Cycle 2): final add+clamp16 update to bwd_*_q8! (Ready for next px B1A!)
       b1c_v <= b1b_v;
       if (b1b_v) begin
-       logic signed [15:0] by_n, bi_n, bq_n;
-       by_n = b1b_ok_by ? clamp16s(17'(bwd_y_q8) + b1b_dy_q8) : {b1b_raw_y, 4'b0};
-       bi_n = b1b_ok_bc ? clamp16s(17'(bwd_i_q8) + b1b_di_q8) : {b1b_raw_i, 4'b0};
-       bq_n = b1b_ok_bc ? clamp16s(17'(bwd_q_q8) + b1b_dq_q8) : {b1b_raw_q, 4'b0};
-       bwd_y_q8 <= by_n; bwd_i_q8 <= bi_n; bwd_q_q8 <= bq_n;
-       bwd_prev2_y <= bwd_prev_y; bwd_prev2_lg <= bwd_prev_lg;
-       bwd_prev_y  <= b1b_raw_y;  bwd_prev_lg  <= b1b_lg; bwd_prev_cg <= b1b_cg;
-
-       b1c_last <= b1b_last; b1c_x <= b1b_x; b1c_lg <= b1b_lg; b1c_cg <= b1b_cg;
-       b1c_raw_y <= b1b_raw_y; b1c_raw_i <= b1b_raw_i; b1c_raw_q <= b1b_raw_q;
-       b1c_by_q8 <= by_n; b1c_bi_q8 <= bi_n; b1c_bq_q8 <= bq_n;
-       b1c_hd_y  <= b1b_hd_y;
-       b1c_ef_y  <= $signed(b1b_fwd[38:26]); b1c_ef_i <= $signed(b1b_fwd[25:13]); b1c_ef_q <= $signed(b1b_fwd[12:0]);
-       b1c_v_lg  <= b1b_vword[39]; b1c_v_cg <= b1b_vword[38];
-       b1c_v_y   <= $signed(b1b_vword[37:26]); b1c_v_i <= $signed(b1b_vword[25:13]); b1c_v_q <= $signed(b1b_vword[12:0]);
+       bwd_prev_lg <= b1_lg; bwd_prev_cg <= b1_cg;
       end
 
-      // B1C -> B1D (Feed-forward): q8_to_q5 + vd_y/vh_y!
-      b1d_v <= b1c_v;
       if (b1c_v) begin
-       logic [11:0] vd_y;
-       b1d_last <= b1c_last; b1d_x <= b1c_x; b1d_lg <= b1c_lg; b1d_cg <= b1c_cg;
-       b1d_raw_y <= b1c_raw_y; b1d_raw_i <= b1c_raw_i; b1d_raw_q <= b1c_raw_q;
-       b1d_v_lg <= b1c_v_lg; b1d_v_cg <= b1c_v_cg;
-       b1d_v_y <= b1c_v_y; b1d_v_i <= b1c_v_i; b1d_v_q <= b1c_v_q;
-       b1d_ef_y <= b1c_ef_y; b1d_ef_i <= b1c_ef_i; b1d_ef_q <= b1c_ef_q;
-       b1d_eb_y <= q8_to_q5(b1c_by_q8); b1d_eb_i <= q8_to_q5(b1c_bi_q8); b1d_eb_q <= q8_to_q5(b1c_bq_q8);
-       vd_y = (f_bwd_first || !b1c_v_lg) ? 12'd0 : abs13(13'(b1c_raw_y) - 13'(b1c_v_y));
-       b1d_vh_y <= (vd_y > b1c_hd_y) ? vd_y : b1c_hd_y;
-      end
-
-      // B1D -> B2 (2 phases: ph=0 Y&I, ph=1 Q): sym + blend diffs + bl_y_eff -> REGISTERED DSP INPUTS!
-      if (b1d_v) begin
-       logic signed [12:0] sy, si, sq;
-       logic [4:0] fg_y;
-       sy = 13'((14'(b1d_ef_y) + 14'(b1d_eb_y) + 14'sd1) >>> 1);
-       si = 13'((14'(b1d_ef_i) + 14'(b1d_eb_i) + 14'sd1) >>> 1);
-       sq = 13'((14'(b1d_ef_q) + 14'(b1d_eb_q) + 14'sd1) >>> 1);
-       fg_y = clamp16((14'sd72 - 14'($signed({2'b0, b1d_vh_y}))) >>> 1);
        b2_v <= 1'b1; b2_ph <= 1'b0;
-       b2_last <= b1d_last; b2_x <= b1d_x; b2_lg <= b1d_lg; b2_cg <= b1d_cg;
-       b2_raw_y <= b1d_raw_y; b2_raw_i <= b1d_raw_i; b2_raw_q <= b1d_raw_q;
-       b2_v_lg <= b1d_v_lg; b2_v_cg <= b1d_v_cg;
-       b2_v_y <= b1d_v_y; b2_v_i <= b1d_v_i; b2_v_q <= b1d_v_q;
-       b2_dy_in_r   <= 14'(sy) - 14'($signed({b1d_raw_y, 1'b0}));
-       b2_dc_in_r   <= 14'(si) - 14'($signed({b1d_raw_i, 1'b0}));
-       b2_dq_hold_r <= 14'(sq) - 14'($signed({b1d_raw_q, 1'b0}));
-       b2_bl_y_eff  <= (f_y_mode == 2'd3)
-                       ? 5'(((10'(fg_y) << 3) + (10'(fg_y) << 1) + 10'(fg_y) + 10'd8) >> 4)
-                       : (fg_y >> 1);
       end else if (b2_v) begin
-       if (!b2_ph) begin
-        b2_ph <= 1'b1;
-        b2_dc_in_r <= b2_dq_hold_r; // load Q for ph=1 (ZERO mux before DSP!)
-       end else b2_v <= 1'b0;
+       if (!b2_ph) b2_ph <= 1'b1;
+       else b2_v <= 1'b0;
       end
 
-      // B2 -> B2M: PURE FF -> DSP -> FF (ZERO mux before DSP!)
       b2m_v <= b2_v; b2m_ph <= b2_ph;
-      if (b2_v) begin
-       b2_prod_c <= 20'(b2_dc_in_r) * $signed({15'd0, f_iir_bl_c});
-       if (!b2_ph) begin
-        b2_prod_y <= 20'(b2_dy_in_r) * $signed({15'd0, b2_bl_y_eff});
-        b2m_last <= b2_last; b2m_x <= b2_x; b2m_lg <= b2_lg; b2m_cg <= b2_cg;
-        b2m_raw_y <= b2_raw_y; b2m_raw_i <= b2_raw_i; b2m_raw_q <= b2_raw_q;
-        b2m_v_lg <= b2_v_lg; b2m_v_cg <= b2_v_cg;
-        b2m_v_y <= b2_v_y; b2m_v_i <= b2_v_i; b2m_v_q <= b2_v_q;
-       end
-      end
-
-      // B2M -> B2P: finish horizontal blend -> reg y_out, ih, qh!
       b2p_v <= b2m_v && b2m_ph;
-      if (b2m_v) begin
-       if (!b2m_ph) begin
-        logic signed [12:0] y_q5;
-        y_q5 = clamp13(15'($signed({b2m_raw_y, 1'b0})) + 15'((b2_prod_y + 20'sd8) >>> 4));
-        b2p_y_out <= (f_y_mode >= 2'd2 && b2m_lg) ? clamp12((14'(y_q5) + 14'sd1) >>> 1) : b2m_raw_y;
-        b2p_ih    <= (f_c_mode != 2'd0 && b2m_lg && b2m_cg)
-                     ? clamp13(15'($signed({b2m_raw_i, 1'b0})) + 15'((b2_prod_c + 20'sd8) >>> 4))
-                     : $signed({b2m_raw_i, 1'b0});
-        b2p_last <= b2m_last; b2p_x <= b2m_x; b2p_lg <= b2m_lg; b2p_cg <= b2m_cg;
-        b2p_raw_y <= b2m_raw_y; b2p_raw_i <= b2m_raw_i; b2p_raw_q <= b2m_raw_q;
-        b2p_v_lg <= b2m_v_lg; b2p_v_cg <= b2m_v_cg;
-        b2p_v_y <= b2m_v_y; b2p_v_i <= b2m_v_i; b2p_v_q <= b2m_v_q;
-       end else begin
-        b2p_qh <= (f_c_mode != 2'd0 && b2m_lg && b2m_cg)
-                  ? clamp13(15'($signed({b2m_raw_q, 1'b0})) + 15'((b2_prod_c + 20'sd8) >>> 4))
-                  : $signed({b2m_raw_q, 1'b0});
-       end
-      end
+      if (b2m_v && b2m_ph) b2m_x <= b2m_x - 10'd1;
 
-      // B2P -> B3A0: vertical abs diffs (1 op!)
       b3a0_v <= b2p_v;
-      if (b2p_v) begin
-       b3a0_last <= b2p_last; b3a0_x <= b2p_x; b3a0_lg <= b2p_lg; b3a0_cg <= b2p_cg;
-       b3a0_raw_y <= b2p_raw_y; b3a0_raw_i <= b2p_raw_i; b3a0_raw_q <= b2p_raw_q;
-       b3a0_y_out <= b2p_y_out; b3a0_ih <= b2p_ih; b3a0_qh <= b2p_qh;
-       b3a0_v_lg <= b2p_v_lg; b3a0_v_cg <= b2p_v_cg;
-       b3a0_v_i <= b2p_v_i; b3a0_v_q <= b2p_v_q;
-       b3a0_dy_vc <= abs13(13'(b2p_raw_y) - 13'(b2p_v_y));
-       b3a0_di_vc <= abs13(13'(b2p_ih >>> 1) - 13'(b2p_v_i >>> 1));
-       b3a0_dq_vc <= abs13(13'(b2p_qh >>> 1) - 13'(b2p_v_q >>> 1));
-      end
-
-      // B3A0 -> B3A1 (2 phases: ph=0 I, ph=1 Q): ok_vc + REGISTERED DSP inputs!
       if (b3a0_v) begin
-       logic [12:0] dc_vc;
-       dc_vc = {1'b0, b3a0_di_vc} + {1'b0, b3a0_dq_vc};
        b3a1_v <= 1'b1; b3a1_ph <= 1'b0;
-       b3a1_last <= b3a0_last; b3a1_x <= b3a0_x; b3a1_lg <= b3a0_lg; b3a1_cg <= b3a0_cg;
-       b3a1_raw_y <= b3a0_raw_y; b3a1_raw_i <= b3a0_raw_i; b3a1_raw_q <= b3a0_raw_q;
-       b3a1_y_out <= b3a0_y_out; b3a1_ih <= b3a0_ih; b3a1_qh <= b3a0_qh;
-       b3a1_v_i <= b3a0_v_i; b3a1_v_q <= b3a0_v_q;
-       b3a1_ok_vc <= (f_c_mode != 2'd0) && b3a0_lg && b3a0_cg &&
-                     !f_bwd_first && b3a0_v_lg && b3a0_v_cg &&
-                     (b3a0_dy_vc <= f_iir_ty_c) && (dc_vc <= f_iir_tc_c);
-       b3a1_dc_in_r   <= 14'(b3a0_ih) - 14'(b3a0_v_i);
-       b3a1_dq_hold_r <= 14'(b3a0_qh) - 14'(b3a0_v_q);
       end else if (b3a1_v) begin
-       if (!b3a1_ph) begin
-        b3a1_ph <= 1'b1;
-        b3a1_dc_in_r <= b3a1_dq_hold_r; // load Q for ph=1 (ZERO mux before DSP!)
-       end else b3a1_v <= 1'b0;
+       if (!b3a1_ph) b3a1_ph <= 1'b1;
+       else b3a1_v <= 1'b0;
       end
 
-      // B3A1 -> B3M: PURE FF -> DSP -> FF (ZERO mux before DSP!)
       b3m_v <= b3a1_v; b3m_ph <= b3a1_ph;
-      if (b3a1_v) begin
-       b3_prod_c <= 20'(b3a1_dc_in_r) * $signed({15'd0, f_iir_av_c});
-       if (!b3a1_ph) begin
-        b3m_last <= b3a1_last; b3m_x <= b3a1_x; b3m_lg <= b3a1_lg; b3m_cg <= b3a1_cg;
-        b3m_ok_vc <= b3a1_ok_vc;
-        b3m_raw_y <= b3a1_raw_y; b3m_raw_i <= b3a1_raw_i; b3m_raw_q <= b3a1_raw_q;
-        b3m_y_out <= b3a1_y_out; b3m_ih <= b3a1_ih; b3m_qh <= b3a1_qh;
-        b3m_v_i <= b3a1_v_i; b3m_v_q <= b3a1_v_q;
-       end
-      end
-
-      // B3M -> B3B: finish vertical blend -> reg iv_n, qv_n!
       b3b_v <= b3m_v && b3m_ph;
-      if (b3m_v) begin
-       if (!b3m_ph) begin
-        b3b_last <= b3m_last; b3b_x <= b3m_x; b3b_lg <= b3m_lg; b3b_cg <= b3m_cg;
-        b3b_raw_y <= b3m_raw_y; b3b_raw_i <= b3m_raw_i; b3b_raw_q <= b3m_raw_q; b3b_y_out <= b3m_y_out;
-        b3b_iv_n <= (f_c_mode == 2'd0 || !b3m_lg || !b3m_cg) ? $signed({b3m_raw_i, 1'b0})
-                    : b3m_ok_vc ? clamp13(15'(b3m_v_i) + 15'((b3_prod_c + 20'sd8) >>> 4))
-                    : b3m_ih;
-       end else begin
-        b3b_qv_n <= (f_c_mode == 2'd0 || !b3m_lg || !b3m_cg) ? $signed({b3m_raw_q, 1'b0})
-                    : b3m_ok_vc ? clamp13(15'(b3m_v_q) + 15'((b3_prod_c + 20'sd8) >>> 4))
-                    : b3m_qh;
-       end
-      end
-
-      // B3B -> B3W: round/clamp -> REGISTERED M20K write data (0 logic into M20K!)
-      b3w_v <= b3b_v;
       if (b3b_v) begin
-       logic signed [11:0] bi_o, bq_o;
-       bi_o = (f_c_mode == 2'd0) ? b3b_raw_i : clamp12((14'(b3b_iv_n) + 14'sd1) >>> 1);
-       bq_o = (f_c_mode == 2'd0) ? b3b_raw_q : clamp12((14'(b3b_qv_n) + 14'sd1) >>> 1);
-       b3w_last <= b3b_last;
-       b3w_wa   <= b3b_x;
-       b3w_wd   <= {b3b_lg, b3b_cg, b3b_y_out, bi_o, bq_o};
-       b3w_v_wd <= {b3b_lg, b3b_cg, b3b_raw_y, b3b_iv_n, b3b_qv_n};
-      end
-
-      if (b3w_v && b3w_last) begin
-       b3w_v <= 1'b0;
-       if (f_bwd_launch_pre) begin
-        emit_state <= S_PREFILL;
-        prefill_cnt <= 6'd0;
-       end else begin
-        emit_state <= S_IDLE;
-        job_done_tog_240 <= ~job_done_tog_240;
+       b3w_x <= b3w_x - 10'd1;
+       if (b3b_last) begin
+        b3b_v <= 1'b0;
+        if (f_bwd_launch_pre) begin
+         emit_state <= S_PREFILL;
+         prefill_cnt <= 4'd0;
+        end else begin
+         emit_state <= S_IDLE;
+         job_done_tog_240 <= ~job_done_tog_240;
+        end
        end
       end
      end
 
-     // -----------------------------------------------------------------------
-     // S_PREFILL: 54 fast cycles (pipelined cal + 17-tap fill + 2x14 NLM warmup)
-     // -----------------------------------------------------------------------
      S_PREFILL: begin
-      if (prefill_cnt == 6'd0) begin
-       iq_wp <= 5'd0;
-       for (int k = 0; k < 5; k++) begin
-        for (int j = 0; j < 2; j++) begin
-         nlm_tm_h[k][j] <= 8'd0; nlm_mb_h[k][j] <= 8'd0;
-         nlm_bm_h[k][j] <= 8'd0; nlm_mt_h[k][j] <= 8'd0;
-        end
-       end
-       for (int r = 0; r < 3; r++) begin
-        for (int j = 0; j < 3; j++) nlm_d1_h[r][j] <= 8'd0;
-        for (int j = 0; j < 4; j++) nlm_d2_h[r][j] <= 8'd0;
-       end
-      end
-
-      // Pipelined matrix calibration (cnt 1..7: load s7_ma/mb -> cnt 2..8: DSP in reg -> cnt 3..9: DSP out -> cnt 4..10: cal_*)
-      if (prefill_cnt >= 6'd1 && prefill_cnt <= 6'd7) begin
-       s7_mb_r <= $signed({5'd0, (prefill_cnt == 6'd1) ? f_luma_gain : f_chroma_gain});
-       case (prefill_cnt)
-        6'd1: s7_ma_r <= f_setup ? 14'sd2823  : 14'sd2611;
-        6'd2: s7_ma_r <= f_setup ? 14'sd2700  : 14'sd2497;
-        6'd3: s7_ma_r <= f_setup ? 14'sd1753  : 14'sd1621;
-        6'd4: s7_ma_r <= f_setup ? -14'sd769  : -14'sd712;
-        6'd5: s7_ma_r <= f_setup ? -14'sd1826 : -14'sd1689;
-        6'd6: s7_ma_r <= f_setup ? -14'sd3119 : -14'sd2885;
-        default: s7_ma_r <= f_setup ? 14'sd4802 : 14'sd4442;
-       endcase
-      end
       case (prefill_cnt)
-       6'd4:  cal_cy  <= 14'(($signed(s7_prod_r[23:0]) + 24'sd128) >>> 8);
-       6'd5:  cal_cir <= 14'(($signed(s7_prod_r[23:0]) + 24'sd128) >>> 8);
-       6'd6:  cal_cqr <= 14'(($signed(s7_prod_r[23:0]) + 24'sd128) >>> 8);
-       6'd7:  cal_cig <= 14'(($signed(s7_prod_r[23:0]) + 24'sd128) >>> 8);
-       6'd8:  cal_cqg <= 14'(($signed(s7_prod_r[23:0]) + 24'sd128) >>> 8);
-       6'd9:  cal_cib <= 14'(($signed(s7_prod_r[23:0]) + 24'sd128) >>> 8);
-       6'd10: cal_cqb <= 14'(($signed(s7_prod_r[23:0]) + 24'sd128) >>> 8);
+       4'd4:  cal_cy  <= 14'(($signed(s7_prod_r[23:0]) + 24'sd128) >>> 8);
+       4'd5:  cal_cir <= 14'(($signed(s7_prod_r[23:0]) + 24'sd128) >>> 8);
+       4'd6:  cal_cqr <= 14'(($signed(s7_prod_r[23:0]) + 24'sd128) >>> 8);
+       4'd7:  cal_cig <= 14'(($signed(s7_prod_r[23:0]) + 24'sd128) >>> 8);
+       4'd8:  cal_cqg <= 14'(($signed(s7_prod_r[23:0]) + 24'sd128) >>> 8);
+       4'd9:  cal_cib <= 14'(($signed(s7_prod_r[23:0]) + 24'sd128) >>> 8);
+       4'd10: cal_cqb <= 14'(($signed(s7_prod_r[23:0]) + 24'sd128) >>> 8);
        default: ;
       endcase
-
-      // Shifts #1..#15 (cnt 4..18)
-      if (prefill_cnt >= 6'd4 && prefill_cnt <= 6'd18) begin
-       in_y15     <= in_y16;
-       in_y16     <= y_wr_pack;
-       iq_tap16_r <= iq_wr_pack;
-       iq_wp      <= iq_wp + 5'd1;
-      end
-
-      // Load wy[0..5] = sr_y_mem[4..9] (cnt 19..24)
-      if (prefill_cnt >= 6'd19 && prefill_cnt <= 6'd24) begin
-       for (int k = 0; k < 5; k++) begin
-        wy_top[k] <= wy_top[k + 1];
-        wy_mid[k] <= wy_mid[k + 1];
-        wy_bot[k] <= wy_bot[k + 1];
-       end
-       wy_top[5] <= sr_y_q[38:26];
-       wy_mid[5] <= sr_y_q[25:13];
-       wy_bot[5] <= sr_y_q[12:0];
-      end
-
-      // Direct 4-bit NLM warmup phase counter (no 6-bit subtractor before 14:1 mux!)
-      if (prefill_cnt == 6'd23 || prefill_cnt == 6'd38) nlm_warm_ph <= 4'd0;
-      else if (nlm_warmup_pass1 || nlm_warmup_pass2)    nlm_warm_ph <= nlm_warm_ph + 4'd1;
-
-      // Shifts #16 (cnt=38) and #17 (cnt=53) — 1 cycle AFTER NLM diff pass finishes so pipelined NLM commits!
-      if (prefill_cnt == 6'd38 || prefill_cnt == 6'd53) begin
-       for (int k = 0; k < 5; k++) begin
-        wy_top[k] <= wy_top[k + 1];
-        wy_mid[k] <= wy_mid[k + 1];
-        wy_bot[k] <= wy_bot[k + 1];
-       end
-       wy_top[5]  <= sr_y_q[38:26];
-       wy_mid[5]  <= sr_y_q[25:13];
-       wy_bot[5]  <= sr_y_q[12:0];
-       in_y15     <= in_y16;
-       in_y16     <= y_wr_pack;
-       iq_tap16_r <= iq_wr_pack;
-       iq_wp      <= iq_wp + 5'd1;
-      end
-
-      // Pre-load cy_col0, iq_center_r, iq_col_r for run_x=0
-      if (prefill_cnt == 6'd51) begin
-       cy_acc_t <= 14'($signed(sr_y_q[37:26]));
-       cy_acc_m <= 14'($signed(sr_y_q[24:13]));
-       cy_acc_b <= 14'($signed(sr_y_q[11:0]));
-       clg_cur  <= {sr_y_q[38], sr_y_q[25], sr_y_q[12]};
-      end
-      if (prefill_cnt == 6'd52) begin
-       cy_cur_t    <= 12'((cy_acc_t + 14'($signed(sr_y_q[37:26])) + 14'sd1) >>> 1);
-       cy_cur_m    <= 12'((cy_acc_m + 14'($signed(sr_y_q[24:13])) + 14'sd1) >>> 1);
-       cy_cur_b    <= 12'((cy_acc_b + 14'($signed(sr_y_q[11:0]))  + 14'sd1) >>> 1);
-       iq_center_r <= iq_rd_pack;
-      end
-      if (prefill_cnt == 6'd53) begin
-       iq_col_r   <= iq_rd_pack;
+      if (prefill_cnt == 4'd11) begin
        emit_state <= S_RUN;
        run_x      <= 10'd0;
        run_ph     <= 4'd0;
+       out_x_cnt  <= 10'd0;
       end else begin
-       prefill_cnt <= prefill_cnt + 6'd1;
+       prefill_cnt <= prefill_cnt + 4'd1;
       end
      end
 
-     // -----------------------------------------------------------------------
-     // S_RUN: 14 fast_clk/px, 1-Lane Serial Bilateral + Pipelined Patch-NLM
-     // -----------------------------------------------------------------------
      S_RUN: begin
-      // 1. Shallow per-pixel Shadow/FlatY setup (ph=0..5 -> Ty/Tc ready at posedge 4, Sy/Sc at posedge 5!)
-      case (run_ph)
-       4'd0: begin
-        logic signed [14:0] y_lp_sum;
-        y_lp_sum = 15'($signed(wy_top[2][11:0])) + 15'($signed(wy_bot[2][11:0])) +
-                   15'($signed(wy_mid[0][11:0])) + 15'($signed(wy_mid[4][11:0])) +
-                   (15'(c_y_s0) <<< 2);
-        y_lp_r <= y_lp_sum[14:3];
-        gv_r   <= abs13(13'($signed(wy_bot[2][11:0])) - 13'($signed(wy_top[2][11:0])));
-        gh1_r  <= abs13(13'($signed(wy_mid[3][11:0])) - 13'($signed(wy_mid[1][11:0])));
-        gh2_r  <= abs13(13'($signed(wy_mid[4][11:0])) - 13'($signed(wy_mid[0][11:0])));
-       end
-       4'd1: begin
-        logic [11:0] gmax1;
-        gmax1    = (gv_r > gh1_r) ? gv_r : gh1_r;
-        spread_r <= (gmax1 > gh2_r) ? gmax1 : gh2_r;
-        sh_r     <= clamp16(14'((14'sd960 - 14'(y_lp_r)) >>> 5));
-       end
-       4'd2: begin
-        logic [4:0] fl_v, fl_sc;
-        fl_v = clamp16((14'sd104 - 14'($signed({2'b0, spread_r}))) >>> 2);
-        case (f_y_mode)
-         2'd1: fl_sc = 5'(((10'(fl_v) << 3) + 10'(fl_v) + 10'd8) >> 4);
-         2'd2: fl_sc = 5'(((10'(fl_v) << 4) - (10'(fl_v) << 1) + 10'd8) >> 4);
-         2'd3: fl_sc = fl_v;
-         default: fl_sc = 5'd0;
-        endcase
-        eff_shy_r <= (fl_sc > sh_r) ? fl_sc : sh_r;
-        sh_m1_b   <= f_Ty_diff; // pre-load Ty/Tc DSP B inputs (ZERO mux before DSP!)
-        sh_m2_b   <= f_Tc_diff;
-       end
-       4'd3: begin // PURE FF -> DSP -> FF for Ty/Tc + pre-load Sy/Sc B inputs!
-        sh_p1_r <= $signed({1'b0, eff_shy_r}) * sh_m1_b;
-        sh_p2_r <= $signed({1'b0, sh_r})      * sh_m2_b;
-        sh_m1_b <= $signed({8'd0, f_Sy_diff});
-        sh_m2_b <= $signed({8'd0, f_Sc_diff});
-       end
-       4'd4: begin // Latch Ty_r/Tc_r + PURE FF -> DSP -> FF for Sy/Sc!
-        Ty_r <= f_Ty_md + 13'(sh_p1_r >>> 4);
-        Tc_r <= f_Tc_md + 13'(sh_p2_r >>> 4);
-        sh_p1_r <= $signed({1'b0, eff_shy_r}) * sh_m1_b;
-        sh_p2_r <= $signed({1'b0, sh_r})      * sh_m2_b;
-       end
-       4'd5: begin // Latch Sy_r/Sc_r!
-        Sy_r <= f_Sy_md + 5'(sh_p1_r >>> 4);
-        Sc_r <= f_Sc_md + 5'(sh_p2_r >>> 4);
-       end
-       default: ;
-      endcase
-
-      // 2. Serial 3-row chroma-luma smoother & iq_col_r updates
-      case (run_ph)
-       4'd0: begin
-        cy_acc_t <= 14'($signed(sr_y_q[37:26]));
-        cy_acc_m <= 14'($signed(sr_y_q[24:13]));
-        cy_acc_b <= 14'($signed(sr_y_q[11:0]));
-       end
-       4'd1: begin
-        cy_acc_t <= cy_acc_t + (14'($signed(sr_y_q[37:26])) <<< 1);
-        cy_acc_m <= cy_acc_m + (14'($signed(sr_y_q[24:13])) <<< 1);
-        cy_acc_b <= cy_acc_b + (14'($signed(sr_y_q[11:0]))  <<< 1);
-        clg_col0_next <= {sr_y_q[38], sr_y_q[25], sr_y_q[12]};
-       end
-       4'd2: begin
-        cy_cur_t <= 12'((cy_acc_t + 14'($signed(sr_y_q[37:26])) + 14'sd2) >>> 2);
-        cy_cur_m <= 12'((cy_acc_m + 14'($signed(sr_y_q[24:13])) + 14'sd2) >>> 2);
-        cy_cur_b <= 12'((cy_acc_b + 14'($signed(sr_y_q[11:0]))  + 14'sd2) >>> 2);
-        clg_cur  <= clg_col0_next;
-        iq_col_r <= iq_rd_pack;
-       end
-       4'd5: begin
-        cy_acc_t <= 14'($signed(sr_y_q[37:26]));
-        cy_acc_m <= 14'($signed(sr_y_q[24:13]));
-        cy_acc_b <= 14'($signed(sr_y_q[11:0]));
-        cy_cur_t <= 12'((14'($signed(wy_top[1][11:0])) + (14'($signed(wy_top[2][11:0])) <<< 1) + 14'($signed(wy_top[3][11:0])) + 14'sd2) >>> 2);
-        cy_cur_b <= 12'((14'($signed(wy_bot[1][11:0])) + (14'($signed(wy_bot[2][11:0])) <<< 1) + 14'($signed(wy_bot[3][11:0])) + 14'sd2) >>> 2);
-        clg_cur  <= {wy_top[2][12], wy_mid[2][12], wy_bot[2][12]};
-       end
-       4'd6: begin
-        cy_acc_t <= cy_acc_t + (14'($signed(sr_y_q[37:26])) <<< 1);
-        cy_acc_m <= cy_acc_m + (14'($signed(sr_y_q[24:13])) <<< 1);
-        cy_acc_b <= cy_acc_b + (14'($signed(sr_y_q[11:0]))  <<< 1);
-        clg_col0_next <= {sr_y_q[38], sr_y_q[25], sr_y_q[12]};
-       end
-       4'd7: begin
-        cy_cur_t <= 12'((cy_acc_t + 14'($signed(sr_y_q[37:26])) + 14'sd2) >>> 2);
-        cy_cur_m <= 12'((cy_acc_m + 14'($signed(sr_y_q[24:13])) + 14'sd2) >>> 2);
-        cy_cur_b <= 12'((cy_acc_b + 14'($signed(sr_y_q[11:0]))  + 14'sd2) >>> 2);
-        clg_cur  <= clg_col0_next;
-        iq_col_r <= iq_rd_pack;
-       end
-       4'd10: begin
-        cy_acc_t <= 14'($signed(sr_y_q[37:26]));
-        cy_acc_m <= 14'($signed(sr_y_q[24:13]));
-        cy_acc_b <= 14'($signed(sr_y_q[11:0]));
-        clg_col0_next <= {sr_y_q[38], sr_y_q[25], sr_y_q[12]};
-        cy_cur_t <= 12'((14'($signed(in_y15[37:26])) + 14'($signed(in_y16[37:26])) + 14'sd1) >>> 1);
-        cy_cur_m <= 12'((14'($signed(in_y15[24:13])) + 14'($signed(in_y16[24:13])) + 14'sd1) >>> 1);
-        cy_cur_b <= 12'((14'($signed(in_y15[11:0]))  + 14'($signed(in_y16[11:0]))  + 14'sd1) >>> 1);
-        clg_cur  <= {in_y16[38], in_y16[25], in_y16[12]};
-       end
-       4'd11: begin
-        cy_col0_next_t <= 12'((cy_acc_t + 14'($signed(sr_y_q[37:26])) + 14'sd1) >>> 1);
-        cy_col0_next_m <= 12'((cy_acc_m + 14'($signed(sr_y_q[24:13])) + 14'sd1) >>> 1);
-        cy_col0_next_b <= 12'((cy_acc_b + 14'($signed(sr_y_q[11:0]))  + 14'sd1) >>> 1);
-       end
-       4'd12: begin
-        iq_col_r <= iq_rd_pack;
-       end
-       default: ;
-      endcase
-
-      // 3. Stage S0A -> S0B: capture 1-lane diffs
-      s0b_v      <= 1'b1;
-      s0b_ph     <= run_ph;
-      s0b_x      <= run_x;
-      s0b_lg     <= c_lg_s0; s0b_cg <= c_cg_s0;
-      s0b_cy     <= c_y_s0;  s0b_ci <= c_i_s0; s0b_cq <= c_q_s0; s0b_yv <= c_yv_s0;
-      s0b_y_lg   <= tap_y_s0[12];
-      s0b_c_ok   <= tap_clg_s0 && tap_iq_s0[24];
-      s0b_dy     <= 13'($signed(tap_y_s0[11:0])) - 13'(c_y_s0);
-      s0b_dyc    <= 13'(tap_cy_s0) - 13'(c_yh_s0);
-      s0b_di     <= 13'($signed(tap_iq_s0[23:12])) - 13'(c_i_s0);
-      s0b_dq     <= 13'($signed(tap_iq_s0[11:0]))  - 13'(c_q_s0);
-      s0b_is_mid <= (run_ph == 4'd1 || run_ph == 4'd4 || run_ph == 4'd9 || run_ph == 4'd12);
-
-      // End of 14-phase pixel: shift rolling window
+      s1_v <= 1'b1;
       if (run_ph == 4'd13) begin
        run_ph <= 4'd0;
-       cy_cur_t <= cy_col0_next_t; cy_cur_m <= cy_col0_next_m; cy_cur_b <= cy_col0_next_b;
-       clg_cur  <= clg_col0_next;
-       iq_center_r <= iq_rd_pack;
-       if (run_x < 10'd796) begin
-        for (int k = 0; k < 5; k++) begin
-         wy_top[k] <= wy_top[k + 1];
-         wy_mid[k] <= wy_mid[k + 1];
-         wy_bot[k] <= wy_bot[k + 1];
-        end
-        wy_top[5]  <= sr_y_q[38:26];
-        wy_mid[5]  <= sr_y_q[25:13];
-        wy_bot[5]  <= sr_y_q[12:0];
-        in_y15     <= in_y16;
-        in_y16     <= y_wr_pack;
-        iq_tap16_r <= iq_wr_pack;
-        iq_wp      <= iq_wp + 5'd1;
-       end
        if (run_x == 10'd799) begin
         emit_state <= S_DRAIN;
         drain_cnt <= 8'd0;
@@ -2028,7 +1414,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
      end
 
      S_DRAIN: begin
-      if (drain_cnt >= 8'd145 && fast_pipe_empty) begin
+      if (drain_cnt >= 8'd190 && fast_pipe_empty) begin
        emit_state <= S_IDLE;
        job_done_tog_240 <= ~job_done_tog_240;
       end else if (drain_cnt < 8'd255) begin
@@ -2037,697 +1423,940 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
      end
     endcase
 
-    // ------------------------------------------------------------------------
-    // Pipelined Patch-NLM Stage 0 (mux + sub13 -> nlm_diff_r)
-    // ------------------------------------------------------------------------
-    if (nlm_eval_en) begin
-     for (int m = 0; m < 3; m++) nlm_diff_r[m] <= 13'(nlm_sA[m]) - 13'(nlm_rA[m]);
-     nlm_s0b_ph    <= nlm_eval_ph;
-     nlm_s0b_shift <= nlm_warmup_pass1 || nlm_warmup_pass2 || (emit_state == S_RUN && run_x < 10'd796);
+    s2_v <= s1_v;
+    if (s2_v && s2_ph == 4'd13) begin
+     s4_v <= 1'b1; s4_step <= 4'd0;
     end
 
-    // ------------------------------------------------------------------------
-    // S0B -> S0C: cap8_abs13(nlm_diff_r) -> nlm_d + history shift + abs13(dy/dyc/di/dq)
-    // ------------------------------------------------------------------------
-    s0c_v      <= s0b_v;
-    s0c_ph     <= s0b_ph;
-    s0c_x      <= s0b_x;
-    s0c_lg     <= s0b_lg; s0c_cg <= s0b_cg;
-    s0c_cy     <= s0b_cy; s0c_ci <= s0b_ci; s0c_cq <= s0b_cq; s0c_yv <= s0b_yv;
-    s0c_y_lg   <= s0b_y_lg;
-    s0c_c_ok   <= s0b_c_ok;
-    s0c_is_mid <= s0b_is_mid;
-    s0c_dy     <= s0b_dy[8:0];
-    s0c_di     <= s0b_di[9:0];
-    s0c_dq     <= s0b_dq[9:0];
-    begin
-     logic [7:0] nd [0:2];
-     for (int m = 0; m < 3; m++) nd[m] = cap8_abs13(nlm_diff_r[m]);
-     if (s0b_v) begin
-      s0c_ady  <= abs13(s0b_dy);
-      s0c_adyc <= abs13(s0b_dyc);
-      s0c_cd   <= {1'b0, abs13(s0b_di)} + {1'b0, abs13(s0b_dq)};
-      case (s0b_ph)
-       4'd0: begin
-        s0c_sm_a0 <= nlm_tm_h[0][1]; s0c_sm_b0 <= nlm_tm_h[0][0]; s0c_sm_c0 <= nd[0];
-        s0c_sm_a1 <= nlm_mb_h[0][1]; s0c_sm_b1 <= nlm_mb_h[0][0]; s0c_sm_c1 <= nd[1];
-       end
-       4'd1: begin
-        s0c_sm_a0 <= nlm_d2_h[0][3]; s0c_sm_b0 <= nlm_d2_h[0][2]; s0c_sm_c0 <= nlm_d2_h[0][1];
-        s0c_sm_a1 <= nlm_d2_h[1][3]; s0c_sm_b1 <= nlm_d2_h[1][2]; s0c_sm_c1 <= nlm_d2_h[1][1];
-        s0c_sm_a2 <= nlm_d2_h[2][3]; s0c_sm_b2 <= nlm_d2_h[2][2]; s0c_sm_c2 <= nlm_d2_h[2][1];
-       end
-       4'd2: begin
-        s0c_sm_a0 <= nlm_bm_h[0][1]; s0c_sm_b0 <= nlm_bm_h[0][0]; s0c_sm_c0 <= nd[0];
-        s0c_sm_a1 <= nlm_mt_h[0][1]; s0c_sm_b1 <= nlm_mt_h[0][0]; s0c_sm_c1 <= nd[1];
-       end
-       4'd3: begin
-        s0c_sm_a0 <= nlm_tm_h[1][1]; s0c_sm_b0 <= nlm_tm_h[1][0]; s0c_sm_c0 <= nd[0];
-        s0c_sm_a1 <= nlm_mb_h[1][1]; s0c_sm_b1 <= nlm_mb_h[1][0]; s0c_sm_c1 <= nd[1];
-       end
-       4'd4: begin
-        s0c_sm_a0 <= nlm_d1_h[0][2]; s0c_sm_b0 <= nlm_d1_h[0][1]; s0c_sm_c0 <= nlm_d1_h[0][0];
-        s0c_sm_a1 <= nlm_d1_h[1][2]; s0c_sm_b1 <= nlm_d1_h[1][1]; s0c_sm_c1 <= nlm_d1_h[1][0];
-        s0c_sm_a2 <= nlm_d1_h[2][2]; s0c_sm_b2 <= nlm_d1_h[2][1]; s0c_sm_c2 <= nlm_d1_h[2][0];
-       end
-       4'd5: begin
-        s0c_sm_a0 <= nlm_bm_h[1][1]; s0c_sm_b0 <= nlm_bm_h[1][0]; s0c_sm_c0 <= nd[0];
-        s0c_sm_a1 <= nlm_mt_h[1][1]; s0c_sm_b1 <= nlm_mt_h[1][0]; s0c_sm_c1 <= nd[1];
-       end
-       4'd6: begin
-        s0c_sm_a0 <= nlm_tm_h[2][1]; s0c_sm_b0 <= nlm_tm_h[2][0]; s0c_sm_c0 <= nd[0];
-        s0c_sm_a1 <= nlm_mb_h[2][1]; s0c_sm_b1 <= nlm_mb_h[2][0]; s0c_sm_c1 <= nd[1];
-       end
-       4'd7: begin
-        s0c_sm_a0 <= nlm_bm_h[2][1]; s0c_sm_b0 <= nlm_bm_h[2][0]; s0c_sm_c0 <= nd[0];
-        s0c_sm_a1 <= nlm_mt_h[2][1]; s0c_sm_b1 <= nlm_mt_h[2][0]; s0c_sm_c1 <= nd[1];
-       end
-       4'd8: begin
-        s0c_sm_a0 <= nlm_tm_h[3][1]; s0c_sm_b0 <= nlm_tm_h[3][0]; s0c_sm_c0 <= nd[0];
-        s0c_sm_a1 <= nlm_mb_h[3][1]; s0c_sm_b1 <= nlm_mb_h[3][0]; s0c_sm_c1 <= nd[1];
-       end
-       4'd9: begin
-        s0c_sm_a0 <= nlm_d1_h[0][1]; s0c_sm_b0 <= nlm_d1_h[0][0]; s0c_sm_c0 <= nlm_d1_now_r[0];
-        s0c_sm_a1 <= nlm_d1_h[1][1]; s0c_sm_b1 <= nlm_d1_h[1][0]; s0c_sm_c1 <= nlm_d1_now_r[1];
-        s0c_sm_a2 <= nlm_d1_h[2][1]; s0c_sm_b2 <= nlm_d1_h[2][0]; s0c_sm_c2 <= nlm_d1_now_r[2];
-       end
-       4'd10: begin
-        s0c_sm_a0 <= nlm_bm_h[3][1]; s0c_sm_b0 <= nlm_bm_h[3][0]; s0c_sm_c0 <= nd[0];
-        s0c_sm_a1 <= nlm_mt_h[3][1]; s0c_sm_b1 <= nlm_mt_h[3][0]; s0c_sm_c1 <= nd[1];
-       end
-       4'd11: begin
-        s0c_sm_a0 <= nlm_tm_h[4][1]; s0c_sm_b0 <= nlm_tm_h[4][0]; s0c_sm_c0 <= nd[0];
-        s0c_sm_a1 <= nlm_mb_h[4][1]; s0c_sm_b1 <= nlm_mb_h[4][0]; s0c_sm_c1 <= nd[1];
-       end
-       4'd12: begin
-        s0c_sm_a0 <= nlm_d2_h[0][1]; s0c_sm_b0 <= nlm_d2_h[0][0]; s0c_sm_c0 <= nlm_d2_now_r[0];
-        s0c_sm_a1 <= nlm_d2_h[1][1]; s0c_sm_b1 <= nlm_d2_h[1][0]; s0c_sm_c1 <= nlm_d2_now_r[1];
-        s0c_sm_a2 <= nlm_d2_h[2][1]; s0c_sm_b2 <= nlm_d2_h[2][0]; s0c_sm_c2 <= nlm_d2_now_r[2];
-       end
-       default: begin
-        s0c_sm_a0 <= nlm_bm_h[4][1]; s0c_sm_b0 <= nlm_bm_h[4][0]; s0c_sm_c0 <= nd[0];
-        s0c_sm_a1 <= nlm_mt_h[4][1]; s0c_sm_b1 <= nlm_mt_h[4][0]; s0c_sm_c1 <= nd[1];
-       end
-      endcase
-     end
-     if (nlm_s0b_shift) begin
-      case (nlm_s0b_ph)
-       4'd0: begin nlm_tm_h[0][1] <= nlm_tm_h[0][0]; nlm_tm_h[0][0] <= nd[0]; nlm_mb_h[0][1] <= nlm_mb_h[0][0]; nlm_mb_h[0][0] <= nd[1]; end
-       4'd1: begin for (int r = 0; r < 3; r++) nlm_d2_now_r[r] <= nd[r]; end
-       4'd2: begin nlm_bm_h[0][1] <= nlm_bm_h[0][0]; nlm_bm_h[0][0] <= nd[0]; nlm_mt_h[0][1] <= nlm_mt_h[0][0]; nlm_mt_h[0][0] <= nd[1]; end
-       4'd3: begin nlm_tm_h[1][1] <= nlm_tm_h[1][0]; nlm_tm_h[1][0] <= nd[0]; nlm_mb_h[1][1] <= nlm_mb_h[1][0]; nlm_mb_h[1][0] <= nd[1]; end
-       4'd4: begin for (int r = 0; r < 3; r++) nlm_d1_now_r[r] <= nd[r]; end
-       4'd5: begin nlm_bm_h[1][1] <= nlm_bm_h[1][0]; nlm_bm_h[1][0] <= nd[0]; nlm_mt_h[1][1] <= nlm_mt_h[1][0]; nlm_mt_h[1][0] <= nd[1]; end
-       4'd6: begin nlm_tm_h[2][1] <= nlm_tm_h[2][0]; nlm_tm_h[2][0] <= nd[0]; nlm_mb_h[2][1] <= nlm_mb_h[2][0]; nlm_mb_h[2][0] <= nd[1]; end
-       4'd7: begin nlm_bm_h[2][1] <= nlm_bm_h[2][0]; nlm_bm_h[2][0] <= nd[0]; nlm_mt_h[2][1] <= nlm_mt_h[2][0]; nlm_mt_h[2][0] <= nd[1]; end
-       4'd8: begin nlm_tm_h[3][1] <= nlm_tm_h[3][0]; nlm_tm_h[3][0] <= nd[0]; nlm_mb_h[3][1] <= nlm_mb_h[3][0]; nlm_mb_h[3][0] <= nd[1]; end
-       4'd9: begin for (int r = 0; r < 3; r++) begin nlm_d1_h[r][2] <= nlm_d1_h[r][1]; nlm_d1_h[r][1] <= nlm_d1_h[r][0]; nlm_d1_h[r][0] <= nlm_d1_now_r[r]; end end
-       4'd10: begin nlm_bm_h[3][1] <= nlm_bm_h[3][0]; nlm_bm_h[3][0] <= nd[0]; nlm_mt_h[3][1] <= nlm_mt_h[3][0]; nlm_mt_h[3][0] <= nd[1]; end
-       4'd11: begin nlm_tm_h[4][1] <= nlm_tm_h[4][0]; nlm_tm_h[4][0] <= nd[0]; nlm_mb_h[4][1] <= nlm_mb_h[4][0]; nlm_mb_h[4][0] <= nd[1]; end
-       4'd12: begin for (int r = 0; r < 3; r++) begin nlm_d2_h[r][3] <= nlm_d2_h[r][2]; nlm_d2_h[r][2] <= nlm_d2_h[r][1]; nlm_d2_h[r][1] <= nlm_d2_h[r][0]; nlm_d2_h[r][0] <= nlm_d2_now_r[r]; end end
-       default: begin nlm_bm_h[4][1] <= nlm_bm_h[4][0]; nlm_bm_h[4][0] <= nd[0]; nlm_mt_h[4][1] <= nlm_mt_h[4][0]; nlm_mt_h[4][0] <= nd[1]; end
-      endcase
-     end
+    if (cfl_lp_v) begin
+     cfl_ylp_we <= 1'b1;
+     cfl_lp_v   <= 1'b0;
+    end
+    if (cfl_lp_flush != 2'd0 || (s4w_v && s4w_x >= 10'd3)) begin
+     cfl_lp_v <= 1'b1;
+     if (cfl_lp_flush != 2'd0) cfl_lp_flush <= cfl_lp_flush - 2'd1;
     end
 
-    // S0C -> S0D: 3 smooth121_8
-    s0d_v <= s0c_v; s0d_ph <= s0c_ph; s0d_x <= s0c_x;
-    s0d_lg <= s0c_lg; s0d_cg <= s0c_cg;
-    s0d_cy <= s0c_cy; s0d_ci <= s0c_ci; s0d_cq <= s0c_cq; s0d_yv <= s0c_yv;
-    s0d_y_lg <= s0c_y_lg; s0d_c_ok <= s0c_c_ok; s0d_is_mid <= s0c_is_mid;
-    s0d_ady <= s0c_ady; s0d_adyc <= s0c_adyc; s0d_cd <= s0c_cd;
-    s0d_dy <= s0c_dy; s0d_di <= s0c_di; s0d_dq <= s0c_dq;
-    if (s0c_v) begin
-     s0d_h0 <= smooth121_8(s0c_sm_a0, s0c_sm_b0, s0c_sm_c0);
-     s0d_h1 <= smooth121_8(s0c_sm_a1, s0c_sm_b1, s0c_sm_c1);
-     s0d_h2 <= smooth121_8(s0c_sm_a2, s0c_sm_b2, s0c_sm_c2);
-    end
-
-    // S0D -> S0E: final Patch-NLM pdist
-    s0e_v <= s0d_v; s0e_ph <= s0d_ph; s0e_x <= s0d_x;
-    s0e_lg <= s0d_lg; s0e_cg <= s0d_cg;
-    s0e_cy <= s0d_cy; s0e_ci <= s0d_ci; s0e_cq <= s0d_cq; s0e_yv <= s0d_yv;
-    s0e_y_lg <= s0d_y_lg; s0e_c_ok <= s0d_c_ok;
-    s0e_ady <= s0d_ady; s0e_adyc <= s0d_adyc; s0e_cd <= s0d_cd;
-    s0e_dy <= s0d_dy; s0e_di <= s0d_di; s0e_dq <= s0d_dq;
-    if (s0d_v) begin
-     s0e_pdist <= s0d_is_mid ? smooth121_8(s0d_h0, s0d_h1, s0d_h2)
-                             : 8'((9'(s0d_h0) + 9'(s0d_h1) + 9'd1) >> 1);
-    end
-
-    // S0E -> S0F: 1-cycle alignment so tap 0 reads registered Ty_r/Tc_r on run_ph==5!
-    s0f_v <= s0e_v; s0f_ph <= s0e_ph; s0f_x <= s0e_x;
-    s0f_lg <= s0e_lg; s0f_cg <= s0e_cg;
-    s0f_cy <= s0e_cy; s0f_ci <= s0e_ci; s0f_cq <= s0e_cq; s0f_yv <= s0e_yv;
-    s0f_y_lg <= s0e_y_lg; s0f_c_ok <= s0e_c_ok;
-    s0f_ady <= s0e_ady; s0f_adyc <= s0e_adyc; s0f_cd <= s0e_cd;
-    s0f_dy <= s0e_dy; s0f_di <= s0e_di; s0f_dq <= s0e_dq; s0f_pdist <= s0e_pdist;
-
-    // S0F -> S0G: range weights rw0_y, rw0_c using registered Ty_r/Tc_r/Sy_r/Sc_r!
-    s0g_v <= s0f_v; s0g_ph <= s0f_ph; s0g_x <= s0f_x;
-    s0g_lg <= s0f_lg; s0g_cg <= s0f_cg;
-    s0g_cy <= s0f_cy; s0g_ci <= s0f_ci; s0g_cq <= s0f_cq; s0g_yv <= s0f_yv;
-    s0g_y_lg <= s0f_y_lg; s0g_c_ok <= s0f_c_ok;
-    s0g_dy <= s0f_dy; s0g_di <= s0f_di; s0g_dq <= s0f_dq;
-    if (s0f_v) begin
-     logic signed [13:0] y_num, c_num, yc_num;
-     logic [4:0] wy_st, wc_st;
-     y_num = (14'($signed({2'b0, s0f_ady})) >= 14'(Ty_r))
-             ? 14'sd0
-             : (14'(Ty_r) - 14'($signed({6'd0, s0f_pdist})));
-     s0g_rw0_y <= clamp16(y_num >>> f_rsh_y);
-     yc_num = 14'(f_Tyc) - 14'($signed({1'b0, s0f_adyc}));
-     wy_st  = clamp16(yc_num >>> 3);
-     c_num  = 14'(Tc_r) - 14'($signed({1'b0, s0f_cd}));
-     wc_st  = clamp16(c_num >>> f_rsh_c);
-     s0g_rw0_c <= (wy_st < wc_st) ? wy_st : wc_st;
-     if (s0f_ph == 4'd13) begin
-      s0g_Sy <= Sy_r;
-      s0g_Sc <= Sc_r;
-     end
-    end
-
-    // S0G -> S1: spatial weight multiply (1 LUT level!)
-    s1_v <= s0g_v; s1_ph <= s0g_ph; s1_x <= s0g_x;
-    s1_lg <= s0g_lg; s1_cg <= s0g_cg;
-    s1_cy <= s0g_cy; s1_ci <= s0g_ci; s1_cq <= s0g_cq; s1_yv <= s0g_yv;
-    s1_Sy <= s0g_Sy; s1_Sc <= s0g_Sc;
-    s1_dy <= s0g_dy; s1_di <= s0g_di; s1_dq <= s0g_dq;
-    if (s0g_v) begin
-     s1_wy <= s0g_y_lg ? mul_sp_14ph(s0g_ph, s0g_rw0_y) : 7'd0;
-     s1_wc <= s0g_c_ok ? mul_sp_c_14ph(s0g_ph, s0g_rw0_c) : 7'd0;
-    end
-
-    // S1 -> S2: PURE FF -> DSP -> FF (3 mults = 2 DSPs!)
-    s2_v <= s1_v; s2_ph <= s1_ph; s2_x <= s1_x;
-    s2_lg <= s1_lg; s2_cg <= s1_cg;
-    s2_cy <= s1_cy; s2_ci <= s1_ci; s2_cq <= s1_cq; s2_yv <= s1_yv;
-    s2_Sy <= s1_Sy; s2_Sc <= s1_Sc;
-    s2_wy <= s1_wy; s2_wc <= s1_wc;
-    if (s1_v) begin
-     s2_py <= $signed({1'b0, s1_wy}) * s1_dy;
-     s2_pi <= $signed({1'b0, s1_wc}) * s1_di;
-     s2_pq <= $signed({1'b0, s1_wc}) * s1_dq;
-    end
-
-    // S2 -> S3 -> S4: 14-phase serial accumulate
-    if (s2_v) begin
-     if (s2_ph == 4'd0) begin
-      acc_y  <= 20'(s2_py); acc_i <= 21'(s2_pi); acc_q <= 21'(s2_pq);
-      acc_dy <= {3'd0, s2_wy}; acc_dc <= {3'd0, s2_wc};
-     end else if (s2_ph != 4'd13) begin
-      acc_y  <= acc_y  + 20'(s2_py); acc_i <= acc_i + 21'(s2_pi); acc_q <= acc_q + 21'(s2_pq);
-      acc_dy <= acc_dy + {3'd0, s2_wy}; acc_dc <= acc_dc + {3'd0, s2_wc};
+    s4p_v <= 1'b0;
+    if (s4_v) begin
+     if (s4_step == 4'd12) begin
+      s4p_v   <= 1'b1;
+      s4_v    <= 1'b0;
+      s4_step <= 4'd0;
      end else begin
-      tot_y  <= acc_y  + 20'(s2_py); tot_i <= acc_i + 21'(s2_pi); tot_q <= acc_q + 21'(s2_pq);
-      tot_dy <= acc_dy + {3'd0, s2_wy}; tot_dc <= acc_dc + {3'd0, s2_wc};
-      s4_v    <= 1'b1; s4_step <= 4'd0; s4_x <= s2_x;
-      s4_lg   <= s2_lg; s4_cg <= s2_cg;
-      s4_cy   <= s2_cy; s4_ci <= s2_ci; s4_cq <= s2_cq; s4_yv <= s2_yv;
-      s4_Sy   <= s2_Sy; s4_Sc <= s2_Sc;
+      s4_step <= s4_step + 4'd1;
+     end
+    end
+    s4w_v <= s4p_v;
+    if (s4w_v) begin
+     dh_mem_we <= 1'b1;
+     if (s4w_x == 10'd0) begin
+      dh_tail <= 4'd0; dh_tail_ph <= 4'd0;
+     end else if (s4w_x == 10'd799) begin
+      dh_tail <= 4'd9; dh_tail_ph <= 4'd0;
+      cfl_lp_flush <= 2'd3;
      end
     end
 
-    // ------------------------------------------------------------------------
-    // S4/S5: 10-step serial normalization (ALL DSP inputs & outputs registered!)
-    //   step 0: load m10 = tot_dy * Sy
-    //   step 1: mul10_r <= dy_sc; load m10 = tot_dc * Sc
-    //   step 2: mul10_r <= dc_sc; recip_rom reads den_y (from step 1 mul10_r) -> arrives step 3!
-    //   step 3: recip_y_r <= recip_q; recip_rom reads den_c (from step 2 mul10_r) -> arrives step 4!
-    //   step 4: recip_c_r <= recip_q; load m10 = recip_y_r * Sy
-    //   step 5: mul10_r <= eff_ry; load m10 = recip_c_r * Sc
-    //   step 6: mul10_r <= eff_rc; load m21 = tot_y * eff_ry (from step 5 mul10_r)
-    //   step 7: s5_prod <= prod_y; load m21 = tot_i * eff_rc (from step 6 mul10_r)
-    //   step 8: y_filt_r <= clamp(s5_prod); s5_prod <= prod_i; load m21 = tot_q * eff_rc
-    //   step 9: i_filt_r <= clamp(s5_prod); s5_prod <= prod_q
-    //   step 10: q_filt_cur = clamp(s5_prod); write dh_mem & launch DH/JB!
-    // ------------------------------------------------------------------------
-    begin
-     logic dh_launch_now;
-     logic [9:0] dh_launch_cx;
-     dh_launch_now = 1'b0;
-     dh_launch_cx  = 10'd0;
+    if (!dh_launch_s4 && dh_tail != 4'd0) begin
+     if (dh_tail_ph == 4'd13) begin
+      dh_tail_ph <= 4'd0; dh_tail <= dh_tail - 4'd1;
+     end else begin
+      dh_tail_ph <= dh_tail_ph + 4'd1;
+     end
+    end
 
-     if (s4_v) begin
-      logic signed [13:0] delta_s5;
-      delta_s5 = 14'((s5_prod + 37'sd524288) >>> 20);
-      // Registered DSPs (always compute from registered inputs -> pure FF->DSP->FF!)
-      s4_mul10_r <= 15'(s4_m10_a_r) * 15'(s4_m10_b_r);
-      s5_prod    <= s4_m21_a_r * $signed({1'b0, s4_m21_b_r});
-      case (s4_step)
-       4'd0: begin s4_m10_a_r <= tot_dy; s4_m10_b_r <= s4_Sy; s4_step <= 4'd1; end
-       4'd1: begin s4_m10_a_r <= tot_dc; s4_m10_b_r <= s4_Sc; s4_step <= 4'd2; end
-       4'd2: begin s4_step <= 4'd3; end // recip_rom reads den_y
-       4'd3: begin recip_y_r <= recip_q; s4_step <= 4'd4; end // recip_rom reads den_c
-       4'd4: begin recip_c_r <= recip_q; s4_m10_a_r <= recip_y_r; s4_m10_b_r <= s4_Sy; s4_step <= 4'd5; end
-       4'd5: begin s4_m10_a_r <= recip_c_r; s4_m10_b_r <= s4_Sc; s4_step <= 4'd6; end
-       4'd6: begin s4_m21_a_r <= 21'(tot_y); s4_m21_b_r <= s4_mul10_r; s4_step <= 4'd7; end
-       4'd7: begin s4_m21_a_r <= tot_i;      s4_m21_b_r <= s4_mul10_r; s4_step <= 4'd8; end
-       4'd8: begin
-        y_filt_r   <= (f_y_mode != 2'd0 && s4_lg) ? clamp12(14'(s4_cy) + delta_s5) : s4_cy;
-        s4_m21_a_r <= tot_q;
-        s4_m21_b_r <= s4_m21_b_r;
-        s4_step    <= 4'd9;
+    if (dh_launch_now) begin
+     dh_active <= 1'b1; dh_ph <= 4'd0;
+    end else if (dh_active) begin
+     if (dh_ph == 4'd13) begin dh_active <= 1'b0; dh_ph <= 4'd0; end
+     else dh_ph <= dh_ph + 4'd1;
+    end
+
+    dh_rd_v   <= dh_active;
+    dh_rd_ph  <= dh_ph;
+    dh_tap_v  <= dh_rd_v;
+    dh_tap_ph <= dh_rd_ph;
+
+    cfl1_v <= 1'b0;
+    if (dh_tap_v && dh_tap_ph != 4'd0) begin
+     if (dh_tap_ph == 4'd13) begin
+      dhb_active <= 1'b1; dhb_step <= 4'd0;
+     end
+     if (dh_tap_ph <= 4'd12) cfl1_v <= cfl_en_eff;
+    end
+
+    if (dhb_active) begin
+     if (dhb_step == 4'd12) begin
+      s5d_v      <= 1'b1;
+      s5d_step   <= 4'd0;
+      dhb_active <= 1'b0;
+      dhb_step   <= 4'd0;
+     end else begin
+      dhb_step <= dhb_step + 4'd1;
+     end
+    end
+
+    if (s5d_v) begin
+     if (s5d_step == 4'd9) begin
+      s6_v     <= 1'b1;
+      s6_step  <= 3'd0;
+      s5d_v    <= 1'b0;
+      s5d_step <= 4'd0;
+     end else begin
+      s5d_step <= s5d_step + 4'd1;
+     end
+    end
+
+    cfl2_v <= cfl1_v;
+    if (cfl2_v && cfl2_last) begin
+     cfl_active <= 1'b1; cfl_st <= 4'd0;
+    end
+    if (cfl_active) begin
+     if (cfl_st == 4'd12) begin
+      cfl_active <= 1'b0; cfl_st <= 4'd0;
+     end else begin
+      cfl_st <= cfl_st + 4'd1;
+     end
+    end
+
+    s7m_v <= s6_v;
+    if (s6_v) begin
+     if (OUTPUT_YCBCR10) begin
+      if (s6_step == 3'd4) begin s6_v <= 1'b0; s6_step <= 3'd0; end
+      else s6_step <= s6_step + 3'd1;
+     end else begin
+      if (s6_step == 3'd6) begin s6_v <= 1'b0; s6_step <= 3'd0; end
+      else s6_step <= s6_step + 3'd1;
+     end
+    end
+
+    s7m2_v <= s7m_v;
+    s7_v   <= s7m2_v;
+    s7b_v  <= 1'b0;
+    if (s7_v) begin
+     if (OUTPUT_YCBCR10) begin
+      if (s7_step == 3'd0 || s7_step == 3'd2 || s7_step >= 3'd4) s7b_v <= 1'b1;
+     end else begin
+      if (s7_step == 3'd2 || s7_step == 3'd4 || s7_step >= 3'd6) s7b_v <= 1'b1;
+     end
+    end
+
+    if (s7b_v) begin
+     if (OUTPUT_YCBCR10) begin
+      logic [9:0] ch10;
+      ch10 = (s7b_ch == 2'd0)
+             ? clamp10_s28((s7b_sum + 28'sd2048) >>> 12)
+             : clamp10_s28(28'sd512 + ((s7b_sum + 28'sd4096) >>> 13));
+      case (s7b_ch)
+       2'd0: y10_hold  <= ch10;
+       2'd1: cr10_hold <= ch10;
+       default: begin
+        s7_skid_v     <= 1'b1;
+        s7_skid_rgb   <= 24'd0;
+        s7_skid_ycbcr <= s7b_lg ? {y10_hold, cr10_hold, ch10} : {10'd0, 10'd512, 10'd512};
+        s7_skid_lg    <= s7b_lg;
+        s7_skid_cg    <= s7b_cg;
+        s7_skid_x     <= out_x_cnt;
+        out_x_cnt     <= out_x_cnt + 10'd1;
        end
-       4'd9: begin
-        i_filt_r <= (f_c_mode != 2'd0 && s4_cg) ? clamp12(14'(s4_ci) + delta_s5) : s4_ci;
-        s4_step  <= 4'd10;
-       end
-       default: begin // step 10: finish Q, write dh_mem, launch DH/JB!
-        logic signed [11:0] q_filt_cur, ym_cur;
-        q_filt_cur = (f_c_mode != 2'd0 && s4_cg) ? clamp12(14'(s4_cq) + delta_s5) : s4_cq;
-        ym_cur     = 12'((14'(s4_yv) + 14'(y_filt_r) + 14'sd1) >>> 1);
-        dh_mem_we  <= 1'b1;
-        dh_mem_wa  <= s4_x[3:0];
-        dh_mem_wlo <= {s4_lg, s4_cg, y_filt_r, ym_cur, i_filt_r};
-        dh_mem_whi <= q_filt_cur;
-        if (s4_x == 10'd0) begin
-         dh_tail <= 3'd0; dh_tail_ph <= 4'd0;
-        end else if (s4_x >= 10'd6) begin
-         dh_launch_now = 1'b1; dh_launch_cx = s4_x - 10'd6;
-         if (s4_x == 10'd799) begin
-          dh_tail <= 3'd6; dh_tail_ph <= 4'd0; dh_tail_cx <= 10'd794;
-         end
-        end
-        s4_v <= 1'b0; s4_step <= 4'd0;
+      endcase
+     end else begin
+      logic [3:0] b_idx;
+      logic [7:0] ch8;
+      b_idx = bayer4x4({~f_slot[0], f_parity}, out_x_cnt[1:0]);
+      ch8   = clamp8_dither(s7b_sum, b_idx);
+      case (s7b_ch)
+       2'd0: rgb_r_hold <= ch8;
+       2'd1: rgb_g_hold <= ch8;
+       default: begin
+        s7_skid_v     <= 1'b1;
+        s7_skid_rgb   <= s7b_lg ? {rgb_r_hold, rgb_g_hold, ch8} : 24'd0;
+        s7_skid_ycbcr <= {10'd0, 10'd512, 10'd512};
+        s7_skid_lg    <= s7b_lg;
+        s7_skid_cg    <= s7b_cg;
+        s7_skid_x     <= out_x_cnt;
+        out_x_cnt     <= out_x_cnt + 10'd1;
        end
       endcase
      end
+    end
+   end
+  end
+ end
 
-     if (!dh_launch_now && dh_tail != 3'd0) begin
-      if (dh_tail_ph == 4'd13) begin
-       dh_tail_ph <= 4'd0; dh_tail <= dh_tail - 3'd1;
-       dh_launch_now = 1'b1; dh_launch_cx = dh_tail_cx;
-       dh_tail_cx <= dh_tail_cx + 10'd1;
+ // ---------------------------------------------------------------------------
+ // Block B: Reset-Free 240 MHz Datapath (~4,000 FFs -> zero reset_f CE bloat!)
+ // ---------------------------------------------------------------------------
+ always_ff @(posedge fast_clk) begin
+  if (pipe_en_f) begin
+   case (emit_state)
+    S_BWD: begin
+     if (bwd_warmup_cnt == 3'd0 && !bwd_rd_done && bwd_ph == 2'd1) begin
+      b0r_first_px <= (bwd_x == 10'd796);
+      b0r_last     <= (bwd_x == 10'd0);
+      b0r_raw      <= bwd_rd_word;
+     end
+
+     if (b0r_v) begin
+      logic raw_lg, raw_cg;
+      logic signed [11:0] raw_y, raw_i, raw_q, bi_q4, bq_q4;
+      raw_lg = b0r_raw[37]; raw_cg = b0r_raw[36];
+      raw_y  = $signed(b0r_raw[35:24]); raw_i = $signed(b0r_raw[23:12]); raw_q = $signed(b0r_raw[11:0]);
+      b1_first_px <= b0r_first_px; b1_last <= b0r_last;
+      b1_lg <= raw_lg; b1_cg <= raw_cg;
+      b1_raw_y <= raw_y; b1_raw_i <= raw_i; b1_raw_q <= raw_q;
+      b1a_di_d_r <= 17'($signed({raw_i, 4'b0})) - 17'(bwd_i_q8);
+      b1a_dq_d_r <= 17'($signed({raw_q, 4'b0})) - 17'(bwd_q_q8);
+      if (b0r_first_px) begin
+       b1a_dy_b <= 12'd0; b1a_di_b <= 12'd0; b1a_dq_b <= 12'd0;
       end else begin
-       dh_tail_ph <= dh_tail_ph + 4'd1;
+       bi_q4 = 12'((bwd_i_q8 + 16'sd8) >>> 4);
+       bq_q4 = 12'((bwd_q_q8 + 16'sd8) >>> 4);
+       b1a_dy_b <= abs13(13'(raw_y) - 13'(bwd_prev_y));
+       b1a_di_b <= abs13(13'(raw_i) - 13'(bi_q4));
+       b1a_dq_b <= abs13(13'(raw_q) - 13'(bq_q4));
       end
      end
 
-     // -----------------------------------------------------------------------
-     // 13-Tap Serial De-Halo Stage A + 1-Lane JB-Chroma Stage 1
-     //   1-cycle M20K output register (dh_tap_*) separates M20K from comparators!
-     //   dh_ph==0..12 issues reads -> dh_tap_v pulses 13x (dh_tap_ph==1..13)
-     // -----------------------------------------------------------------------
-     dh_tap_v <= dh_active && (dh_ph >= 4'd1);
-     if (dh_active && (dh_ph >= 4'd1)) begin
-      dh_tap_ph   <= dh_ph; // 1 = center k=6, 2..13 = 12 neighbors!
-      dh_tap_cx   <= dh_cx;
-      dh_tap_lo_r <= dh_rd_lo_q;
-      dh_tap_hi_r <= dh_rd_hi_q;
+     if (b1a_v) begin
+      logic [12:0] dc_b, tc_eff_b;
+      dc_b     = {1'b0, b1a_di_b} + {1'b0, b1a_dq_b};
+      tc_eff_b = (b1_raw_y < 12'sd640) ? (f_iir_tc_c + {1'b0, f_iir_tc_c[12:1]}) : f_iir_tc_c;
+      b1b_ok_bc <= !b1_first_px && b1_lg && b1_cg &&
+                   bwd_prev_lg && bwd_prev_cg && (b1a_dy_b <= f_iir_ty_c) && (dc_b <= tc_eff_b);
+      b1b_di_q8 <= 17'((bwd_di_p + 21'sd8) >>> 4);
+      b1b_dq_q8 <= 17'((bwd_dq_p + 21'sd8) >>> 4);
      end
 
-     if (dh_active) begin
-      if (dh_ph == 4'd13) begin
-       dh_ph <= 4'd0;
-       if (!dh_launch_now) dh_active <= 1'b0;
+     if (b1b_v) begin
+      logic signed [15:0] bi_n, bq_n;
+      bi_n = b1b_ok_bc ? clamp16s(17'(bwd_i_q8) + b1b_di_q8) : {b1_raw_i, 4'b0};
+      bq_n = b1b_ok_bc ? clamp16s(17'(bwd_q_q8) + b1b_dq_q8) : {b1_raw_q, 4'b0};
+      bwd_i_q8 <= bi_n; bwd_q_q8 <= bq_n;
+      bwd_prev_y <= b1_raw_y;
+      b1c_ef_i_m4r <= 15'($signed(iir_fwd_q[19:10])) - 15'($signed({b1_raw_i, 1'b0}));
+      b1c_ef_q_m4r <= 15'($signed(iir_fwd_q[9:0]))   - 15'($signed({b1_raw_q, 1'b0}));
+     end
+
+     if (b1c_v) begin
+      logic signed [12:0] eb_i, eb_q;
+      eb_i = q8_to_q5(bwd_i_q8);
+      eb_q = q8_to_q5(bwd_q_q8);
+      b2_last <= b1_last; b2_lg <= b1_lg; b2_cg <= b1_cg;
+      b2_raw_y <= b1_raw_y; b2_raw_i <= b1_raw_i; b2_raw_q <= b1_raw_q;
+      b2_dc_in_r   <= 14'((16'(b1c_ef_i_m4r) + 16'(eb_i) + 16'sd1) >>> 1);
+      b2_dq_hold_r <= 14'((16'(b1c_ef_q_m4r) + 16'(eb_q) + 16'sd1) >>> 1);
+     end else if (b2_v && !b2_ph) begin
+      b2_dc_in_r <= b2_dq_hold_r;
+     end
+
+     if (b2_v) b2_prod_c <= b2_dc_in_r * $signed({1'b0, f_iir_bl_c});
+
+     if (b2m_v) begin
+      if (!b2m_ph) begin
+       b2p_ih <= (b2_lg && b2_cg)
+                 ? clamp13(15'($signed({b2_raw_i, 1'b0})) + 15'((b2_prod_c + 20'sd8) >>> 4))
+                 : $signed({b2_raw_i, 1'b0});
+       b2p_last <= b2_last; b2p_lg <= b2_lg; b2p_cg <= b2_cg;
+       b2p_raw_y <= b2_raw_y;
       end else begin
-       dh_ph <= dh_ph + 4'd1;
-      end
-     end
-     if (dh_launch_now) begin
-      dh_active <= 1'b1; dh_ph <= 4'd0; dh_cx <= dh_launch_cx;
-     end
-
-     jb1_v <= 1'b0;
-     if (dh_tap_v) begin
-      if (dh_tap_ph == 4'd1) begin
-       dh_c_lg <= dh_tap_lo_r[37]; dh_c_cg <= dh_tap_lo_r[36];
-       dh_c_y  <= $signed(dh_tap_lo_r[35:24]); dh_c_ym <= $signed(dh_tap_lo_r[23:12]);
-       dh_c_i  <= $signed(dh_tap_lo_r[11:0]);  dh_c_q  <= $signed(dh_tap_hi_r);
-       dh_l_sum3 <= 14'sd0; dh_l_hi3 <= -12'sd2048; dh_l_lo3 <= 12'sd2047;
-       dh_l_bm2  <= 12'sd0; dh_l_pkn <= -12'sd2048; dh_l_pkf <= -12'sd2048;
-       dh_r_sum3 <= 14'sd0; dh_r_hi3 <= -12'sd2048; dh_r_lo3 <= 12'sd2047;
-       dh_r_bm2  <= 12'sd0; dh_r_pkn <= -12'sd2048; dh_r_pkf <= -12'sd2048;
-      end else begin
-       logic t_lg, t_cg, ok_k;
-       logic signed [11:0] t_y, t_ym, t_i, t_q, yn_k, yv_k, ik, qk;
-       logic [2:0] abs_d;
-       t_lg = dh_tap_lo_r[37]; t_cg = dh_tap_lo_r[36];
-       t_y  = $signed(dh_tap_lo_r[35:24]); t_ym = $signed(dh_tap_lo_r[23:12]);
-       t_i  = $signed(dh_tap_lo_r[11:0]);  t_q  = $signed(dh_tap_hi_r);
-       yn_k = t_lg ? t_y : dh_c_y;
-
-       case (dh_tap_ph)
-        4'd2: begin if (yn_k > dh_r_pkf) dh_r_pkf <= yn_k; end
-        4'd3: begin dh_l_sum3 <= dh_l_sum3 + 14'(yn_k); if (yn_k > dh_l_hi3) dh_l_hi3 <= yn_k; if (yn_k < dh_l_lo3) dh_l_lo3 <= yn_k; if (yn_k > dh_r_pkf) dh_r_pkf <= yn_k; end
-        4'd4: begin dh_l_sum3 <= dh_l_sum3 + 14'(yn_k); if (yn_k > dh_l_hi3) dh_l_hi3 <= yn_k; if (yn_k < dh_l_lo3) dh_l_lo3 <= yn_k; if (yn_k > dh_r_pkf) dh_r_pkf <= yn_k; end
-        4'd5: begin dh_l_sum3 <= dh_l_sum3 + 14'(yn_k); if (yn_k > dh_l_hi3) dh_l_hi3 <= yn_k; if (yn_k < dh_l_lo3) dh_l_lo3 <= yn_k; if (yn_k > dh_r_pkn) dh_r_pkn <= yn_k; end
-        4'd6: begin dh_l_bm2 <= yn_k; if (yn_k > dh_r_pkn) dh_r_pkn <= yn_k; end
-        4'd7: begin if (yn_k > dh_r_pkn) dh_r_pkn <= yn_k; end
-        4'd8: begin if (yn_k > dh_l_pkn) dh_l_pkn <= yn_k; end
-        4'd9: begin if (yn_k > dh_l_pkn) dh_l_pkn <= yn_k; dh_r_bm2 <= yn_k; end
-        4'd10: begin if (yn_k > dh_l_pkn) dh_l_pkn <= yn_k; dh_r_sum3 <= dh_r_sum3 + 14'(yn_k); if (yn_k > dh_r_hi3) dh_r_hi3 <= yn_k; if (yn_k < dh_r_lo3) dh_r_lo3 <= yn_k; end
-        4'd11: begin if (yn_k > dh_l_pkf) dh_l_pkf <= yn_k; dh_r_sum3 <= dh_r_sum3 + 14'(yn_k); if (yn_k > dh_r_hi3) dh_r_hi3 <= yn_k; if (yn_k < dh_r_lo3) dh_r_lo3 <= yn_k; end
-        4'd12: begin if (yn_k > dh_l_pkf) dh_l_pkf <= yn_k; dh_r_sum3 <= dh_r_sum3 + 14'(yn_k); if (yn_k > dh_r_hi3) dh_r_hi3 <= yn_k; if (yn_k < dh_r_lo3) dh_r_lo3 <= yn_k; end
-        default: begin // dh_tap_ph==13: pre-compute l_peak & r_peak cleanly!
-         logic signed [11:0] l_pkf_fin;
-         l_pkf_fin = (yn_k > dh_l_pkf) ? yn_k : dh_l_pkf;
-         dhb_active <= 1'b1; dhb_step <= 4'd0;
-         dhb_c_lg <= dh_c_lg; dhb_c_y <= dh_c_y;
-         dhb_l_sum3 <= dh_l_sum3; dhb_l_hi3 <= dh_l_hi3; dhb_l_lo3 <= dh_l_lo3;
-         dhb_l_bm2  <= dh_l_bm2;  dhb_l_pkn <= dh_l_pkn;
-         dhb_l_peak <= (dh_l_pkn > l_pkf_fin) ? dh_l_pkn : l_pkf_fin;
-         dhb_r_sum3 <= dh_r_sum3; dhb_r_hi3 <= dh_r_hi3; dhb_r_lo3 <= dh_r_lo3;
-         dhb_r_bm2  <= dh_r_bm2;  dhb_r_pkn <= dh_r_pkn;
-         dhb_r_peak <= (dh_r_pkn > dh_r_pkf) ? dh_r_pkn : dh_r_pkf;
-        end
-       endcase
-
-       ok_k = t_lg && t_cg;
-       yv_k = ok_k ? t_ym : dh_c_ym;
-       ik   = ok_k ? t_i  : dh_c_i;
-       qk   = ok_k ? t_q  : dh_c_q;
-       case (dh_tap_ph)
-        4'd2, 4'd13: abs_d = 3'd6;
-        4'd3, 4'd12: abs_d = 3'd5;
-        4'd4, 4'd11: abs_d = 3'd4;
-        4'd5, 4'd10: abs_d = 3'd3;
-        4'd6, 4'd9:  abs_d = 3'd2;
-        default:     abs_d = 3'd1;
-       endcase
-       jb1_v <= 1'b1; jb1_ok <= ok_k;
-       jb1_first <= (dh_tap_ph == 4'd2); jb1_last <= (dh_tap_ph == 4'd13);
-       jb1_abs_d <= abs_d;
-       jb1_dy <= abs13(13'(yv_k) - 13'(dh_c_ym));
-       jb1_di <= 13'(ik) - 13'(dh_c_i);
-       jb1_dq <= 13'(qk) - 13'(dh_c_q);
-       jb1_x <= dh_tap_cx; jb1_c_lg <= dh_c_lg; jb1_c_cg <= dh_c_cg;
-       jb1_c_i <= dh_c_i; jb1_c_q <= dh_c_q;
-       if (dh_tap_ph == 4'd2) begin
-        jb_ymin_r <= (yv_k < dh_c_ym) ? yv_k : dh_c_ym;
-        jb_ymax_r <= (yv_k > dh_c_ym) ? yv_k : dh_c_ym;
-       end else begin
-        if (yv_k < jb_ymin_r) jb_ymin_r <= yv_k;
-        if (yv_k > jb_ymax_r) jb_ymax_r <= yv_k;
-       end
+       b2p_qh <= (b2_lg && b2_cg)
+                 ? clamp13(15'($signed({b2_raw_q, 1'b0})) + 15'((b2_prod_c + 20'sd8) >>> 4))
+                 : $signed({b2_raw_q, 1'b0});
       end
      end
 
-     // -----------------------------------------------------------------------
-     // De-Halo Stage B (14 shallow 1-op steps: 0..6 left, 7..13 right) -> S5D!
-     // -----------------------------------------------------------------------
-     if (dhb_active) begin
-      case (dhb_step)
-       4'd0, 4'd7: begin
-        logic is_r;
-        logic signed [11:0] hi3, lo3, bm2, pkn, peak_v;
-        is_r   = (dhb_step == 4'd7);
-        hi3    = is_r ? dhb_r_hi3  : dhb_l_hi3;
-        lo3    = is_r ? dhb_r_lo3  : dhb_l_lo3;
-        bm2    = is_r ? dhb_r_bm2  : dhb_l_bm2;
-        pkn    = is_r ? dhb_r_pkn  : dhb_l_pkn;
-        peak_v = is_r ? dhb_r_peak : dhb_l_peak;
-        dhb_bg_r    <= 12'((is_r ? dhb_r_sum3 : dhb_l_sum3) - 14'(hi3) - 14'(lo3));
-        dhb_hi3_r   <= hi3;
-        dhb_lo3_r   <= lo3;
-        dhb_bgmax_r <= (bm2 > hi3) ? bm2 : hi3;
-        dhb_pkn_r   <= pkn;
-        dhb_peak_r  <= peak_v;
-        if (is_r) dhb_lift_prod_r <= 13'(dhb_def_c_prev) * 13'(dhb_w_eff[3:0]);
-        dhb_step <= dhb_step + 4'd1;
-       end
-       4'd1, 4'd8: begin
-        logic signed [12:0] rim, spr, opp, near_d, def_d;
-        logic signed [13:0] rim_pos, ratio_lim;
-        rim    = 13'(dhb_peak_r)  - 13'(dhb_bg_r);
-        spr    = 13'(dhb_hi3_r)   - 13'(dhb_lo3_r);
-        opp    = 13'(dhb_bgmax_r) - 13'(dhb_bg_r);
-        near_d = 13'(dhb_pkn_r)   - 13'(dhb_c_y);
-        def_d  = 13'(dhb_bg_r)    - 13'(dhb_c_y);
-        dhb_w_rim  <= clamp16((14'(rim) - 14'sd224) >>> 4);
-        dhb_w_flat <= clamp16((14'sd192 - 14'(spr)) >>> 3);
-        dhb_w_opp  <= clamp16((14'sd160 - 14'(opp)) >>> 3);
-        dhb_w_near <= clamp16((14'(near_d) - 14'sd32) >>> 3);
-        rim_pos    = (rim > 13'sd0) ? 14'(rim) : 14'sd0;
-        ratio_lim  = ((rim_pos <<< 1) + rim_pos) >>> 3;
-        dhb_w_depth <= clamp16((ratio_lim + 14'sd128 - 14'(def_d)) >>> 3);
-        if (def_d <= 13'sd0) dhb_def_c <= 9'd0;
-        else if (def_d >= $signed({4'd0, f_dhb_cap_q4})) dhb_def_c <= f_dhb_cap_q4;
-        else dhb_def_c <= def_d[8:0];
-        if (dhb_step == 4'd8) dhb_lift_l <= 9'((dhb_lift_prod_r + 13'd8) >> 4);
-        dhb_step <= dhb_step + 4'd1;
-       end
-       4'd2, 4'd9:  begin dhb_w1 <= m5_out; dhb_step <= dhb_step + 4'd1; end
-       4'd3, 4'd10: begin dhb_w2 <= m5_out; dhb_step <= dhb_step + 4'd1; end
-       4'd4, 4'd11: begin dhb_w3 <= m5_out; dhb_step <= dhb_step + 4'd1; end
-       4'd5, 4'd12: begin dhb_w4 <= m5_out; dhb_step <= dhb_step + 4'd1; end
-       4'd6: begin
-        dhb_w_eff      <= m5_out;
-        dhb_def_c_prev <= dhb_def_c;
-        dhb_step       <= 4'd7;
-       end
-       default: begin // step 13: launch feed-forward S5D (right lift + shadow coring -> S6)!
-        s5d_v      <= 1'b1;
-        s5d_step   <= 3'd0;
-        s5d_lg     <= jb5_lg;
-        s5d_cg     <= jb5_cg;
-        s5d_x      <= jb5_x;
-        s5d_cy     <= dhb_c_y;
-        s5d_i      <= jb5_i_out;
-        s5d_q      <= jb5_q;
-        s5d_lift_l <= dhb_lift_l;
-        s5d_def_r  <= dhb_def_c;
-        s5d_weff_r <= m5_out;
-        if (!(dh_tap_v && dh_tap_ph == 4'd13)) dhb_active <= 1'b0;
-        dhb_step <= 4'd0;
-       end
+     if (b2p_v) begin
+      logic signed [11:0] v_y_now;
+      logic signed [12:0] v_i_now, v_q_now;
+      v_y_now = $signed(iir_v_q[37:26]);
+      v_i_now = $signed(iir_v_q[25:13]);
+      v_q_now = $signed(iir_v_q[12:0]);
+      b3a0_v_lg <= iir_v_q[39]; b3a0_v_cg <= iir_v_q[38];
+      b3a0_v_i <= v_i_now; b3a0_v_q <= v_q_now;
+      b3a0_dy_vc <= abs13(13'(b2p_raw_y) - 13'(v_y_now));
+      b3a0_di_vc <= abs13(13'(b2p_ih >>> 1) - 13'(v_i_now >>> 1));
+      b3a0_dq_vc <= abs13(13'(b2p_qh >>> 1) - 13'(v_q_now >>> 1));
+     end
+
+     if (b3a0_v) begin
+      logic [12:0] dc_vc, tc_eff_v;
+      dc_vc    = {1'b0, b3a0_di_vc} + {1'b0, b3a0_dq_vc};
+      tc_eff_v = (b2p_raw_y < 12'sd640) ? (f_iir_tc_c + {1'b0, f_iir_tc_c[12:1]}) : f_iir_tc_c;
+      b3a1_last <= b2p_last; b3a1_lg <= b2p_lg; b3a1_cg <= b2p_cg;
+      b3a1_raw_y <= b2p_raw_y;
+      b3a1_ih <= b2p_ih; b3a1_qh <= b2p_qh;
+      b3a1_v_i <= b3a0_v_i; b3a1_v_q <= b3a0_v_q;
+      b3a1_ok_vc <= b2p_lg && b2p_cg && !f_bwd_first && b3a0_v_lg && b3a0_v_cg &&
+                    (b3a0_dy_vc <= f_iir_ty_c) && (dc_vc <= tc_eff_v);
+      b3a1_dc_in_r   <= 14'(b2p_ih) - 14'(b3a0_v_i);
+      b3a1_dq_hold_r <= 14'(b2p_qh) - 14'(b3a0_v_q);
+     end else if (b3a1_v && !b3a1_ph) begin
+      b3a1_dc_in_r <= b3a1_dq_hold_r;
+     end
+
+     if (b3a1_v) b3_prod_c <= b3a1_dc_in_r * $signed({1'b0, f_iir_av_c});
+
+     if (b3m_v) begin
+      if (!b3m_ph) begin
+       b3b_last <= b3a1_last; b3b_lg <= b3a1_lg; b3b_cg <= b3a1_cg;
+       b3b_raw_y <= b3a1_raw_y;
+       b3b_iv_n <= b3a1_ok_vc ? clamp13(15'(b3a1_v_i) + 15'((b3_prod_c + 20'sd8) >>> 4)) : b3a1_ih;
+      end else begin
+       b3b_qv_n <= b3a1_ok_vc ? clamp13(15'(b3a1_v_q) + 15'((b3_prod_c + 20'sd8) >>> 4)) : b3a1_qh;
+      end
+     end
+    end
+
+    S_PREFILL: begin
+     if (prefill_cnt == 4'd5) begin
+      lg_sr_t <= {top_yh_rd[2:0], top_yh_rd[0], top_yh_rd[0]};
+      lg_sr_m <= {mid_yh_rd[2:0], mid_yh_rd[0], mid_yh_rd[0]};
+      lg_sr_b <= {bot_yh_rd[2:0], bot_yh_rd[0], bot_yh_rd[0]};
+     end
+     if (prefill_cnt >= 4'd1 && prefill_cnt <= 4'd7) begin
+      s7_mb_r <= $signed({5'd0, (prefill_cnt == 4'd1) ? f_luma_gain : f_chroma_gain});
+      case (prefill_cnt)
+       4'd1: s7_ma_r <= f_setup ? 14'sd2823  : 14'sd2611;
+       4'd2: s7_ma_r <= f_setup ? 14'sd2700  : 14'sd2497;
+       4'd3: s7_ma_r <= f_setup ? 14'sd1753  : 14'sd1621;
+       4'd4: s7_ma_r <= f_setup ? -14'sd769  : -14'sd712;
+       4'd5: s7_ma_r <= f_setup ? -14'sd1826 : -14'sd1689;
+       4'd6: s7_ma_r <= f_setup ? -14'sd3119 : -14'sd2885;
+       default: s7_ma_r <= f_setup ? 14'sd4802 : 14'sd4442;
       endcase
      end
+    end
 
-     // -----------------------------------------------------------------------
-     // Feed-forward S5D (5 shallow 1-op cycles): right lift -> y_dh -> shadow coring -> S6!
-     // -----------------------------------------------------------------------
-     if (s5d_v) begin
-      case (s5d_step)
-       3'd0: begin // PURE FF -> DSP -> FF for right lift!
-        dhb_lift_prod_r <= 13'(s5d_def_r) * 13'(s5d_weff_r[3:0]);
-        s5d_step <= 3'd1;
-       end
-       3'd1: begin // y_dh_fin + cm_v
-        logic [8:0] lift_r, lift_max;
-        lift_r   = 9'((dhb_lift_prod_r + 13'd8) >> 4);
-        lift_max = (s5d_lift_l > lift_r) ? s5d_lift_l : lift_r;
-        s5d_y_dh <= (f_dh_mode != 2'd0 && s5d_lg)
-                    ? clamp12(14'(s5d_cy) + 14'({5'd0, lift_max}))
-                    : s5d_cy;
-        s5d_cm   <= {1'b0, abs13(13'(s5d_i))} + {1'b0, abs13(13'(s5d_q))};
-        s5d_step <= 3'd2;
-       end
-       3'd2: begin // ud4, cs4
-        s5d_ud4  <= clamp16((14'sd224 - 14'(s5d_y_dh)) >>> 3);
-        s5d_cs4  <= clamp16((14'sd56 - 14'($signed({1'b0, s5d_cm}))) >>> 1);
-        s5d_step <= 3'd3;
-       end
-       3'd3: begin // uc4 -> keep5
-        logic [4:0] uc4, att4;
-        if (f_c_mode >= 2'd2 && s5d_lg && s5d_cg && s5d_y_dh < 12'sd224 && s5d_cm < 13'd56) begin
-         uc4  = 5'((10'(s5d_ud4) * 10'(s5d_cs4) + 10'd8) >> 4);
-         att4 = (f_c_mode == 2'd3) ? ((uc4 >> 1) + (uc4 >> 3)) : (uc4 >> 1);
-         s5d_keep5 <= 5'd16 - att4;
-        end else begin
-         s5d_keep5 <= 5'd16;
-        end
-        s5d_step <= 3'd4;
-       end
-       default: begin // step 4: core_dark_ch -> launch S6!
-        s6_v    <= 1'b1;
-        s6_step <= 3'd0;
-        s6_x    <= s5d_x;
-        s6_lg   <= s5d_lg;
-        s6_cg   <= s5d_cg;
-        s6_y    <= s5d_y_dh;
-        s6_i    <= core_dark_ch(s5d_i, s5d_keep5);
-        s6_q    <= core_dark_ch(s5d_q, s5d_keep5);
-        s5d_v   <= 1'b0;
-        s5d_step <= 3'd0;
-       end
-      endcase
+    S_RUN: begin
+     if (run_ph == 4'd2) begin
+      s2_pix_x    <= run_x;
+      s2_pix_lg   <= mid_rd_word[37];
+      s2_pix_cg   <= mid_rd_word[36];
+      s2_pix_cy   <= $signed(mid_rd_word[35:24]);
+      s2_pix_ci   <= $signed(mid_rd_word[23:12]);
+      s2_pix_cq   <= $signed(mid_rd_word[11:0]);
+      s2_pix_wh_c <= wh_mid[2];
      end
-
-     // -----------------------------------------------------------------------
-     // 1-Lane JB-Chroma Pipeline: JB1 -> JB2 -> JB3 -> JB4 -> JB5 (registered DSPs!)
-     // -----------------------------------------------------------------------
-     jb2_v <= jb1_v; jb2_first <= jb1_first; jb2_last <= jb1_last;
-     jb2_x <= jb1_x; jb2_c_lg <= jb1_c_lg; jb2_c_cg <= jb1_c_cg;
-     jb2_c_i <= jb1_c_i; jb2_c_q <= jb1_c_q;
-     jb2_di <= jb1_di; jb2_dq <= jb1_dq;
-     if (jb1_v) begin
-      logic [3:0] g_idx;
-      logic [4:0] g_val, w_sp;
-      g_idx = (jb1_dy[11:3] >= 9'd15) ? 4'd15 : jb1_dy[6:3];
-      g_val = jb_gauss_lut(g_idx);
-      case (jb1_abs_d)
-       3'd6, 3'd5: w_sp = g_val + (g_val >> 1);
-       3'd4, 3'd3: w_sp = g_val + (g_val >> 2);
-       default:    w_sp = g_val;
-      endcase
-      jb2_w <= jb1_ok ? w_sp : 5'd0;
-      if (jb1_last) begin
-       // Pipelined g_rng -> multiply by f_jb_str_m on jb2_last (1 op per cycle!)
-       jb_g_rng_r <= clamp16((14'(jb_ymax_r) - 14'(jb_ymin_r) - 14'sd36) >>> 2);
-      end
+     if (run_ph == 4'd11 && run_x < 10'd796) begin
+      lg_nxt_t <= top_yh_rd[run_nx_cl[1:0]];
+      lg_nxt_m <= mid_yh_rd[run_nx_cl[1:0]];
+      lg_nxt_b <= bot_yh_rd[run_nx_cl[1:0]];
      end
+     s1_ph <= run_ph;
+     s1_wh <= tap_lg_s0 ? tap_wh_s0 : wh_mid[2];
+    end
 
-     jb3_v <= jb2_v; jb3_first <= jb2_first; jb3_last <= jb2_last;
-     jb3_x <= jb2_x; jb3_c_lg <= jb2_c_lg; jb3_c_cg <= jb2_c_cg;
-     jb3_c_i <= jb2_c_i; jb3_c_q <= jb2_c_q;
-     if (jb2_v) begin
-      jb_ws_r <= jb_ws_next;
-      jb3_pi  <= 19'(jb2_di) * $signed({14'd0, jb2_w});
-      jb3_pq  <= 19'(jb2_dq) * $signed({14'd0, jb2_w});
-      if (jb2_last) jb_bl_hold <= 5'((10'(jb_g_rng_r) * 10'(f_jb_str_m) + 10'd8) >> 4);
+    default: ;
+   endcase
+
+   // Unified 3x5 B5 y_hi + luma_good window shifter
+   if ((emit_state == S_PREFILL && prefill_cnt >= 4'd6 && prefill_cnt <= 4'd10) ||
+       (emit_state == S_RUN && run_ph == 4'd13 && run_x < 10'd796)) begin
+    for (int k = 0; k < 4; k++) begin
+     wh_top[k] <= wh_top[k + 1];
+     wh_mid[k] <= wh_mid[k + 1];
+     wh_bot[k] <= wh_bot[k + 1];
+    end
+    wh_top[4] <= top_yh_rd;
+    wh_mid[4] <= mid_yh_rd;
+    wh_bot[4] <= bot_yh_rd;
+    if (emit_state == S_RUN) begin
+     lg_sr_t <= {lg_nxt_t, lg_sr_t[4:1]};
+     lg_sr_m <= {lg_nxt_m, lg_sr_m[4:1]};
+     lg_sr_b <= {lg_nxt_b, lg_sr_b[4:1]};
+    end
+   end
+
+   // S1 -> S2: PURE FF -> DSP -> FF
+   s2_ph <= s1_ph;
+   if (s1_v) s2_py <= s1_wh * s1_wh;
+
+   // Unconditional hard DSP pipelines (AX/AY -> OUTPUT_REG inside Agilex 5 DSPs!)
+   b5_mul_a_d <= b5_mul_a;
+   b5_mul_b_d <= b5_mul_b;
+   b5_mul_p   <= b5_mul_a_d * b5_mul_b_d;
+   cfl_p      <= cfl_m_a    * cfl_m_b;
+   begin
+    logic signed [15:0] cov_sh_in, cov_sh;
+    logic signed [11:0] cov_norm_in;
+    cov_sh_in = (cfl_st == 4'd5) ? cfl_covi_s : cfl_covq_s;
+    cov_sh    = cov_sh_in >>> cfl_dsh_r;
+    if (cov_sh > 16'sd1023)       cov_norm_in = 12'sd1023;
+    else if (cov_sh < -16'sd1024) cov_norm_in = -12'sd1024;
+    else                          cov_norm_in = cov_sh[11:0];
+    cfl_norm_a_r <= cov_norm_in;
+   end
+   cfl_inv_dd <= cfl_inv_d;
+   cfl_norm_p <= cfl_norm_a_r * $signed({1'b0, cfl_inv_dd});
+   cfl_gp_a_r <= cfl_a_sel;
+   cfl_gp_b_r <= cfl_g6;
+   cfl_gp_p   <= cfl_gp_w;
+   cfl_bl_a_r <= 13'(cfl_yhi_s);
+   cfl_bl_b_r <= 10'(cfl_gp_p >>> 6);
+   cfl_bl_p   <= cfl_bl_a_r * cfl_bl_b_r;
+
+   // S2 -> S4: 14-phase serial accumulate for Zero-Mean B5 3x5 y_hi energy
+   if (s2_v) begin
+    if (s2_ph == 4'd0) begin
+     b5_acc_s2 <= {3'd0, s2_py[19:0]};
+    end else if (s2_ph != 4'd13) begin
+     b5_acc_s2 <= b5_acc_s2 + {3'd0, s2_py[19:0]};
+     if (s2_ph == 4'd10) begin
+      b5_mul_a <= 15'(s2_pix_wh_c);
+      b5_mul_b <= 12'(s2_pix_wh_c);
+     end else if (s2_ph == 4'd11) begin
+      logic signed [12:0] yl_c;
+      logic [11:0] yl_pos;
+      yl_c     = 13'(s2_pix_cy) - 13'(s2_pix_wh_c);
+      yl_pos   = (yl_c > 13'sd0) ? ((yl_c > 13'sd2047) ? 12'd2047 : yl_c[11:0]) : 12'd0;
+      b5_mul_a <= {10'd0, f_b5_slope} + 15'd1;
+      b5_mul_b <= $signed(yl_pos);
      end
+    end else begin
+     b5_tot_s2  <= b5_acc_s2 + {3'd0, s2_py[19:0]} + {3'd0, b5_mul_p[19:0]};
+     s4_x       <= s2_pix_x;
+     s4_lg      <= s2_pix_lg; s4_cg <= s2_pix_cg;
+     s4_cy      <= s2_pix_cy; s4_ci <= s2_pix_ci; s4_cq <= s2_pix_cq;
+     s4_b5_yh_c <= s2_pix_wh_c;
+    end
+   end
 
-     if (jb3_v) begin
-      logic signed [21:0] ni_n, nq_n;
-      ni_n = (jb3_first ? 22'sd0 : jb_ni_r) + 22'(jb3_pi);
-      nq_n = (jb3_first ? 22'sd0 : jb_nq_r) + 22'(jb3_pq);
-      jb_ni_r <= ni_n; jb_nq_r <= nq_n;
-      if (jb3_last) begin
-       jb5_v <= 1'b1; jb5_step <= 3'd0;
-       jb5_x <= jb3_x; jb5_lg <= jb3_c_lg; jb5_cg <= jb3_c_cg;
-       jb5_en <= (f_cti_mode != 2'd0 && jb3_c_lg && jb3_c_cg);
-       jb5_i <= jb3_c_i; jb5_q <= jb3_c_q;
-       jb5_ni <= ni_n; jb5_nq <= nq_n;
-       jb5_norm_a_r <= ni_n; // pre-load I norm input!
-       jb5_inv <= jb_inv_r; jb5_bl <= jb_bl_hold;
-      end
+   // CfL Matched-LPF 7-tap writer (1 cycle delayed via s4w_v so dh_mem_lo write port never collides!)
+   if (cfl_lp_v) begin
+    logic signed [17:0] cfl_sum, c7_term, d8_term;
+    c7_term = (18'(cfl_lp_c) <<< 3) - 18'(cfl_lp_c);
+    d8_term = (18'(cfl_lp_d) <<< 3) + 18'sd128;
+    cfl_sum = 18'(cfl_lp_ab) + c7_term + d8_term;
+    cfl_ylp_wa <= cfl_lp_wa;
+    cfl_ylp_wd <= clamp9s(14'(cfl_sum >>> 8));
+   end
+   if (cfl_lp_flush != 2'd0 || (s4w_v && s4w_x >= 10'd3)) begin
+    logic fl_en;
+    logic signed [11:0] fy0, fy1, fy2, fy3, fy4, fy5, fy6;
+    logic signed [12:0] sa, sb;
+    fl_en = (cfl_lp_flush != 2'd0);
+    fy0 = fl_en ? cfl_ysr[1] : cfl_ysr[0];
+    fy1 = fl_en ? cfl_ysr[2] : cfl_ysr[1];
+    fy2 = fl_en ? cfl_ysr[3] : cfl_ysr[2];
+    fy3 = fl_en ? cfl_ysr[4] : cfl_ysr[3];
+    fy4 = fl_en ? cfl_ysr[5] : cfl_ysr[4];
+    fy5 = fl_en ? cfl_ysr[6] : cfl_ysr[5];
+    fy6 = cfl_ysr[6];
+    sa = 13'(fy0) + 13'(fy6);
+    sb = 13'(fy1) + 13'(fy5);
+    cfl_lp_ab <= 16'(sa) + (16'(sb) <<< 2);
+    cfl_lp_c  <= 13'(fy2) + 13'(fy4);
+    cfl_lp_d  <= fy3;
+    cfl_lp_wa <= fl_en ? cfl_lp_fwa : 5'(s4w_x - 10'd3);
+    if (fl_en) begin
+     cfl_ysr[0] <= fy0; cfl_ysr[1] <= fy1; cfl_ysr[2] <= fy2; cfl_ysr[3] <= fy3;
+     cfl_ysr[4] <= fy4; cfl_ysr[5] <= fy5; cfl_ysr[6] <= fy6;
+     cfl_lp_fwa <= cfl_lp_fwa + 5'd1;
+    end
+   end
+
+   // Stage S4/S5: B5 f^2-Subband Wiener (steps 0..12, then s4p_v -> s4w_v!)
+   if (s4_v) begin
+    case (s4_step)
+     4'd0: begin
+      logic [27:0] s2_x17;
+      logic [11:0] es_raw;
+      s2_x17    = ({5'd0, b5_tot_s2} << 4) + {5'd0, b5_tot_s2} + 28'd128;
+      b5_vloc_r <= s2_x17[26:8];
+      es_raw    = 12'd256 + b5_mul_p[16:5];
+      b5_es_r   <= f_b5_en ? ((es_raw > 12'd768) ? 10'd768 : es_raw[9:0]) : 10'd256;
      end
-
-     // JB5: 6-step serial norm + blend (ALL DSP inputs & outputs registered -> FF->DSP->FF!)
-     if (jb5_v) begin
-      jb5_norm_p <= 36'(jb5_norm_a_r) * $signed({23'd0, jb5_inv});
-      jb5_bl_p   <= 19'(jb5_bl_a_r)   * $signed({14'd0, jb5_bl});
-      case (jb5_step)
-       3'd0: begin jb5_norm_a_r <= jb5_nq; jb5_step <= 3'd1; end // norm_p <= ni*inv
-       3'd1: begin // norm_p <= nq*inv; jb5_di ready from step 0 norm_p!
-        jb5_di <= 13'((jb5_norm_p + 36'sd32768) >>> 16);
-        jb5_bl_a_r <= 13'((jb5_norm_p + 36'sd32768) >>> 16);
-        jb5_step <= 3'd2;
-       end
-       3'd2: begin // bl_p <= di*bl; jb5_dq ready from step 1 norm_p!
-        jb5_dq <= 13'((jb5_norm_p + 36'sd32768) >>> 16);
-        jb5_bl_a_r <= 13'((jb5_norm_p + 36'sd32768) >>> 16);
-        jb5_step <= 3'd3;
-       end
-       3'd3: begin // bl_p <= dq*bl; finalize I from step 2 bl_p!
-        jb5_i_out <= (jb5_en && jb5_bl != 5'd0)
-                     ? clamp12(14'(jb5_i) + 14'((jb5_bl_p + 19'sd8) >>> 4))
-                     : jb5_i;
-        jb5_step <= 3'd4;
-       end
-       default: begin // step 4: finalize Q from step 3 bl_p!
-        jb5_q <= (jb5_en && jb5_bl != 5'd0)
-                 ? clamp12(14'(jb5_q) + 14'((jb5_bl_p + 19'sd8) >>> 4))
-                 : jb5_q;
-        jb5_v <= 1'b0; jb5_step <= 3'd0;
-       end
-      endcase
+     4'd1: begin
+      b5_mul_a <= $signed({1'b0, f_b5_n2_base});
+      b5_mul_b <= $signed({2'd0, b5_es_r});
+      if      (b5_vloc_r[18]) b5_vsh_r <= 4'd9;
+      else if (b5_vloc_r[17]) b5_vsh_r <= 4'd8;
+      else if (b5_vloc_r[16]) b5_vsh_r <= 4'd7;
+      else if (b5_vloc_r[15]) b5_vsh_r <= 4'd6;
+      else if (b5_vloc_r[14]) b5_vsh_r <= 4'd5;
+      else if (b5_vloc_r[13]) b5_vsh_r <= 4'd4;
+      else if (b5_vloc_r[12]) b5_vsh_r <= 4'd3;
+      else if (b5_vloc_r[11]) b5_vsh_r <= 4'd2;
+      else if (b5_vloc_r[10]) b5_vsh_r <= 4'd1;
+      else                    b5_vsh_r <= 4'd0;
      end
-
-     // -----------------------------------------------------------------------
-     // S6 -> S7M -> S7 -> S7B -> s7_skid (PURE FF->DSP->FF + split add/dither!)
-     // -----------------------------------------------------------------------
-     s7m_v <= s6_v; s7m_step <= s6_step; s7m_x <= s6_x; s7m_lg <= s6_lg; s7m_cg <= s6_cg;
-     if (s6_v) begin
-      if (OUTPUT_YCBCR10) begin
-       // C4: 5-step direct AGC-normalized Y10/Cr10/Cb10 (skips G row & 240 MHz Bayer dither!)
-       case (s6_step)
-        3'd0: begin s7_ma_r <= 14'(s6_y); s7_mb_r <= cal_cy;  end
-        3'd1: begin s7_ma_r <= 14'(s6_i); s7_mb_r <= cal_cir; end
-        3'd2: begin s7_ma_r <= 14'(s6_q); s7_mb_r <= cal_cqr; end
-        3'd3: begin s7_ma_r <= 14'(s6_i); s7_mb_r <= cal_cib; end
-        default: begin s7_ma_r <= 14'(s6_q); s7_mb_r <= cal_cqb; end
-       endcase
-       if (s6_step == 3'd4) begin s6_v <= 1'b0; s6_step <= 3'd0; end
-       else s6_step <= s6_step + 3'd1;
+     4'd2: b5_vnorm9_r <= b5_sh_out[9:1]; // Shared 19-bit shifter!
+     4'd4: begin
+      logic [18:0] n2_now;
+      n2_now        = {3'd0, b5_mul_p[23:8]};
+      b5_diff_vn_r  <= (b5_vloc_r > n2_now) ? (b5_vloc_r - n2_now) : 19'd0;
+      b5_high_snr_r <= (b5_vloc_r >= {n2_now[15:0], 3'd0});
+     end
+     4'd5: b5_diff_sh_r <= b5_sh_out[9:0]; // Exact same shared 19-bit shifter!
+     4'd6: begin
+      b5_mul_a <= $signed({5'd0, b5_diff_sh_r});
+      b5_mul_b <= $signed({2'd0, recip_q_d}); // M20K hard output register!
+     end
+     4'd9: begin
+      logic [8:0] gq8_now;
+      if (b5_vloc_r < 19'd2 || b5_diff_vn_r == 19'd0)            gq8_now = 9'd0;
+      else if (b5_high_snr_r || b5_mul_p[19:8] >= 12'd256)       gq8_now = 9'd256;
+      else                                                       gq8_now = b5_mul_p[16:8];
+      b5_mul_a <= 15'(s4_b5_yh_c);
+      b5_mul_b <= $signed({3'd0, gq8_now});
+     end
+     4'd10: s4_yl_r <= 13'(s4_cy) - 13'(s4_b5_yh_c);
+     4'd12: begin
+      logic signed [11:0] y_use;
+      logic signed [13:0] b5_yh_cl;
+      b5_yh_cl = 14'((b5_mul_p + 27'sd128) >>> 8);
+      y_use    = (f_y_mode != 2'd0 && s4_lg) ? clamp12(14'(s4_yl_r) + b5_yh_cl) : s4_cy;
+      if (s4_x == 10'd0) begin
+       p4_y4 <= y_use; p4_y3 <= y_use; p4_y2 <= y_use; p4_y1 <= y_use;
+       for (int k = 0; k < 7; k++) cfl_ysr[k] <= y_use;
       end else begin
-       case (s6_step)
-        3'd0: begin s7_ma_r <= 14'(s6_y); s7_mb_r <= cal_cy;  end
-        3'd1: begin s7_ma_r <= 14'(s6_i); s7_mb_r <= cal_cir; end
-        3'd2: begin s7_ma_r <= 14'(s6_q); s7_mb_r <= cal_cqr; end
-        3'd3: begin s7_ma_r <= 14'(s6_i); s7_mb_r <= cal_cig; end
-        3'd4: begin s7_ma_r <= 14'(s6_q); s7_mb_r <= cal_cqg; end
-        3'd5: begin s7_ma_r <= 14'(s6_i); s7_mb_r <= cal_cib; end
-        default: begin s7_ma_r <= 14'(s6_q); s7_mb_r <= cal_cqb; end
-       endcase
-       if (s6_step == 3'd6) begin s6_v <= 1'b0; s6_step <= 3'd0; end
-       else s6_step <= s6_step + 3'd1;
+       p4_y4 <= p4_y3; p4_y3 <= p4_y2; p4_y2 <= p4_y1; p4_y1 <= y_use;
+       for (int k = 0; k < 6; k++) cfl_ysr[k] <= cfl_ysr[k + 1];
+       cfl_ysr[6] <= y_use;
       end
      end
+     default: ;
+    endcase
+   end
+   if (s4p_v) begin
+    logic signed [11:0] hi01, hi23, lo01, lo23;
+    p4_plat_r  <= 12'((14'(p4_y4) + 14'(p4_y3) + 14'(p4_y2) + 14'(p4_y1) + 14'sd2) >>> 2);
+    hi01 = (p4_y4 > p4_y3) ? p4_y4 : p4_y3; hi23 = (p4_y2 > p4_y1) ? p4_y2 : p4_y1;
+    lo01 = (p4_y4 < p4_y3) ? p4_y4 : p4_y3; lo23 = (p4_y2 < p4_y1) ? p4_y2 : p4_y1;
+    p4_hi_r    <= (hi01 > hi23) ? hi01 : hi23;
+    p4_lo_r    <= (lo01 < lo23) ? lo01 : lo23;
+    dh_mem_wa  <= s4_x[4:0];
+    dh_mem_wlo <= {s4_lg, s4_cg, p4_y1, s4_ci};
+    s4w_cq     <= s4_cq;
+    s4w_x      <= s4_x;
+   end
+   if (s4w_v) begin
+    logic signed [12:0] spr13;
+    logic [7:0] spr8;
+    spr13 = 13'(p4_hi_r) - 13'(p4_lo_r);
+    spr8  = (spr13 > 13'sd255) ? 8'd255 : (spr13 < 13'sd0 ? 8'd0 : spr13[7:0]);
+    dh_mem_whi <= {s4w_cq, p4_plat_r, spr8};
+    if (s4w_x == 10'd799) begin
+     dh_tail_cx <= 10'd791;
+     cfl_lp_fwa <= 5'd29;
+    end
+   end
 
-     // Dedicated unconditional (pipe_en_f-only) DSP input & output registers -> packs 100% inside hard Agilex 5 DSP!
-     s7_ma_d   <= s7_ma_r;
-     s7_mb_d   <= s7_mb_r;
-     s7m2_v    <= s7m_v; s7m2_step <= s7m_step; s7m2_x <= s7m_x; s7m2_lg <= s7m_lg; s7m2_cg <= s7m_cg;
-     s7_prod_r <= s7_ma_d * s7_mb_d;
-     s7_v      <= s7m2_v; s7_step <= s7m2_step; s7_x <= s7m2_x; s7_lg <= s7m2_lg; s7_cg <= s7m2_cg;
+   if (dh_launch_tail) dh_tail_cx <= dh_tail_cx + 10'd1;
+   if (dh_launch_now)  dh_cx <= dh_launch_cx;
 
-     // Stage S7A: accumulate 28-bit sum ONLY (<= 1.8 ns!)
-     s7b_v <= 1'b0;
-     if (s7_v) begin
-      logic signed [26:0] s7p_s;
-      s7p_s = $signed(s7_prod_r[26:0]);
-      if (OUTPUT_YCBCR10) begin
-       case (s7_step)
-        3'd0: begin s7b_v <= 1'b1; s7b_ch <= 2'd0; s7b_sum <= 28'(s7p_s); s7b_x <= s7_x; s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
-        3'd1: s7_acc <= s7p_s;
-        3'd2: begin s7b_v <= 1'b1; s7b_ch <= 2'd1; s7b_sum <= 28'(s7_acc) + 28'(s7p_s); s7b_x <= s7_x; s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
-        3'd3: s7_acc <= s7p_s;
-        default: begin s7b_v <= 1'b1; s7b_ch <= 2'd2; s7b_sum <= 28'(s7_acc) + 28'(s7p_s); s7b_x <= s7_x; s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
-       endcase
+   dh_tap_lo_r  <= dh_rd_lo_q;
+   dh_tap_hi_r  <= dh_rd_hi_q;
+   dh_tap_ylp_r <= cfl_ylp_q;
+
+   if (dh_tap_v) begin
+    if (dh_tap_ph == 4'd0) begin
+     logic signed [11:0] cy0, ci0, cq0;
+     cy0 = $signed(dh_tap_lo_r[23:12]);
+     ci0 = $signed(dh_tap_lo_r[11:0]);
+     cq0 = $signed(dh_tap_hi_r[31:20]);
+     dh_c_lg <= dh_tap_lo_r[25]; dh_c_cg <= dh_tap_lo_r[24];
+     dh_c_y  <= cy0; dh_c_i <= ci0; dh_c_q <= cq0;
+     cfl_y0_r    <= dh_tap_ylp_r;
+     cfl_i0_r    <= $signed(ci0[11:3]);
+     cfl_q0_r    <= $signed(cq0[11:3]);
+     cfl_yhi_c_r <= clamp12(14'(cy0) - 14'($signed({dh_tap_ylp_r, 3'b000})));
+     cfl_imin_r  <= ci0; cfl_imax_r  <= ci0;
+     cfl_qmin_r  <= cq0; cfl_qmax_r  <= cq0;
+    end else begin
+     logic t_lg, t_cg, ok_k;
+     logic signed [11:0] t_y, t_i, t_q, t_p4, yn_k, ik, qk, p4_k;
+     logic [7:0] t_s4, s4_k;
+     t_lg = dh_tap_lo_r[25]; t_cg = dh_tap_lo_r[24];
+     t_y  = $signed(dh_tap_lo_r[23:12]); t_i = $signed(dh_tap_lo_r[11:0]);
+     t_q  = $signed(dh_tap_hi_r[31:20]); t_p4 = $signed(dh_tap_hi_r[19:8]); t_s4 = dh_tap_hi_r[7:0];
+     yn_k = t_lg ? t_y  : dh_c_y;
+     p4_k = t_lg ? t_p4 : dh_c_y;
+     s4_k = t_lg ? t_s4 : 8'd255;
+
+     case (dh_tap_ph)
+      4'd2: begin c3_c2_pl <= p4_k; c3_c2_sl <= s4_k; end
+      4'd3: begin c3_ym4   <= yn_k; c3_c1_pl <= p4_k; c3_c1_sl <= s4_k; end
+      4'd6: begin c3_ym1   <= yn_k; end
+      4'd7: begin c3_yp1   <= yn_k; end
+      4'd10: begin c3_yp4  <= yn_k; end
+      4'd12: begin c3_c2_pr <= p4_k; c3_c2_sr <= s4_k; end
+      4'd13: begin
+       dhb_c_lg   <= dh_c_lg; dhb_c_cg <= dh_c_cg;
+       dhb_c_y    <= dh_c_y;  dhb_c_i  <= dh_c_i;  dhb_c_q <= dh_c_q;
+       dhb_c1_pr  <= p4_k;     dhb_c1_sr <= s4_k;
+       dhb_c2_pl  <= c3_c2_pl; dhb_c2_sl <= c3_c2_sl;
+      end
+      default: ;
+     endcase
+
+     if (dh_tap_ph <= 4'd12) begin
+      logic signed [8:0] ylp_k;
+      ok_k  = t_lg && t_cg;
+      ik    = ok_k ? t_i : dh_c_i;
+      qk    = ok_k ? t_q : dh_c_q;
+      ylp_k = ok_k ? dh_tap_ylp_r : cfl_y0_r;
+      cfl1_first <= (dh_tap_ph == 4'd1);
+      cfl1_last  <= (dh_tap_ph == 4'd12);
+      cfl1_dy    <= clamp9s(14'(ylp_k) - 14'(cfl_y0_r));
+      cfl1_di    <= clamp9s(14'($signed(ik[11:3])) - 14'(cfl_i0_r));
+      cfl1_dq    <= clamp9s(14'($signed(qk[11:3])) - 14'(cfl_q0_r));
+      if (ik < cfl_imin_r) cfl_imin_r <= ik;
+      if (ik > cfl_imax_r) cfl_imax_r <= ik;
+      if (qk < cfl_qmin_r) cfl_qmin_r <= qk;
+      if (qk > cfl_qmax_r) cfl_qmax_r <= qk;
+     end
+    end
+   end
+
+   // C3v2 Stage B (steps 0..12; step 7/8 split cleanly across idle cycle!)
+   if (dhb_active) begin
+    dhb_lift_prod_r <= dhb_lift_prod_w;
+    case (dhb_step)
+     4'd0: begin
+      logic signed [12:0] gd, sr, sl, dl_m, dr_m;
+      gd = 13'(c3_yp1) - 13'(c3_ym1);
+      sr = 13'(c3_yp4) - 13'(c3_yp1);
+      sl = 13'(c3_ym1) - 13'(c3_ym4);
+      dl_m = 13'(dhb_c_y) - 13'(c3_ym1);
+      dr_m = 13'(c3_yp1) - 13'(dhb_c_y);
+      dhb_is_mono_r <= (dl_m[12] == dr_m[12]) && (dl_m != 13'sd0) && (dr_m != 13'sd0);
+      dhb_ghere_r <= abs13(gd) >> 1;
+      dhb_step_r  <= sr; dhb_astep_r <= abs13(sr);
+      dhb_step_l  <= sl; dhb_astep_l <= abs13(sl);
+     end
+     4'd1, 4'd3: begin
+      logic is_c2;
+      logic signed [12:0] ps, ov;
+      is_c2 = (dhb_step == 4'd3);
+      ps = is_c2 ? (13'(c3_c2_pr) - 13'(dhb_c2_pl)) : (13'(dhb_c1_pr) - 13'(c3_c1_pl));
+      ov = is_c2 ? (13'(dhb_c_y)  - 13'(c3_c2_pr))  : (13'(dhb_c_y)   - 13'(c3_c1_pl));
+      dhb_pstep_r <= ps; dhb_ap_r  <= abs13(ps);
+      dhb_ov_r    <= ov; dhb_aov_r <= abs13(ov);
+     end
+     4'd2, 4'd4: begin
+      logic is_c2, same_s, halo_dir, ok_c;
+      logic signed [12:0] st_cur;
+      logic [11:0] ast_cur, lim, m_a;
+      logic [7:0]  sl_cur, sr_cur;
+      is_c2   = (dhb_step == 4'd4);
+      if (is_c2) dhb_c1_mag_r <= 9'((dhb_lift_prod_r + 14'd8) >> 4);
+      st_cur  = is_c2 ? dhb_step_l  : dhb_step_r;
+      ast_cur = is_c2 ? dhb_astep_l : dhb_astep_r;
+      sl_cur  = is_c2 ? dhb_c2_sl   : c3_c1_sl;
+      sr_cur  = is_c2 ? c3_c2_sr    : dhb_c1_sr;
+      same_s  = (dhb_pstep_r[12] == st_cur[12]) && (dhb_pstep_r != 13'sd0);
+      halo_dir = is_c2
+                 ? ((dhb_pstep_r > 13'sd0 && dhb_ov_r > 13'sd6) || (dhb_pstep_r < 13'sd0 && dhb_ov_r < -13'sd6))
+                 : ((dhb_pstep_r < 13'sd0 && dhb_ov_r > 13'sd6) || (dhb_pstep_r > 13'sd0 && dhb_ov_r < -13'sd6));
+      ok_c    = (ast_cur > 12'd192) && same_s &&
+                ({dhb_ap_r, 3'd0} > ({ast_cur, 2'd0} + {2'd0, ast_cur})) &&
+                ({4'd0, sl_cur, 2'd0} < {2'd0, dhb_ap_r}) &&
+                ({4'd0, sr_cur, 2'd0} < {2'd0, dhb_ap_r}) && halo_dir;
+      lim = 12'((({3'd0, dhb_ap_r} << 3) - {3'd0, dhb_ap_r}) >> 4);
+      m_a = (dhb_aov_r < lim) ? dhb_aov_r : lim;
+      dhb_mag_in_r <= !ok_c ? 9'd0 : ((m_a > {3'd0, f_dhb_cap_q4}) ? f_dhb_cap_q4 : m_a[8:0]);
+      if (!is_c2) begin
+       dhb_ap1_r  <= dhb_ap_r;
+       dhb_sgn1_r <= dhb_ov_r[12];
       end else begin
-       case (s7_step)
-        3'd0: s7_y_term <= s7p_s;
-        3'd1: s7_acc    <= s7_y_term + s7p_s;
-        3'd2: begin s7b_v <= 1'b1; s7b_ch <= 2'd0; s7b_sum <= 28'(s7_acc) + 28'(s7p_s); s7b_x <= s7_x; s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
-        3'd3: s7_acc    <= s7_y_term + s7p_s;
-        3'd4: begin s7b_v <= 1'b1; s7b_ch <= 2'd1; s7b_sum <= 28'(s7_acc) + 28'(s7p_s); s7b_x <= s7_x; s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
-        3'd5: s7_acc    <= s7_y_term + s7p_s;
-        default: begin s7b_v <= 1'b1; s7b_ch <= 2'd2; s7b_sum <= 28'(s7_acc) + 28'(s7p_s); s7b_x <= s7_x; s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
-       endcase
+       dhb_sgn2_r <= dhb_ov_r[12];
       end
      end
-
-     // Stage S7B: 10-bit YCbCr clamp (C4) or Bayer dither + clamp8 (legacy RGB8) -> s7_skid
-     if (s7b_v) begin
-      if (OUTPUT_YCBCR10) begin
-       logic [9:0] ch10;
-       ch10 = (s7b_ch == 2'd0)
-              ? clamp10_s28((s7b_sum + 28'sd2048) >>> 12)
-              : clamp10_s28(28'sd512 + ((s7b_sum + 28'sd4096) >>> 13));
-       case (s7b_ch)
-        2'd0: y10_hold  <= ch10;
-        2'd1: cr10_hold <= ch10;
-        default: begin
-         s7_skid_v     <= 1'b1;
-         s7_skid_rgb   <= 24'd0;
-         s7_skid_ycbcr <= s7b_lg ? {y10_hold, cr10_hold, ch10} : {10'd0, 10'd512, 10'd512};
-         s7_skid_lg    <= s7b_lg;
-         s7_skid_cg    <= s7b_cg;
-         s7_skid_x     <= s7b_x;
-        end
-       endcase
+     4'd6: begin
+      logic [8:0] c2_mag;
+      c2_mag = 9'((dhb_lift_prod_r + 14'd8) >> 4);
+      if (c2_mag > dhb_c1_mag_r) begin
+       dhb_best_mag_r <= c2_mag;
+       dhb_best_neg_r <= ~dhb_sgn2_r;
+       dhb_best_ap_r  <= dhb_ap_r;
       end else begin
-       logic [3:0] b_idx;
-       logic [7:0] ch8;
-       b_idx = bayer4x4({~f_slot[0], f_parity}, s7b_x[1:0]);
-       ch8   = clamp8_dither(s7b_sum, b_idx);
-       case (s7b_ch)
-        2'd0: rgb_r_hold <= ch8;
-        2'd1: rgb_g_hold <= ch8;
-        default: begin
-         s7_skid_v     <= 1'b1;
-         s7_skid_rgb   <= s7b_lg ? {rgb_r_hold, rgb_g_hold, ch8} : 24'd0;
-         s7_skid_ycbcr <= {10'd0, 10'd512, 10'd512};
-         s7_skid_lg    <= s7b_lg;
-         s7_skid_cg    <= s7b_cg;
-         s7_skid_x     <= s7b_x;
-        end
-       endcase
+       dhb_best_mag_r <= dhb_c1_mag_r;
+       dhb_best_neg_r <= ~dhb_sgn1_r;
+       dhb_best_ap_r  <= dhb_ap1_r;
       end
      end
+     4'd7: begin
+      logic [11:0] max_s0;
+      max_s0 = (dhb_astep_r > dhb_astep_l) ? dhb_astep_r : dhb_astep_l;
+      dhb_max_st_r <= (max_s0 > dhb_best_ap_r) ? max_s0 : dhb_best_ap_r;
+     end
+     4'd8: begin
+      logic [8:0] m_att;
+      m_att = (dhb_is_mono_r && ({dhb_ghere_r, 3'd0} > ({1'b0, dhb_max_st_r, 1'b0} + {2'd0, dhb_max_st_r})))
+              ? (dhb_best_mag_r >> 2) : dhb_best_mag_r;
+      dhb_best_corr_r <= dhb_best_neg_r ? -$signed({2'd0, m_att}) : $signed({2'd0, m_att});
+     end
+     4'd12: begin
+      s5d_lg      <= dhb_c_lg;
+      s5d_cg      <= dhb_c_cg;
+      s5d_use_cfl <= cfl_en_eff && dhb_c_lg && dhb_c_cg;
+      s5d_imin    <= cfl_imin_s;
+      s5d_imax    <= cfl_imax_s;
+      s5d_qmin    <= cfl_qmin_s;
+      s5d_qmax    <= cfl_qmax_s;
+      s5d_y_dh    <= (f_dh_mode != 2'd0 && dhb_c_lg)
+                     ? clamp12(14'(dhb_c_y) + 14'(dhb_best_corr_r))
+                     : dhb_c_y;
+      s5d_i       <= dhb_c_i;
+      s5d_q       <= dhb_c_q;
+     end
+     default: ;
+    endcase
+   end
+
+   // Feed-forward S5D (10 shallow 1-op cycles: CfL-I -> CfL-Q -> cm -> ud4/cs4 -> uc4 -> keep5 -> DSP core -> S6!)
+   if (s5d_v) begin
+    case (s5d_step)
+     4'd0: s5d_pred <= 15'(s5d_i) + 15'((cfl_bl_p + 23'sd128) >>> 8);
+     4'd1: begin
+      if (s5d_use_cfl) begin
+       if (s5d_pred < 15'(s5d_imin))      s5d_i <= s5d_imin;
+       else if (s5d_pred > 15'(s5d_imax)) s5d_i <= s5d_imax;
+       else                               s5d_i <= s5d_pred[11:0];
+      end
+     end
+     4'd2: s5d_pred <= 15'(s5d_q) + 15'((cfl_bl_p + 23'sd128) >>> 8);
+     4'd3: begin
+      if (s5d_use_cfl) begin
+       if (s5d_pred < 15'(s5d_qmin))      s5d_q <= s5d_qmin;
+       else if (s5d_pred > 15'(s5d_qmax)) s5d_q <= s5d_qmax;
+       else                               s5d_q <= s5d_pred[11:0];
+      end
+     end
+     4'd4: s5d_cm <= {1'b0, abs13(13'(s5d_i))} + {1'b0, abs13(13'(s5d_q))};
+     4'd5: begin
+      s5d_ud4 <= clamp16((14'sd224 - 14'(s5d_y_dh)) >>> 3);
+      s5d_cs4 <= clamp16((14'sd56 - 14'($signed({1'b0, s5d_cm}))) >>> 1);
+     end
+     4'd6: s5d_uc4_prod_r <= s5d_uc4_prod_w;
+     4'd7: begin
+      logic [4:0] uc4, att4;
+      if (f_c_mode >= 2'd2 && s5d_lg && s5d_cg && s5d_y_dh < 12'sd224 && s5d_cm < 13'd56) begin
+       uc4  = 5'((s5d_uc4_prod_r + 10'd8) >> 4);
+       att4 = (f_c_mode == 2'd3) ? ((uc4 >> 1) + (uc4 >> 3)) : (uc4 >> 1);
+       s5d_keep5 <= 5'd16 - att4;
+      end else begin
+       s5d_keep5 <= 5'd16;
+      end
+     end
+     4'd8: begin
+      s5d_core_i_r <= s5d_core_i_w;
+      s5d_core_q_r <= s5d_core_q_w;
+     end
+     default: begin
+      s6_lg <= s5d_lg;
+      s6_cg <= s5d_cg;
+      s6_y  <= s5d_y_dh;
+      s6_i  <= 12'((s5d_core_i_r + 18'sd8) >>> 4);
+      s6_q  <= 12'((s5d_core_q_r + 18'sd8) >>> 4);
+     end
+    endcase
+   end
+
+   // B4c Matched-LPF CfL Chroma-SR (fully pipelined 1-op/cycle @ 240 MHz!)
+   cfl2_first <= cfl1_first; cfl2_last <= cfl1_last;
+   if (cfl1_v) begin
+    logic signed [17:0] pyy_s, pii_s, pqq_s;
+    pyy_s = cfl1_dy * cfl1_dy;
+    pii_s = cfl1_di * cfl1_di;
+    pqq_s = cfl1_dq * cfl1_dq;
+    cfl2_pyy <= pyy_s[17:0];
+    cfl2_pii <= pii_s[17:0];
+    cfl2_pqq <= pqq_s[17:0];
+    cfl2_pyi <= cfl1_dy * cfl1_di;
+    cfl2_pyq <= cfl1_dy * cfl1_dq;
+    cfl_sy   <= (cfl1_first ? 13'sd0 : cfl_sy) + 13'(cfl1_dy);
+    cfl_si   <= (cfl1_first ? 13'sd0 : cfl_si) + 13'(cfl1_di);
+    cfl_sq   <= (cfl1_first ? 13'sd0 : cfl_sq) + 13'(cfl1_dq);
+   end
+
+   if (cfl2_v) begin
+    logic [19:0] syy_n, sii_n, sqq_n;
+    logic signed [19:0] syi_n, syq_n;
+    syy_n = (cfl2_first ? 20'd0  : cfl_syy) + {2'd0, cfl2_pyy};
+    sii_n = (cfl2_first ? 20'd0  : cfl_sii) + {2'd0, cfl2_pii};
+    sqq_n = (cfl2_first ? 20'd0  : cfl_sqq) + {2'd0, cfl2_pqq};
+    syi_n = (cfl2_first ? 20'sd0 : cfl_syi) + 20'(cfl2_pyi);
+    syq_n = (cfl2_first ? 20'sd0 : cfl_syq) + 20'(cfl2_pyq);
+    cfl_syy <= syy_n; cfl_sii <= sii_n; cfl_sqq <= sqq_n;
+    cfl_syi <= syi_n; cfl_syq <= syq_n;
+    if (cfl2_last) begin
+     cfl_yhi_s  <= cfl_yhi_c_r;
+     cfl_imin_s <= cfl_imin_r;  cfl_imax_s <= cfl_imax_r;
+     cfl_qmin_s <= cfl_qmin_r;  cfl_qmax_s <= cfl_qmax_r;
+     cfl_sy_s   <= cfl_sy; cfl_sq_s   <= cfl_sq;
+     cfl_syi_s  <= syi_n;  cfl_syq_s  <= syq_n;
+     cfl_m_a    <= 16'(cfl_sy); cfl_m_b <= 16'(cfl_sy);
+    end
+   end
+
+   if (cfl_active) begin
+    logic signed [23:0] s24_in, diff24_s;
+    logic signed [15:0] cov_cur;
+
+    // Precompute 13*s24_in 1 cycle ahead so diff24_s is a SINGLE 24-bit subtractor!
+    case (cfl_st)
+     4'd0:    s24_in = $signed({4'd0, cfl_syy});
+     4'd1:    s24_in = $signed({4'd0, cfl_sii});
+     4'd2:    s24_in = $signed({4'd0, cfl_sqq});
+     4'd3:    s24_in = 24'(cfl_syi_s);
+     default: s24_in = 24'(cfl_syq_s);
+    endcase
+    if (cfl_st <= 4'd4) cfl_t13_r <= (s24_in <<< 3) + (s24_in <<< 2) + s24_in;
+
+    diff24_s = cfl_t13_r - $signed(cfl_p[23:0]);
+    if ((diff24_s >>> 7) > 24'sd32767)       cov_cur = 16'sd32767;
+    else if ((diff24_s >>> 7) < -24'sd32768) cov_cur = -16'sd32768;
+    else                                     cov_cur = 16'(diff24_s >>> 7);
+
+    case (cfl_st)
+     4'd0: begin
+      cfl_m_a <= 16'(cfl_si); cfl_m_b <= 16'(cfl_si);
+     end
+     4'd1: begin
+      logic [23:0] dv;
+      dv = diff24_s[23] ? 24'd0 : diff24_s[23:0];
+      cfl_vy_s <= (dv[23:7] > 17'd32767) ? 15'd32767 : dv[21:7];
+      cfl_m_a  <= 16'(cfl_sq_s); cfl_m_b <= 16'(cfl_sq_s);
+     end
+     4'd2: begin
+      logic [23:0] dv;
+      logic [15:0] den_s;
+      dv = diff24_s[23] ? 24'd0 : diff24_s[23:0];
+      cfl_vi_s <= (dv[23:7] > 17'd32767) ? 15'd32767 : dv[21:7];
+      den_s = {1'b0, cfl_vy_s} + 16'd21;
+      if      (den_s[15]) begin cfl_dsh_r <= 3'd7; cfl_dnorm9_r <= den_s[15:7]; end
+      else if (den_s[14]) begin cfl_dsh_r <= 3'd6; cfl_dnorm9_r <= den_s[14:6]; end
+      else if (den_s[13]) begin cfl_dsh_r <= 3'd5; cfl_dnorm9_r <= den_s[13:5]; end
+      else if (den_s[12]) begin cfl_dsh_r <= 3'd4; cfl_dnorm9_r <= den_s[12:4]; end
+      else if (den_s[11]) begin cfl_dsh_r <= 3'd3; cfl_dnorm9_r <= den_s[11:3]; end
+      else if (den_s[10]) begin cfl_dsh_r <= 3'd2; cfl_dnorm9_r <= den_s[10:2]; end
+      else if (den_s[9])  begin cfl_dsh_r <= 3'd1; cfl_dnorm9_r <= den_s[9:1];  end
+      else                begin cfl_dsh_r <= 3'd0; cfl_dnorm9_r <= den_s[8:0];  end
+      cfl_m_a <= 16'(cfl_sy_s); cfl_m_b <= 16'(cfl_si);
+     end
+     4'd3: begin
+      logic [23:0] dv;
+      dv = diff24_s[23] ? 24'd0 : diff24_s[23:0];
+      cfl_vq_s <= (dv[23:7] > 17'd32767) ? 15'd32767 : dv[21:7];
+      cfl_m_a  <= 16'(cfl_sy_s); cfl_m_b <= 16'(cfl_sq_s);
+     end
+     4'd4: begin
+      cfl_covi_s <= cov_cur;
+      cfl_m_a <= $signed({1'b0, cfl_vy_s}); cfl_m_b <= $signed({1'b0, cfl_vi_s});
+     end
+     4'd5: begin
+      cfl_covq_s <= cov_cur;
+      cfl_m_a <= cfl_covi_s; cfl_m_b <= cfl_covi_s;
+     end
+     4'd6: begin
+      logic [23:0] vv_p;
+      vv_p        = cfl_p[29:6];
+      cfl_vv_hold <= vv_p;
+      cfl_vv_th4  <= {1'b0, vv_p[23:1]} + {2'b0, vv_p[23:2]};
+      cfl_vv_th3  <= {1'b0, vv_p[23:1]} + {3'b0, vv_p[23:3]};
+      cfl_m_a <= $signed({1'b0, cfl_vy_s}); cfl_m_b <= $signed({1'b0, cfl_vq_s});
+     end
+     4'd7, 4'd9: begin
+      logic is_q;
+      logic [23:0] c2, vv2;
+      logic [24:0] c2_x15;
+      logic [14:0] vc_cur;
+      logic [2:0]  conf_k;
+      is_q   = (cfl_st == 4'd9);
+      c2     = cfl_p[29:6];
+      vv2    = {1'b0, cfl_vv_hold[23:1]};
+      c2_x15 = {1'b0, c2} + {2'b0, c2[23:1]};
+      vc_cur = is_q ? cfl_vq_s : cfl_vi_s;
+      if (cfl_vy_s >= 15'd32 && vc_cur >= 15'd8) begin
+       if      (c2 >= cfl_vv_th4)      conf_k = 3'd4;
+       else if (c2 >= cfl_vv_th3)      conf_k = 3'd3;
+       else if (c2 >= vv2)             conf_k = 3'd2;
+       else if (c2_x15 >= {1'b0, vv2}) conf_k = 3'd1;
+       else                            conf_k = 3'd0;
+      end else begin
+       conf_k = 3'd0;
+      end
+      cfl_conf_r <= conf_k;
+      if (!is_q) begin
+       logic signed [17:0] a_raw;
+       a_raw = $signed(cfl_norm_p[25:8]);
+       if (a_raw > 18'sd307)       cfl_ai_r <= 10'sd307;
+       else if (a_raw < -18'sd307) cfl_ai_r <= -10'sd307;
+       else                        cfl_ai_r <= a_raw[9:0];
+       cfl_m_a <= cfl_covq_s; cfl_m_b <= cfl_covq_s;
+      end
+     end
+     4'd8: begin
+      logic signed [17:0] a_raw;
+      logic [23:0] vv_p;
+      a_raw = $signed(cfl_norm_p[25:8]);
+      if (a_raw > 18'sd307)       cfl_aq_r <= 10'sd307;
+      else if (a_raw < -18'sd307) cfl_aq_r <= -10'sd307;
+      else                        cfl_aq_r <= a_raw[9:0];
+      vv_p        = cfl_p[29:6];
+      cfl_vv_hold <= vv_p;
+      cfl_vv_th4  <= {1'b0, vv_p[23:1]} + {2'b0, vv_p[23:2]};
+      cfl_vv_th3  <= {1'b0, vv_p[23:1]} + {3'b0, vv_p[23:3]};
+     end
+     default: ;
+    endcase
+   end
+
+   // Stage S6 -> S7M -> S7 -> S7B datapath
+   s7m_step <= s6_step; s7m_lg <= s6_lg; s7m_cg <= s6_cg;
+   if (s6_v) begin
+    if (OUTPUT_YCBCR10) begin
+     case (s6_step)
+      3'd0: begin s7_ma_r <= 14'(s6_y); s7_mb_r <= cal_cy;  end
+      3'd1: begin s7_ma_r <= 14'(s6_i); s7_mb_r <= cal_cir; end
+      3'd2: begin s7_ma_r <= 14'(s6_q); s7_mb_r <= cal_cqr; end
+      3'd3: begin s7_ma_r <= 14'(s6_i); s7_mb_r <= cal_cib; end
+      default: begin s7_ma_r <= 14'(s6_q); s7_mb_r <= cal_cqb; end
+     endcase
+    end else begin
+     case (s6_step)
+      3'd0: begin s7_ma_r <= 14'(s6_y); s7_mb_r <= cal_cy;  end
+      3'd1: begin s7_ma_r <= 14'(s6_i); s7_mb_r <= cal_cir; end
+      3'd2: begin s7_ma_r <= 14'(s6_q); s7_mb_r <= cal_cqr; end
+      3'd3: begin s7_ma_r <= 14'(s6_i); s7_mb_r <= cal_cig; end
+      3'd4: begin s7_ma_r <= 14'(s6_q); s7_mb_r <= cal_cqg; end
+      3'd5: begin s7_ma_r <= 14'(s6_i); s7_mb_r <= cal_cib; end
+      default: begin s7_ma_r <= 14'(s6_q); s7_mb_r <= cal_cqb; end
+     endcase
+    end
+   end
+
+   s7_ma_d   <= s7_ma_r;
+   s7_mb_d   <= s7_mb_r;
+   s7m2_step <= s7m_step; s7m2_lg <= s7m_lg; s7m2_cg <= s7m_cg;
+   s7_prod_r <= s7_ma_d * s7_mb_d;
+   s7_step   <= s7m2_step; s7_lg <= s7m2_lg; s7_cg <= s7m2_cg;
+
+   if (s7_v) begin
+    logic signed [26:0] s7p_s;
+    s7p_s = $signed(s7_prod_r[26:0]);
+    if (OUTPUT_YCBCR10) begin
+     case (s7_step)
+      3'd0: begin s7b_ch <= 2'd0; s7b_sum <= 28'(s7p_s); s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
+      3'd1: s7_acc <= s7p_s;
+      3'd2: begin s7b_ch <= 2'd1; s7b_sum <= 28'(s7_acc) + 28'(s7p_s); s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
+      3'd3: s7_acc <= s7p_s;
+      default: begin s7b_ch <= 2'd2; s7b_sum <= 28'(s7_acc) + 28'(s7p_s); s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
+     endcase
+    end else begin
+     case (s7_step)
+      3'd0: s7_y_term <= s7p_s;
+      3'd1: s7_acc    <= s7_y_term + s7p_s;
+      3'd2: begin s7b_ch <= 2'd0; s7b_sum <= 28'(s7_acc) + 28'(s7p_s); s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
+      3'd3: s7_acc    <= s7_y_term + s7p_s;
+      3'd4: begin s7b_ch <= 2'd1; s7b_sum <= 28'(s7_acc) + 28'(s7p_s); s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
+      3'd5: s7_acc    <= s7_y_term + s7p_s;
+      default: begin s7b_ch <= 2'd2; s7b_sum <= 28'(s7_acc) + 28'(s7p_s); s7b_lg <= s7_lg; s7b_cg <= s7_cg; end
+     endcase
     end
    end
   end

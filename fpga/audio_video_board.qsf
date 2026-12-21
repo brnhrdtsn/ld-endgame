@@ -660,8 +660,9 @@ set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ivtc_metric_reader.sv"
 # Area candidate: retain core/HDMI/audio diagnostics, omit picture observer.
 set_parameter -name PICTURE_DIAGNOSTICS 0
 
-set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 2.0
 set_global_assignment -name OPTIMIZATION_MODE AGGRESSIVE_AREA
+set_global_assignment -name ALM_REGISTER_PACKING_EFFORT HIGH
+set_global_assignment -name FITTER_DENSITY_PACKING_EFFORT HIGH
 set_global_assignment -name DONT_MERGE_REGISTER -entity ipm_cdc_async_rst ON
 set_global_assignment -name DONT_MERGE_REGISTER -entity ipm_cdc_1clk_sync ON
 
@@ -748,4 +749,6 @@ set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_rf_eq7.sv"
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_rf_burst_telemetry.sv"
 set_global_assignment -name MISC_FILE "data/burst_dft67.hex"
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ycbcr10_to_rgb8_dither.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_rf_audio_sic.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/yc_auto_align.sv"
 

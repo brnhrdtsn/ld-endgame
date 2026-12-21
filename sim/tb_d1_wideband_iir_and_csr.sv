@@ -33,6 +33,7 @@ module tb_d1_wideband_iir_and_csr;
  wire [1:0] y_req, c_req, dh_req, cti_req;
  wire mtf_req, ire0_req, deint_clr;
  wire [23:0] rf_eq_ctrl_bus;
+ wire [8:0] p2_ctrl_bus;
 
  yiq_dnr_csr dut_csr (
   .bus_clk, .bus_reset, .core_clk(clk), .core_reset(reset),
@@ -43,10 +44,12 @@ module tb_d1_wideband_iir_and_csr;
   .rf_mtf_applied(1'b0), .ire0_applied(1'b0),
   .cti_read, .cti_write, .cti_readdata(cti_rdata),
   .cti_requested(cti_req), .cti_applied(cti_req),
-  .rf_eq_ctrl_bus(rf_eq_ctrl_bus)
+  .rf_eq_ctrl_bus(rf_eq_ctrl_bus),
+  .p2_ctrl_bus(p2_ctrl_bus)
  );
 
  logic [137:0] fake_tel = {1'b1, 1'b1, 16'h002A, 24'h123456, 24'h654321, 24'h0ABCDE, 24'h004800, 24'hFFD500};
+ wire  [47:0]  fake_p2_tel = {24'hD12345, 4'h2, p2_ctrl_bus[0], p2_ctrl_bus[4], p2_ctrl_bus[3], p2_ctrl_bus[2], p2_ctrl_bus[1], 1'b1, 6'h3A, 8'h46};
  vbi_philips_csr dut_vbi (
   .bus_clk, .bus_reset, .core_clk(clk), .core_reset(reset),
   .read(vbi_read), .write(vbi_write), .writedata(csr_wdata), .byteenable(4'hF), .readdata(vbi_rdata),
@@ -54,7 +57,8 @@ module tb_d1_wideband_iir_and_csr;
   .f1_l16(24'd0), .f1_l17(24'd0), .f1_l18(24'd0),
   .valid_mask(6'd0), .field_seq(16'd0),
   .deint_status(24'd0), .deint_clear(deint_clr),
-  .rf_eq_tel_bus(fake_tel), .rf_eq_req(rf_eq_ctrl_bus[16]), .fm_wb_req(rf_eq_ctrl_bus[17])
+  .rf_eq_tel_bus(fake_tel), .rf_eq_req(rf_eq_ctrl_bus[16]), .fm_wb_req(rf_eq_ctrl_bus[17]),
+  .p2_tel_bus(fake_p2_tel)
  );
 
  // Capture tap write and commit pulses in core_clk
@@ -188,7 +192,27 @@ module tb_d1_wideband_iir_and_csr;
   if (rval !== 24'h123456) $fatal(1, "FAIL sel=9 got %h", rval);
   vbi_read_sel(4'd13, 1'b0, rval);
   if (rval !== 24'hFFD500) $fatal(1, "FAIL sel=13 got %h", rval);
-  $display("PASS [2/2] A1/D1 CSR CDC (0x4354 compat + 0x5245/0x525 tap/commit + VBI sel=8..13 telemetry)");
+
+  // 3. Verify Phase 2 CSR CDC (0x5032 write + stability filter + VBI sel=14..15 telemetry)
+  if (p2_ctrl_bus !== {4'd4, 5'd0})
+   $fatal(1, "FAIL P2 default reset value: %b", p2_ctrl_bus);
+  @(negedge bus_clk);
+  csr_wdata = 32'h5032_071F; // slope=7, all 5 enables=1
+  cti_write = 1'b1;
+  @(posedge bus_clk);
+  @(negedge bus_clk); cti_write = 1'b0;
+  repeat (15) @(posedge clk);
+  if (p2_ctrl_bus !== {4'd7, 5'b11111})
+   $fatal(1, "FAIL P2 CDC write: got %b exp 0111_11111", p2_ctrl_bus);
+  if ((cti_rdata & 32'hfffffff0) !== 32'h43540000)
+   $fatal(1, "FAIL CSR 0x4354 signature corrupted after 0x5032 write: %h", cti_rdata);
+  vbi_read_sel(4'd14, 1'b0, rval);
+  if (rval !== {4'h2, 5'b11111, 1'b1, 6'h3A, 8'h46})
+   $fatal(1, "FAIL sel=14 got %h", rval);
+  vbi_read_sel(4'd15, 1'b0, rval);
+  if (rval !== 24'hD12345)
+   $fatal(1, "FAIL sel=15 got %h", rval);
+  $display("PASS [2/2] A1/D1/P2 CSR CDC (0x4354 compat + 0x5245/0x525/0x5032 + VBI sel=8..15 telemetry)");
   $display("PASS ALL D1 WIDEBAND IIR + A1 CSR CHECKS");
   $finish;
  end

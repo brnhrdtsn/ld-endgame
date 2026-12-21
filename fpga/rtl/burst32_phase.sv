@@ -22,23 +22,18 @@ module burst32_phase (
     logic [63:0] window_line;
     logic signed [27:0] sum_i, sum_q;
     // Inner 20-sample flat burst core (pixels 84..103 = 5 cycles) for ramp-free AGC amplitude.
+    // Computed sequentially during ROTATE iterations 0..4 on 18-bit core_i/q + 1 DSP (*2704),
+    // eliminating the 29-bit combinational hypotenuse + 41-bit 4-term adder tree (~275 ALMs saved).
     logic signed [27:0] core_i, core_q;
     wire signed [27:0] sample_ext = 28'($signed(sample_data));
-    wire [27:0] ci_abs = core_i[27] ? 28'(-core_i) : 28'(core_i);
-    wire [27:0] cq_abs = core_q[27] ? 28'(-core_q) : 28'(core_q);
-    wire [27:0] c_max  = (ci_abs >= cq_abs) ? ci_abs : cq_abs;
-    wire [27:0] c_min  = (ci_abs >= cq_abs) ? cq_abs : ci_abs;
-    wire [28:0] h_s0   = {1'b0, c_max} + {4'd0, c_min[27:3]};
-    wire [28:0] h_s1   = {1'b0, c_max} - {5'd0, c_max[27:4]} + {3'd0, c_min[27:2]} + {4'd0, c_min[27:3]};
-    wire [28:0] h_s2   = {1'b0, c_max} - {4'd0, c_max[27:3]} - {6'd0, c_max[27:5]} + {2'd0, c_min[27:1]} + {5'd0, c_min[27:4]};
-    wire [28:0] c_hyp1 = (h_s0 >= h_s1) ? h_s0 : h_s1;
-    wire [28:0] c_hyp  = (c_hyp1 >= h_s2) ? c_hyp1 : h_s2;
-    // Scale 20-sample core magnitude to exact 32-sample CORDIC out_amp scale (40 IRE p-p -> 132):
-    // 2704 = 2048 + 512 + 128 + 16; (c_hyp * 2704 + 2^23) >> 24.
-    wire [40:0] c_amp_num = ({1'b0, c_hyp, 11'd0}) + ({3'd0, c_hyp, 9'd0})
-                          + ({5'd0, c_hyp, 7'd0})  + ({8'd0, c_hyp, 4'd0}) + 41'd8388608;
-    wire [16:0] c_amp_q   = c_amp_num[40:24];
-    wire [7:0]  core_amp8 = (|c_amp_q[16:8]) ? 8'd255 : c_amp_q[7:0];
+    logic [17:0] c_max_r, c_min_r;
+    logic [18:0] c_hyp_r;
+    (* multstyle = "dsp" *) logic [30:0] c_amp_prod_r;
+    logic [7:0] core_amp8;
+    wire [18:0] c_seg_s0 = {1'b0, c_max_r} + {4'd0, c_min_r[17:3]};
+    wire [18:0] c_seg_s1 = {1'b0, c_max_r} - {5'd0, c_max_r[17:4]} + {3'd0, c_min_r[17:2]} + {4'd0, c_min_r[17:3]};
+    wire [18:0] c_seg_s2 = {1'b0, c_max_r} - {4'd0, c_max_r[17:3]} - {6'd0, c_max_r[17:5]} + {2'd0, c_min_r[17:1]} + {5'd0, c_min_r[17:4]};
+    wire [16:0] c_amp_q  = (c_amp_prod_r + 31'd8192) >> 14;
     logic signed [29:0] x, y;
     logic signed [15:0] phase;
     logic [3:0] iteration;
@@ -167,9 +162,14 @@ module burst32_phase (
                         if (count == 31) state <= INITIALIZE;
                     end
                     INITIALIZE: begin
+                        logic [27:0] ci_a, cq_a;
                         x <= sum_i < 0 ? -30'($signed(sum_i)) : 30'($signed(sum_i));
                         y <= sum_i < 0 ? -30'($signed(sum_q)) : 30'($signed(sum_q));
                         phase <= sum_i < 0 ? 16'sh8000 : 16'd0;
+                        ci_a = core_i[27] ? 28'(-core_i) : 28'(core_i);
+                        cq_a = core_q[27] ? 28'(-core_q) : 28'(core_q);
+                        c_max_r <= (ci_a >= cq_a) ? ci_a[27:10] : cq_a[27:10];
+                        c_min_r <= (ci_a >= cq_a) ? cq_a[27:10] : ci_a[27:10];
                         iteration <= 0;
                         state <= ROTATE;
                     end
@@ -177,6 +177,14 @@ module burst32_phase (
                         x <= y >= 0 ? x + (y >>> iteration) : x - (y >>> iteration);
                         y <= y >= 0 ? y - (x >>> iteration) : y + (x >>> iteration);
                         phase <= y >= 0 ? phase + angle(iteration) : phase - angle(iteration);
+                        case (iteration)
+                            4'd0: c_hyp_r <= c_seg_s0;
+                            4'd1: if (c_seg_s1 > c_hyp_r) c_hyp_r <= c_seg_s1;
+                            4'd2: if (c_seg_s2 > c_hyp_r) c_hyp_r <= c_seg_s2;
+                            4'd3: c_amp_prod_r <= 31'(c_hyp_r) * 31'd2704;
+                            4'd4: core_amp8 <= (|c_amp_q[16:8]) ? 8'd255 : c_amp_q[7:0];
+                            default: ;
+                        endcase
                         iteration <= iteration + 1'b1;
                         if (iteration == 15) state <= MEASURED;
                     end

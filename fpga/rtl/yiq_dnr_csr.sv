@@ -3,11 +3,13 @@
 //   Writes: 0x444E0000 | (ire0_mode << 14) | (rf_mtf_mode << 12) | (dehalo_mode[1:0] << 8) | (c_mode[1:0] << 2) | y_mode[1:0]
 //   Reads:  {16'h444E, ire0_app, ire0_req, rf_mtf_app, rf_mtf_req, dehalo_app[1:0], dehalo_req[1:0],
 //            c_app[1:0], y_app[1:0], c_req[1:0], y_req[1:0]}
-// Word 26 signature 0x4354 ("CT") + Phase 1 RF-EQ / Wideband FM-IIR extension:
+// Word 26 signature 0x4354 ("CT") + Phase 1 RF-EQ / Wideband FM-IIR + Phase 2 control extension:
 //   Writes 0x43540000 | cti_mode[1:0]  -> CTI mode (readback 0x4354000x unchanged for old .ko!)
 //   Writes 0x52450000 | (commit<<2) | (fm_wb<<1) | rf_eq_en -> A1 RF-EQ & D1 5.4 MHz FM-IIR control
 //   Writes 0x52500000 | (idx[2:0]<<17) | (imag<<16) | coeff_q14[15:0] -> A1 shadow tap write
-//   Readback of RF-EQ/FM-WB status & 256-burst telemetry is exposed via vbi_philips_csr sel=8..13.
+//   Writes 0x50320000 | (b5_slope[3:0]<<8) | (b5_en<<4) | (cfl_en<<3) | (asym_iq<<2) | (yc_align<<1) | rfsic_en -> Phase 2 control
+//   Readback of RF-EQ/FM-WB status & 256-burst telemetry is exposed via vbi_philips_csr sel=8..13;
+//   Phase 2 status & telemetry (Y/C lag, B5 noise floor, RF-SIC lock/weights) via sel=14..15.
 // Uses independent ipm_cdc_1clk_sync chains plus a 4-cycle stability filter in
 // core_clk so multi-bit updates cross cleanly with zero CDC bus-skew glitches.
 module yiq_dnr_csr(
@@ -27,7 +29,8 @@ module yiq_dnr_csr(
  output wire [31:0] cti_readdata,
  output logic [1:0] cti_requested,
  input wire [1:0] cti_applied = 2'd0,
- output wire [23:0] rf_eq_ctrl_bus
+ output wire [23:0] rf_eq_ctrl_bus,
+ output logic [8:0] p2_ctrl_bus
 );
  logic [9:0] req_bus;
  wire [9:0] req_sync, app_sync;
@@ -92,6 +95,37 @@ module yiq_dnr_csr(
                         writedata[15:3] == 13'd0;
  wire valid_rfeq_tap  = cti_write && !cti_read && byteenable == 4'hF &&
                         writedata[31:20] == 12'h525;
+ wire valid_p2_write  = cti_write && !cti_read && byteenable == 4'hF &&
+                        writedata[31:16] == 16'h5032 &&
+                        writedata[15:12] == 4'd0 && writedata[7:5] == 3'd0;
+
+ // Phase 2 control bus_clk -> core_clk CDC (9x ipm_cdc_1clk_sync + 4-cycle stability filter)
+ // {b5_slope[3:0], b5_wiener_en, cfl_en, asym_iq_en, yc_align_en, rfsic_en}, reset slope=4, enables=0
+ logic [8:0] p2_req_bus;
+ wire  [8:0] p2_req_sync;
+ for (genvar p = 0; p < 9; p++) begin: p2_cdc
+  ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE((p == 7) ? 1 : 0)) u_p2 (
+   .clk(core_clk), .async_in(p2_req_bus[p]), .sync_out(p2_req_sync[p])
+  );
+ end
+ logic [8:0] p2_req_prev;
+ logic [1:0] p2_stable_cnt;
+ always_ff @(posedge core_clk) begin
+  if (core_reset) begin
+   p2_req_prev   <= {4'd4, 5'd0};
+   p2_stable_cnt <= 2'd0;
+   p2_ctrl_bus   <= {4'd4, 5'd0};
+  end else begin
+   p2_req_prev <= p2_req_sync;
+   if (p2_req_sync != p2_req_prev) begin
+    p2_stable_cnt <= 2'd0;
+   end else if (p2_stable_cnt != 2'd3) begin
+    p2_stable_cnt <= p2_stable_cnt + 2'd1;
+   end else begin
+    p2_ctrl_bus <= p2_req_prev;
+   end
+  end
+ end
 
  // Phase 1 A1/D1 bus_clk -> core_clk CDC (100% ipm_cdc_1clk_sync -> 0 High DRC!)
  logic        rfeq_en_bus, fm_wb_bus;
@@ -155,6 +189,7 @@ module yiq_dnr_csr(
  always_ff @(posedge bus_clk) begin
   if (bus_reset) begin
    req_bus             <= 10'd0;
+   p2_req_bus          <= {4'd4, 5'd0};
    rfeq_en_bus         <= 1'b0;
    fm_wb_bus           <= 1'b0;
    rfeq_commit_tog_bus <= 1'b0;
@@ -169,6 +204,7 @@ module yiq_dnr_csr(
    end
    if (valid_write)     req_bus[7:0] <= {writedata[14], writedata[12], writedata[9:8], writedata[3:0]};
    if (valid_cti_write) req_bus[9:8] <= writedata[1:0];
+   if (valid_p2_write)  p2_req_bus   <= {writedata[11:8], writedata[4:0]};
    if (valid_rfeq_ctrl) begin
     rfeq_en_bus <= writedata[0];
     fm_wb_bus   <= writedata[1];

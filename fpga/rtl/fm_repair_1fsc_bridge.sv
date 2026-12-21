@@ -152,13 +152,6 @@ module fm_repair_1fsc_bridge (
     wire signed [23:0] s2_raw_sample = $signed(pre_rd_q[23:0]);
     wire        s2_bad = det_bad_out && s2_supported;
 
-    // Circular 16x24 M20K stores recent causal outputs; reading (fwd_wp - 10) on every stage2_fire
-    // latches x[n-11] into fwd_d11 and shifts previous fwd_d11 into fwd_d12 (exact x[n-12])!
-    // Check timing:
-    //   On fire k=0..9:  write x[k] to fwd_buf[k], read (k-10) -> don't care
-    //   On fire k=10:    write x[10] to fwd_buf[10], read (10-10=0) -> fwd_d11 <= x[0]
-    //   On fire k=11:    write x[11] to fwd_buf[11], read (11-10=1) -> fwd_d11 <= x[1], fwd_d12 <= x[0]
-    //   On fire k=12:    fwd_d11 == x[1] (n-11) and fwd_d12 == x[0] (n-12)! EXACT!
     (* ramstyle = "M20K,no_rw_check" *) logic signed [23:0] fwd_buf [0:15];
     logic [3:0]         fwd_wp, fwd_warm;
     logic signed [23:0] fwd_d11, fwd_d12;
@@ -170,10 +163,6 @@ module fm_repair_1fsc_bridge (
     wire signed [28:0] fwd_sum = fwd_13 + fwd_3 + 29'sd8;
     wire signed [23:0] fwd_pred = fwd_sum[27:4];
 
-    // Protect HSYNC/VSYNC/EQ sync tips (-40 IRE nominal, [-56..-24] IRE window) from
-    // being overwritten by pre-HSYNC active video during radial scratches, and never smear
-    // a sync tip (< -24 IRE) forward into active video. Cap causal bridging to MAX_BRIDGE
-    // samples so long multi-microsecond disc scratches never smear edge luma across 300+ px.
     wire signed [11:0] s2_raw_ire   = s2_raw_sample[23:12];
     wire signed [11:0] fwd_pred_ire = fwd_pred[23:12];
     wire               raw_in_sync  = (s2_raw_ire >= -12'sd56) && (s2_raw_ire <= -12'sd24);
@@ -194,7 +183,7 @@ module fm_repair_1fsc_bridge (
     end
 
     // -------------------------------------------------------------------------
-    // Stage 3: Bidirectional 1/2/3-fsc lookahead crossfade (2 M20Ks, 0 DSPs!)
+    // Stage 3: Bidirectional 1..5-fsc lookahead crossfade (2 M20Ks)
     //   la_cur  (64x28, 1 M20K): full 24-bit fwd_val + 4 flags (bit-exact clean passthrough)
     //   la_pair (64x40, 1 M20K): packed {x_q8[n], x_q8[n-1]} -> reads x[n+k] & x[n+k+1] in 1 clock!
     // -------------------------------------------------------------------------
@@ -205,6 +194,8 @@ module fm_repair_1fsc_bridge (
     logic [19:0] la_prev_q8;
     logic [56:0] la_rep_sr, la_clean_sr;
     logic [5:0]  la_pos;
+    logic [7:0]  la_inv_step;
+    logic [13:0] la_alpha_acc;
 
     wire la_drain_step = !flush && finishing && (pre_count == 6'd0) && advance && (la_count > 7'd0);
     wire stage3_step   = (stage2_fire && (la_count == LA_DEPTH[6:0])) || la_drain_step;
@@ -244,15 +235,16 @@ module fm_repair_1fsc_bridge (
         endcase
     endfunction
 
-    logic       la_bwd_ok_c;
-    logic [2:0] la_bwd_mode_c;
-    logic [5:0] la_bwd_off_c;
-    logic [3:0] la_alpha_c;
+    logic        la_bwd_ok_c;
+    logic [2:0]  la_bwd_mode_c;
+    logic [5:0]  la_bwd_off_c;
+    logic [3:0]  la_alpha_c;
+    logic [7:0]  la_inv_w_c;
+    logic [13:0] la_aprod_c;
     always_comb begin
         logic [5:0] rem_c;
         logic [6:0] tot_c;
-        logic [13:0] a_prod;
-        logic [9:0]  a_q4;
+        logic [9:0] a_q4;
         logic ok11, ok22, ok33, ok44, ok55;
         rem_c = 6'd57;
         for (int d = 56; d >= 1; d = d - 1) begin
@@ -284,8 +276,11 @@ module fm_repair_1fsc_bridge (
         end else begin
             tot_c = 7'd1;
         end
-        a_prod = {8'd0, (la_pos + 6'd1)} * {6'd0, inv_len_q8(tot_c[5:0])};
-        a_q4   = (a_prod + 14'd8) >> 4;
+        // Within any repaired run of length L <= 55, tot_c == L is invariant across the run,
+        // so (la_pos + 1) * inv_len_q8(L) is an exact per-sample accumulator (0 fabric mults!).
+        la_inv_w_c = inv_len_q8(rem_c);
+        la_aprod_c = (la_pos == 6'd0) ? {6'd0, la_inv_w_c} : (la_alpha_acc + {6'd0, la_inv_step});
+        a_q4       = (la_aprod_c + 14'd8) >> 4;
         if (a_q4 <= 10'd1)       la_alpha_c = 4'd1;
         else if (a_q4 >= 10'd15) la_alpha_c = 4'd15;
         else                     la_alpha_c = a_q4[3:0];
@@ -301,10 +296,15 @@ module fm_repair_1fsc_bridge (
         if (stage2_fire) begin
             la_cur[la_wp]  <= {s2_repaired, s2_bad, s2_orig_good, s2_supported, fwd_val};
             la_pair[la_wp] <= {fwd_val[23:4], la_prev_q8};
+            la_prev_q8     <= fwd_val[23:4];
         end
         if (stage3_step) begin
             la_cur_q  <= la_cur[la_rp];
             la_pair_q <= la_pair[la_rp + la_bwd_off_c];
+            if (la_rep_sr[56]) begin
+                if (la_pos == 6'd0) la_inv_step <= la_inv_w_c;
+                la_alpha_acc <= la_aprod_c;
+            end
         end
     end
 
@@ -349,8 +349,7 @@ module fm_repair_1fsc_bridge (
         end
     end
 
-    logic [63:0] out_idx_ctr;
-    logic        have_out_base;
+    logic        have_out_base, first_out;
     assign drained = finishing && (pre_count == 0) && (la_count == 0) && !s3a_valid && !out_valid;
 
     always_ff @(posedge clk) begin
@@ -380,7 +379,6 @@ module fm_repair_1fsc_bridge (
             bridge_run <= 7'd0;
             la_wp <= 6'd0;
             la_count <= 7'd0;
-            la_prev_q8 <= 20'd0;
             la_rep_sr <= 57'd0;
             la_clean_sr <= 57'd0;
             la_pos <= 6'd0;
@@ -388,11 +386,10 @@ module fm_repair_1fsc_bridge (
             s3a_bwd_ok <= 1'b0;
             s3a_bwd_mode <= 3'd0;
             s3a_alpha <= 4'd0;
-            out_idx_ctr <= 64'd0;
             have_out_base <= 1'b0;
+            first_out <= 1'b0;
 
             out_valid <= 1'b0;
-            out_sample <= 24'sd0;
             out_good <= 1'b0;
             out_original_good <= 1'b0;
             out_repaired <= 1'b0;
@@ -408,8 +405,9 @@ module fm_repair_1fsc_bridge (
                 last_in_idx <= in_index;
                 pre_wp <= 5'd1;
                 pre_count <= 6'd1;
-                out_idx_ctr <= in_index;
+                out_index <= in_index;
                 have_out_base <= 1'b1;
+                first_out <= 1'b1;
                 freq_ok_sr[0] <= in_freq_ok;
                 hi_ire_sr[0] <= (ire12_in >= 12'sd110) && in_freq_ok;
                 grp_cnt <= 3'd1;
@@ -425,8 +423,9 @@ module fm_repair_1fsc_bridge (
                 have_in_idx <= 1'b1;
                 last_in_idx <= in_index;
                 if (!have_out_base) begin
-                    out_idx_ctr <= in_index;
+                    out_index     <= in_index;
                     have_out_base <= 1'b1;
+                    first_out     <= 1'b1;
                 end
                 pre_wp <= pre_wp + 5'd1;
                 if (pre_count < PRE_DELAY[5:0]) pre_count <= pre_count + 6'd1;
@@ -480,7 +479,6 @@ module fm_repair_1fsc_bridge (
                     else if (s2_repaired) bridge_run <= bridge_run + 7'd1;
 
                     la_wp       <= la_wp + 6'd1;
-                    la_prev_q8  <= fwd_val[23:4];
                     la_rep_sr   <= {la_rep_sr[55:0], s2_repaired};
                     la_clean_sr <= {la_clean_sr[55:0], s2_clean};
                     if (la_count < LA_DEPTH[6:0]) la_count <= la_count + 7'd1;
@@ -508,8 +506,8 @@ module fm_repair_1fsc_bridge (
                     out_good          <= s3_supported;
                     out_original_good <= s3_orig_good;
                     out_repaired      <= s3_repaired;
-                    out_index         <= out_idx_ctr;
-                    out_idx_ctr       <= out_idx_ctr + 64'd1;
+                    if (first_out) first_out <= 1'b0;
+                    else           out_index <= out_index + 64'd1;
                     if (s3_repaired && repaired_intervals != 32'hffffffff)
                         repaired_intervals <= repaired_intervals + 32'd1;
                     else if (s3_bad && !s3_repaired && rejected_intervals != 32'hffffffff)

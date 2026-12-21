@@ -87,9 +87,16 @@ module video_axi_bridge(
  wire w_space,w_available;
  assign s_wready=w_space;
  assign m_wvalid=w_available;
- video_axi_channel #(.WIDTH(289)) w_crossing(
-  .aclr(reset),.wrclk(clk),.rdclk(mem_clk),.wrreset(cr),.rdreset(mr),.data({s_wdata,s_wstrb,s_wlast}),
-  .valid(s_wvalid&&!cr),.ready(w_space),.q({m_wdata,m_wstrb,m_wlast}),
+ // All video write masters drive full-word strobes; omit constant wstrb from CDC FIFO (-1 M20K).
+ // synthesis translate_off
+ always_ff @(posedge clk)
+  if(!cr && s_wvalid && s_wstrb !== 32'hffffffff)
+   $fatal(1,"video_axi_bridge requires full-word s_wstrb=32'hffffffff, got %h",s_wstrb);
+ // synthesis translate_on
+ assign m_wstrb=32'hffffffff;
+ video_axi_channel #(.WIDTH(257)) w_crossing(
+  .aclr(reset),.wrclk(clk),.rdclk(mem_clk),.wrreset(cr),.rdreset(mr),.data({s_wdata,s_wlast}),
+  .valid(s_wvalid&&!cr),.ready(w_space),.q({m_wdata,m_wlast}),
   .available(w_available),.take(m_wready&&!mr));
  wire b_space,b_available;
  assign m_bready=b_space;

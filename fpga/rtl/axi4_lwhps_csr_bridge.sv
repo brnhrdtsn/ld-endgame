@@ -144,10 +144,10 @@ module axi4_lwhps_csr_bridge #(
  slave_sel_t      cur_sel;
 
  // CDC request/response registers using 100% ipm_cdc_1clk_sync:
- // Data uses 2 stages; toggle handshake uses 3 stages + 1-cycle launch delay,
- // guaranteeing every payload bit has settled before the toggle edge arrives.
+ // Data uses 3 stages (ipm_cdc_1clk_sync minimum); toggle handshake uses 4 stages + 1-cycle launch delay,
+ // guaranteeing >=2 destination clocks of setup lead before toggle edge detection without a duplicate 44-FF rf_req_bus.
  logic        rf_req_tog;
- logic [43:0] rf_req_bus; // {write, addr[6:0], wdata[31:0], strb[3:0]}
+ wire  [43:0] rf_req_in = {cur_is_write, cur_addr[6:0], cur_wdata, cur_strb};
  wire         rf_req_tog_rf;
  wire  [43:0] rf_req_bus_rf;
 
@@ -161,7 +161,7 @@ module axi4_lwhps_csr_bridge #(
  );
  for (genvar i = 0; i < 44; i++) begin: req_bus_cdc
   ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) u_req_bit (
-   .clk(rf_clk), .async_in(rf_req_bus[i]), .sync_out(rf_req_bus_rf[i])
+   .clk(rf_clk), .async_in(rf_req_in[i]), .sync_out(rf_req_bus_rf[i])
   );
  end
 
@@ -250,7 +250,6 @@ module axi4_lwhps_csr_bridge #(
    cur_strb     <= 4'hF;
    cur_sel      <= SEL_PERIPH;
    rf_req_tog   <= 1'b0;
-   rf_req_bus   <= 44'd0;
   end else begin
    case (state)
     S_IDLE: begin
@@ -289,9 +288,8 @@ module axi4_lwhps_csr_bridge #(
 
     S_ISSUE: begin
      if (cur_sel == SEL_RF) begin
-      // Present payload 1 full clk_100 cycle before toggling rf_req_tog.
-      rf_req_bus <= {cur_is_write, cur_addr[6:0], cur_wdata, cur_strb};
-      state      <= S_RF_LAUNCH;
+      // cur_* payload registers remain stable across S_ISSUE -> S_RF_LAUNCH -> S_RF_WAIT.
+      state <= S_RF_LAUNCH;
      end else if (!sel_waitrequest) begin
       if (cur_is_write) begin
        if (cur_wlast) begin

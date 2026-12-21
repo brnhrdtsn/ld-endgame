@@ -520,6 +520,40 @@ try {
                 Top    = 'tb_c4_yiq10_ddr_path'
                 Args   = @('-L', 'tennm_ver')
                 Marker = 'ALL PASS: tb_c4_yiq10_ddr_path (0 errors)'
+            },
+            @{
+                Name   = 'a5a2_rf_audio_sic'
+                Files  = @(
+                    '../../../fpga/rtl/ntsc_rf_audio_sic.sv',
+                    '../../../sim/tb_a5a2_rf_audio_sic.sv'
+                )
+                Top    = 'tb_a5a2_rf_audio_sic'
+                Args   = @()
+                Marker = 'PASS: A5a2 ntsc_rf_audio_sic verified'
+            },
+            @{
+                Name   = 'b4_yc_align_asym_iq'
+                Files  = @(
+                    '../../../fpga/rtl/rf_native_mac.v',
+                    '../../../fpga/rtl/rgb_matrix_sum.sv',
+                    '../../../fpga/rtl/rgb_phase_filter_240.sv',
+                    '../../../fpga/rtl/rgb_shared_line.sv',
+                    '../../../fpga/rtl/yc_auto_align.sv',
+                    '../../../sim/tb_b4_yc_align_asym_iq.sv'
+                )
+                Top    = 'tb_b4_yc_align_asym_iq'
+                Args   = @('-L', 'tennm_ver')
+                Marker = 'PASS: B4a yc_auto_align + B4b asymmetric Wide-I/Narrow-Q verified!'
+            },
+            @{
+                Name   = 'phase2_preview_b5_c3v2_cfl'
+                Files  = @(
+                    '../../../fpga/rtl/ntsc_yiq_dnr_preview.sv',
+                    '../../../sim/tb_phase2_preview_b5_c3v2_cfl.sv'
+                )
+                Top    = 'tb_phase2_preview_b5_c3v2_cfl'
+                Args   = @()
+                Marker = 'PASS ALL PHASE 2 PREVIEW (C3v2 + B4c CfL + B5 f^2-WIENER) CHECKS!'
             }
         )
         foreach ($suite in $prodSuites) {

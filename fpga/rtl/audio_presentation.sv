@@ -23,7 +23,7 @@ module audio_presentation #(
  initial if(DEPTH<4 || (1<<AW)!=DEPTH || PREFILL<1 || PREFILL>DEPTH)
   $fatal(1,"Unsupported audio presentation capacity");
  // synthesis translate_on
- (* ramstyle="M20K" *) logic [33:0] memory[0:DEPTH-1];
+ (* ramstyle="M20K, no_rw_check" *) logic [33:0] memory[0:DEPTH-1];
  logic [33:0] read_data;
  logic [AW-1:0] write_pointer,read_pointer;
  logic [63:0] next_input,last_field,last_video_frame;

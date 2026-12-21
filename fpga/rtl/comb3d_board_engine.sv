@@ -109,46 +109,30 @@ module comb3d_board_engine #(parameter integer FIRST_SLOT=11,LAST_SLOT=260)(
   .out_valid(blend_valid),.out_ready,.out_y,.out_c,.out_good,.out_tag(blend_tag)
  );
 
- // Lockstep 2-stage sideband metadata pipeline matching comb3d_scene_blend's exact advance/reset.
+ // Single line-start sideband metadata latch matching comb3d_scene_blend's Stage-2 transition
+ // (worker holds p_slot..p_line constant until pixel 909 retires -> saves 151 FFs vs 2-stage copy!).
  wire blend_advance = !blend_valid || out_ready;
- logic        meta1_valid, meta2_valid;
- logic [8:0]  meta1_slot,  meta2_slot;
- logic        meta1_parity,meta2_parity;
- logic        meta1_setup, meta2_setup;
- logic        meta1_pgood, meta2_pgood;
- logic signed [15:0] meta1_phase, meta2_phase;
- logic [63:0] meta1_field, meta2_field;
- logic [63:0] meta1_line,  meta2_line;
+ logic        meta1_valid, meta1_first;
+ logic [8:0]  meta2_slot;
+ logic        meta2_parity, meta2_setup, meta2_pgood;
+ logic signed [15:0] meta2_phase;
+ logic [63:0] meta2_field, meta2_line;
  always_ff @(posedge clk) begin
   if (blend_reset) begin
-   meta1_valid <= 1'b0; meta2_valid <= 1'b0;
-   meta1_slot  <= 9'd0; meta2_slot  <= 9'd0;
-   meta1_parity<= 1'b0; meta2_parity<= 1'b0;
-   meta1_setup <= 1'b0; meta2_setup <= 1'b0;
-   meta1_pgood <= 1'b0; meta2_pgood <= 1'b0;
-   meta1_phase <= 16'sd0; meta2_phase <= 16'sd0;
-   meta1_field <= 64'd0; meta2_field <= 64'd0;
-   meta1_line  <= 64'd0; meta2_line  <= 64'd0;
+   meta1_valid  <= 1'b0; meta1_first  <= 1'b0;
+   meta2_slot   <= 9'd0; meta2_parity <= 1'b0; meta2_setup <= 1'b0; meta2_pgood <= 1'b0;
+   meta2_phase  <= 16'sd0; meta2_field <= 64'd0; meta2_line <= 64'd0;
   end else if (blend_advance) begin
    meta1_valid <= p_valid;
-   meta2_valid <= meta1_valid;
-   if (p_valid) begin
-    meta1_slot   <= p_slot;
-    meta1_parity <= p_parity;
-    meta1_setup  <= p_setup;
-    meta1_pgood  <= p_phase_good;
-    meta1_phase  <= p_phase;
-    meta1_field  <= p_field;
-    meta1_line   <= p_line;
-   end
-   if (meta1_valid) begin
-    meta2_slot   <= meta1_slot;
-    meta2_parity <= meta1_parity;
-    meta2_setup  <= meta1_setup;
-    meta2_pgood  <= meta1_pgood;
-    meta2_phase  <= meta1_phase;
-    meta2_field  <= meta1_field;
-    meta2_line   <= meta1_line;
+   if (p_valid) meta1_first <= (p_pixel == 10'd0);
+   if (meta1_valid && meta1_first) begin
+    meta2_slot   <= p_slot;
+    meta2_parity <= p_parity;
+    meta2_setup  <= p_setup;
+    meta2_pgood  <= p_phase_good;
+    meta2_phase  <= p_phase;
+    meta2_field  <= p_field;
+    meta2_line   <= p_line;
    end
   end
  end

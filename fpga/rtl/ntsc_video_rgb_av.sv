@@ -4,6 +4,7 @@ module ntsc_video_rgb_av #(parameter bit BURST_RECOVERY=0,parameter bit PHASE_ON
  input wire [17:0] rf_power, input wire burst_rf_valid,burst_rf_good,burst_rf_supported,input wire signed[23:0] burst_rf_sample,input wire[63:0] burst_rf_index,
  input wire fm_rep_valid=1'b0, input wire [4:0] fm_rep_group=5'd0,
  input logic clk,reset,setup_75,
+ input logic asym_iq_en=1'b0,
  input logic [1:0] mode,
  input logic in_valid,output logic in_ready,
  input logic in_good,
@@ -83,7 +84,7 @@ output wire comb_rready
  wire rgb_idle,rgb_error;
  // DDR replay can feed one sample/clock. Its backpressure permits the existing
  // RGB line RAM to serve as the sole completed-line staging buffer.
- rgb_shared_line #(.SKIP_RGB_MATRIX(SKIP_RGB_MATRIX)) rgb(.fast_clk(sync_fast_clk),.status_observe(observe_rgb),.clk,.reset(core_cold_reset),.cancel(out_cancel),.setup_75(ys),
+ rgb_shared_line #(.SKIP_RGB_MATRIX(SKIP_RGB_MATRIX)) rgb(.fast_clk(sync_fast_clk),.status_observe(observe_rgb),.clk,.reset(core_cold_reset),.cancel(out_cancel),.setup_75(ys),.asym_iq_en,
   .in_valid(yv),.in_ready(yr),.in_y(yy),.in_c(yc),.in_good(yg),.in_field_known(1'b1),.in_parity(yp),
   .in_index(64'd0),.in_phase(8'd0),.in_line_index(yl),.in_field_start(yf),.in_pixel(yx),.in_slot(yslot),
   .desc_valid(yd),.desc_good(yh),.desc_phase(yphase),.desc_line(yl),

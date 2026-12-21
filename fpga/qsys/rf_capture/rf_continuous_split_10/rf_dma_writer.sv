@@ -25,10 +25,11 @@ module rf_dma_writer (
 );
     typedef enum logic [2:0] {IDLE,PREPARE,FILL,SEND,RESPONSE,COMPLETE,HALTED} state_t;
     state_t state;
-    (* ramstyle = "M20K" *) logic [63:0] buffer_words[0:63];
-    logic [63:0] read_data;
-    logic [1:0] read_lane;
-    logic read_wait,beat_ready;
+    // 128x32 synchronous burst buffer (1 M20K instead of 64x64 = 2 M20Ks); 2-clk FILL @ 100 MHz (400 MB/s).
+    (* ramstyle = "M20K, no_rw_check" *) logic [31:0] buffer_words[0:127];
+    logic [31:0] read_data;
+    logic [3:0] rd_idx;
+    logic fill_hi,beat_ready;
     logic [255:0] beat_data;
     logic [31:0] beat_strobe;
     logic [31:0] address,remaining;
@@ -36,13 +37,14 @@ module rf_dma_writer (
     logic [4:0] beat,beats;
     logic aw_pending;
     always_ff @(posedge clk) begin
-        if(!reset && state==FILL && in_valid) buffer_words[loaded[5:0]]<=in_word;
-        read_data<=buffer_words[{beat[3:0],read_lane}];
+        if(!reset && state==FILL && in_valid)
+            buffer_words[{loaded[5:0],fill_hi}]<=fill_hi?in_word[63:32]:in_word[31:0];
+        read_data<=buffer_words[{beat[3:0],rd_idx[2:0]}];
     end
     wire [9:0] page_words=(13'd4096-{1'b0,address[11:0]})>>3;
     wire [35:0] descriptor_end={4'b0,cmd_address}+({4'b0,cmd_words}<<3);
     assign cmd_ready=!reset && state==IDLE;
-    assign in_ready=!reset && state==FILL;
+    assign in_ready=!reset && state==FILL && (fill_hi || (finish && !in_valid));
     assign completion_valid=!reset && state==COMPLETE;
     assign awaddr=address;
     assign awlen=8'(beats-1'b1);
@@ -61,7 +63,7 @@ module rf_dma_writer (
             state<=IDLE; address<=0; remaining<=0; target<=0; loaded<=0;
             beat<=0; beats<=0; aw_pending<=0; fault<=0;
             completion_tag<=0; completion_words<=0; completion_error<=0;
-            read_lane<=0;read_wait<=0;beat_ready<=0;beat_data<=0;beat_strobe<=0;
+            rd_idx<=0;fill_hi<=0;beat_ready<=0;beat_data<=0;beat_strobe<=0;
         end else case(state)
             IDLE: if(cmd_valid) begin
                 completion_tag<=cmd_tag; completion_words<=0; completion_error<=0;
@@ -76,40 +78,44 @@ module rf_dma_writer (
                 if(remaining<64 && remaining<page_words) target<=7'(remaining);
                 else if(page_words<64) target<=7'(page_words);
                 else target<=64;
-                loaded<=0; state<=FILL;
+                loaded<=0; fill_hi<=0; state<=FILL;
             end
             FILL: if(in_valid) begin
-                if(loaded+1'b1==target) begin
-                    beats<=5'((target+7'd3)>>2); beat<=0; aw_pending<=1; state<=SEND;
-                    read_lane<=0;read_wait<=0;beat_ready<=0;beat_data<=0;beat_strobe<=0;
-                end else loaded<=loaded+1'b1;
+                if(!fill_hi) fill_hi<=1;
+                else begin
+                    fill_hi<=0;
+                    if(loaded+1'b1==target) begin
+                        beats<=5'((target+7'd3)>>2); beat<=0; aw_pending<=1; state<=SEND;
+                        rd_idx<=0;beat_ready<=0;beat_data<=0;beat_strobe<=0;
+                    end else loaded<=loaded+1'b1;
+                end
             end else if(finish) begin
                 // finish means upstream END has drained: no more input will arrive.
                 // Complete an empty tail without issuing a zero-length AXI burst.
+                fill_hi<=0;
                 if(loaded==0) state<=COMPLETE;
                 else begin
                     target<=loaded; remaining<=32'(loaded);
                     beats<=5'((loaded+7'd3)>>2); beat<=0; aw_pending<=1; state<=SEND;
-                    read_lane<=0;read_wait<=0;beat_ready<=0;beat_data<=0;beat_strobe<=0;
+                    rd_idx<=0;beat_ready<=0;beat_data<=0;beat_strobe<=0;
                 end
             end
             SEND: begin
                 // AW and W advance independently: never wait for AWREADY to assert WVALID.
                 if(awvalid && awready) aw_pending<=0;
                 if(!beat_ready && beat<beats)begin
-                    if(!read_wait)read_wait<=1;
-                    else begin
-                        read_wait<=0;
-                        if(({2'b0,beat[3:0],2'b0}+8'(read_lane))<8'(target))begin
-                            beat_data[read_lane*64+:64]<=read_data;
-                            beat_strobe[read_lane*8+:8]<=8'hff;
+                    if(rd_idx!=4'd0)begin
+                        automatic logic [2:0] prev_dw=3'(rd_idx-4'd1);
+                        if(({2'b0,beat[3:0],2'b0}+8'(prev_dw[2:1]))<8'(target))begin
+                            beat_data[prev_dw*32+:32]<=read_data;
+                            beat_strobe[prev_dw[2:1]*8+:8]<=8'hff;
                         end
-                        if(read_lane==3)beat_ready<=1;
-                        else read_lane<=read_lane+1'b1;
                     end
+                    if(rd_idx==4'd8)beat_ready<=1;
+                    else rd_idx<=rd_idx+4'd1;
                 end
                 if(wvalid && wready)begin
-                    beat<=beat+1'b1;read_lane<=0;read_wait<=0;beat_ready<=0;
+                    beat<=beat+1'b1;rd_idx<=0;beat_ready<=0;
                     beat_data<=0;beat_strobe<=0;
                 end
                 if((!aw_pending || awready) && (beat==beats || (wvalid && wready && wlast)))

@@ -20,8 +20,7 @@ module hps_pcm_ingress(
  logic poison,running,stopping,ever_started,write_bank,read_bank;
  logic [63:0] configured_epoch,configured_frame,last_epoch,expected_frame;
  logic [31:0] expected_sequence;
- logic [63:0] header_epoch,header_frame;
- logic [31:0] header_sequence;
+ logic header_mismatch;
  logic [8:0] header_frames,written;
  logic [3:0] header_words;
  logic half_record;logic [31:0] sample_hold;
@@ -39,8 +38,7 @@ module hps_pcm_ingress(
  wire command=write_take&&full_write&&csr_address==0;
  wire commit=command&&csr_writedata==4;
  wire commit_ok=running&&!stopping&&!poison&&!owned&&header_words==8&&!half_record&&
-  written==header_frames&&header_frames!=0&&header_epoch==last_epoch&&
-  header_frame==expected_frame&&header_sequence==expected_sequence&&
+  written==header_frames&&header_frames!=0&&!header_mismatch&&
   expected_sequence!=32'hffffffff&&expected_frame<=64'hffffffffffffffff-{55'd0,header_frames};
  logic [9:0] ram_write_address,ram_read_address;
  logic [33:0] ram_write_data;wire [33:0] ram_q;logic ram_write;
@@ -88,7 +86,7 @@ module hps_pcm_ingress(
   if(bus_reset)begin
    poison<=0;running<=0;stopping<=0;ever_started<=0;write_bank<=0;request<=0;
    configured_epoch<=0;configured_frame<=0;last_epoch<=0;expected_frame<=0;expected_sequence<=0;
-   header_epoch<=0;header_frame<=0;header_sequence<=0;header_frames<=0;header_words<=0;written<=0;half_record<=0;sample_hold<=0;
+   header_mismatch<=0;header_frames<=0;header_words<=0;written<=0;half_record<=0;sample_hold<=0;
   end else begin
    if(bridge_reset)begin poison<=1;running<=0;end
    if(stopping&&all_free)stopping<=0;
@@ -103,13 +101,13 @@ module hps_pcm_ingress(
     end else if(csr_address==0)begin
      case(csr_writedata)
       1:if(active||!all_free||(ever_started&&configured_epoch<=last_epoch))poison<=1;
-        else begin running<=1;ever_started<=1;last_epoch<=configured_epoch;expected_frame<=configured_frame;expected_sequence<=0;header_words<=0;written<=0;half_record<=0;end
-      2:begin running<=0;stopping<=1;header_words<=0;written<=0;half_record<=0;end
+        else begin running<=1;ever_started<=1;last_epoch<=configured_epoch;expected_frame<=configured_frame;expected_sequence<=0;header_mismatch<=0;header_words<=0;written<=0;half_record<=0;end
+      2:begin running<=0;stopping<=1;header_mismatch<=0;header_words<=0;written<=0;half_record<=0;end
       4:if(!commit_ok)poison<=1;
         else begin request[write_bank]<=!request[write_bank];write_bank<=!write_bank;
          expected_frame<=expected_frame+{55'd0,header_frames};expected_sequence<=expected_sequence+1'b1;
-         header_words<=0;written<=0;half_record<=0;end
-      8:if(!running||owned)poison<=1;else begin header_words<=0;written<=0;half_record<=0;end
+         header_mismatch<=0;header_words<=0;written<=0;half_record<=0;end
+      8:if(!running||owned)poison<=1;else begin header_mismatch<=0;header_words<=0;written<=0;half_record<=0;end
       default:poison<=1;
      endcase
     end else if(csr_address==6)begin
@@ -117,9 +115,11 @@ module hps_pcm_ingress(
      else begin
       header_words<=header_words+1'b1;
       case(header_words)
-       0:header_epoch[31:0]<=csr_writedata;1:header_epoch[63:32]<=csr_writedata;
-       2:header_frame[31:0]<=csr_writedata;3:header_frame[63:32]<=csr_writedata;
-       4:header_sequence<=csr_writedata;
+       0:if(csr_writedata!=last_epoch[31:0])header_mismatch<=1;
+       1:if(csr_writedata!=last_epoch[63:32])header_mismatch<=1;
+       2:if(csr_writedata!=expected_frame[31:0])header_mismatch<=1;
+       3:if(csr_writedata!=expected_frame[63:32])header_mismatch<=1;
+       4:if(csr_writedata!=expected_sequence)header_mismatch<=1;
        5:begin header_frames<=csr_writedata[8:0];if(csr_writedata==0||csr_writedata>256)poison<=1;end
        6,7:if(csr_writedata!=0)poison<=1;
        default:poison<=1;

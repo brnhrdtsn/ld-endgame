@@ -37,8 +37,8 @@ module ntsc_rf_analytic65 #(
  end
 
  logic have_input;
- logic [63:0] last_input;
- wire guarded = in_good && (!have_input || (!(&last_input) && in_index == last_input + 64'd1));
+ logic [63:0] pending_index;
+ wire guarded = in_good && (!have_input || ((pending_index != (64'hffffffffffffffff - 64'(DELAY))) && (in_index == pending_index + 64'(DELAY + 1))));
  wire signed [10:0] centered = 11'($signed({1'b0, in_sample, 1'b0}) - 12'sd1023);
 
  logic signed [10:0] history [0:TAPS-2];
@@ -47,7 +47,6 @@ module ntsc_rf_analytic65 #(
 
  logic busy, done, pending_good, pending_present, profile_active;
  logic [6:0] count;
- logic [63:0] pending_index;
 
  assign in_ready = en && !busy && !reset;
  assign rf_mtf_applied = profile_active;
@@ -96,27 +95,48 @@ module ntsc_rf_analytic65 #(
   );
  end
 
- // Center tap for I (tap 32; hQ[32] == 0)
+ // Center tap for I (tap 32; hQ[32] == 0), folding +(1 <<< (SHIFT-1)) rounding bias on Cycle 0 (!busy)
  wire signed [10:0] c_a0 = busy ? 11'sd0 : window_data[32];
  wire signed [17:0] c_c0 = busy ? 18'sd0 : (profile_active ? coeff_out_i[32] : coeff_i[32]);
+ wire signed [17:0] c_bx = busy ? 18'sd0 : 18'sd1;
+ wire signed [17:0] c_by = busy ? 18'sd0 : 18'(1 <<< (SHIFT - 1));
  rf_native_mac mac_center_i(
   .clk(clk), .ena({2'b00, mac_en}), .accumulate(busy),
   .ax(c_c0), .ay(18'($signed(c_a0))), .az(18'sd0),
-  .bx(18'sd0), .by(18'sd0), .bz(18'sd0),
+  .bx(c_bx), .by(c_by),               .bz(18'sd0),
   .resulta(acc_i[8])
  );
 
- // 4-level pipelined adder tree (30-bit signed accumulators cover full L1 bound < 2^29)
- logic signed [29:0] i_s0 [0:8], i_s1 [0:4], i_s2 [0:2], i_s3 [0:1], i_s4;
- logic signed [29:0] q_s0 [0:7], q_s1 [0:3], q_s2 [0:1], q_s3,       q_s4;
- logic [4:0] valid_pipe, good_pipe;
- logic [63:0] indices [0:4];
+ // 2-level pipelined ternary adder tree directly from registered DSP outputs (saves 840 FFs!)
+ logic signed [29:0] i_s1 [0:2], i_s2;
+ logic signed [29:0] q_s1 [0:2], q_s2;
+ logic [1:0] valid_pipe, good_pipe;
+
+ // Reset-free datapath & index registers (clean LAB control-set packing)
+ always_ff @(posedge clk) begin
+  if (en) begin
+   if (done) out_index <= pending_index;
+   if (!busy && in_valid) pending_index <= in_index - 64'(DELAY);
+
+   // Stage 1: 3:1 ternary sums directly from registered DSP accumulators (+ Q rounding bias)
+   i_s1[0] <= 30'($signed(acc_i[0][29:0])) + 30'($signed(acc_i[1][29:0])) + 30'($signed(acc_i[2][29:0]));
+   i_s1[1] <= 30'($signed(acc_i[3][29:0])) + 30'($signed(acc_i[4][29:0])) + 30'($signed(acc_i[5][29:0]));
+   i_s1[2] <= 30'($signed(acc_i[6][29:0])) + 30'($signed(acc_i[7][29:0])) + 30'($signed(acc_i[8][29:0]));
+   q_s1[0] <= 30'($signed(acc_q[0][29:0])) + 30'($signed(acc_q[1][29:0])) + 30'($signed(acc_q[2][29:0]));
+   q_s1[1] <= 30'($signed(acc_q[3][29:0])) + 30'($signed(acc_q[4][29:0])) + 30'($signed(acc_q[5][29:0]));
+   q_s1[2] <= 30'($signed(acc_q[6][29:0])) + 30'($signed(acc_q[7][29:0])) + (30'sd1 <<< (SHIFT - 1));
+
+   // Stage 2: final 3:1 ternary sums (already pre-biased for arithmetic right shift)
+   i_s2 <= i_s1[0] + i_s1[1] + i_s1[2];
+   q_s2 <= q_s1[0] + q_s1[1] + q_s1[2];
+  end
+ end
 
  always_ff @(posedge clk) begin
   if (reset) begin
-   have_input <= 0; last_input <= 0;
+   have_input <= 0;
    busy <= 0; done <= 0; count <= 0; profile_active <= 1'b0;
-   pending_present <= 0; pending_good <= 0; pending_index <= 0;
+   pending_present <= 0; pending_good <= 0;
    good_history <= '0;
    valid_pipe <= '0; good_pipe <= '0;
    for (int k = 0; k < TAPS - 1; k++) history[k] <= '0;
@@ -124,43 +144,8 @@ module ntsc_rf_analytic65 #(
    done <= busy;
    valid_pipe[0] <= done && pending_present;
    good_pipe[0]  <= pending_good;
-   if (done) indices[0] <= pending_index;
-   for (int k = 1; k <= 4; k++) begin
-    valid_pipe[k] <= valid_pipe[k-1];
-    good_pipe[k]  <= good_pipe[k-1];
-    indices[k]    <= indices[k-1];
-   end
-
-   // Stage 0: capture DSP accumulator outputs
-   for (int k = 0; k < 9; k++) i_s0[k] <= 30'($signed(acc_i[k][29:0]));
-   for (int k = 0; k < 8; k++) q_s0[k] <= 30'($signed(acc_q[k][29:0]));
-
-   // Stage 1
-   i_s1[0] <= i_s0[0] + i_s0[1];
-   i_s1[1] <= i_s0[2] + i_s0[3];
-   i_s1[2] <= i_s0[4] + i_s0[5];
-   i_s1[3] <= i_s0[6] + i_s0[7];
-   i_s1[4] <= i_s0[8];
-   q_s1[0] <= q_s0[0] + q_s0[1];
-   q_s1[1] <= q_s0[2] + q_s0[3];
-   q_s1[2] <= q_s0[4] + q_s0[5];
-   q_s1[3] <= q_s0[6] + q_s0[7];
-
-   // Stage 2
-   i_s2[0] <= i_s1[0] + i_s1[1];
-   i_s2[1] <= i_s1[2] + i_s1[3];
-   i_s2[2] <= i_s1[4];
-   q_s2[0] <= q_s1[0] + q_s1[1];
-   q_s2[1] <= q_s1[2] + q_s1[3];
-
-   // Stage 3
-   i_s3[0] <= i_s2[0] + i_s2[1];
-   i_s3[1] <= i_s2[2];
-   q_s3    <= q_s2[0] + q_s2[1];
-
-   // Stage 4 (aligned final sums)
-   i_s4 <= i_s3[0] + i_s3[1];
-   q_s4 <= q_s3;
+   valid_pipe[1] <= valid_pipe[0];
+   good_pipe[1]  <= good_pipe[0];
 
    if (busy) begin
     busy <= 0;
@@ -168,29 +153,26 @@ module ntsc_rf_analytic65 #(
    end else if (in_valid) begin
     busy <= 1;
     have_input <= 1;
-    last_input <= in_index;
     history[0] <= guarded ? centered : 11'sd0;
     for (int k = 1; k < TAPS - 1; k++) history[k] <= history[k-1];
     good_history <= {good_history[TAPS-3:0], guarded};
     if (count < TAPS) count <= count + 7'd1;
     pending_present <= (count >= DELAY) && (in_index >= DELAY);
     pending_good    <= guarded && (&good_history);
-    pending_index   <= in_index - 64'(DELAY);
    end else begin
     profile_active <= rf_mtf_mode;
    end
   end
  end
 
- wire signed [29:0] rounded_i = (i_s4 + (30'sd1 <<< (SHIFT - 1))) >>> SHIFT;
- wire signed [29:0] rounded_q = (q_s4 + (30'sd1 <<< (SHIFT - 1))) >>> SHIFT;
+ wire signed [29:0] rounded_i = i_s2 >>> SHIFT;
+ wire signed [29:0] rounded_q = q_s2 >>> SHIFT;
  wire clip_i = (rounded_i > 30'sd131071) || (rounded_i < -30'sd131072);
  wire clip_q = (rounded_q > 30'sd131071) || (rounded_q < -30'sd131072);
 
- assign out_valid = valid_pipe[4] && !reset;
- assign out_good  = good_pipe[4] && !clip_i && !clip_q;
+ assign out_valid = valid_pipe[1] && !reset;
+ assign out_good  = good_pipe[1] && !clip_i && !clip_q;
  assign out_i     = clip_i ? (rounded_i[29] ? -18'sd131072 : 18'sd131071) : 18'(rounded_i);
  assign out_q     = clip_q ? (rounded_q[29] ? -18'sd131072 : 18'sd131071) : 18'(rounded_q);
- assign out_index = indices[4];
  assign drain_idle = !busy && !done && !(|valid_pipe);
 endmodule

@@ -31,6 +31,7 @@
 #define VIDEO_CTI_KEY 0x43540000u
 #define VIDEO_RFEQ_CTRL_KEY 0x52450000u
 #define VIDEO_RFEQ_TAP_KEY 0x52500000u
+#define VIDEO_P2_CTRL_KEY 0x50320000u
 #define VIDEO_OSD_OFFSET 100
 #define VIDEO_OSD_KEY 0x4F530000u
 #define VIDEO_OSD_CELL_KEY 0x4F400000u
@@ -45,8 +46,8 @@ struct ar_device {
 	struct mutex lock;
 	bool opened, online;
 	bool has_video_rate, has_rf_correction, has_video_dnr, has_video_cti, has_audio_mode, has_vbi,
-	     has_video_deint, has_video_osd, has_rf_eq;
-	u32 rf_eq_req, fm_wb_req;
+	     has_video_deint, has_video_osd, has_rf_eq, has_phase2;
+	u32 rf_eq_req, fm_wb_req, p2_ctrl_req;
 };
 
 static bool ar_optional_csr_present(struct ar_device *d, unsigned int offset, u32 key)
@@ -691,6 +692,117 @@ static struct attribute *rf_eq_attrs[] = {
 };
 static const struct attribute_group rf_eq_group = { .attrs = rf_eq_attrs };
 
+static bool ar_phase2_csr_present(struct ar_device *d)
+{
+	u32 w6 = 0, w14 = 0, w15 = 0;
+
+	if (!ar_cti_csr_present(d) || !ar_vbi_csr_present(d))
+		return false;
+	/* Read sel=6 first (top 2 bits always 0), then sel=14 (magic nibble 0x2) & sel=15. */
+	if (ar_vbi_read_word(d, 0x0eu, &w6))
+		return false;
+	if (ar_vbi_read_word(d, 0x26u, &w14))
+		return false;
+	if ((w14 >> 20) != 0x2u)
+		return false;
+	if (ar_vbi_read_word(d, 0x27u, &w15))
+		return false;
+	d->p2_ctrl_req = (4u << 8) | (((w14 >> 15) & 0xfu) << 1) | ((w15 >> 20) & 1u);
+	return true;
+}
+
+static int ar_sign_extend_6(u32 v)
+{
+	v &= 0x3fu;
+	return (v & 0x20u) ? (int)(v | ~0x3fu) : (int)v;
+}
+
+static ssize_t video_phase2_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	u32 w14 = 0, w15 = 0;
+	int err;
+	ssize_t ret;
+
+	mutex_lock(&d->lock);
+	if (!d->online || !ar_vbi_csr_present(d)) {
+		ret = -ENODEV;
+	} else {
+		err = ar_vbi_read_word(d, 0x26u, &w14);
+		if (!err && (w14 >> 20) != 0x2u)
+			err = -ENODEV;
+		if (!err)
+			err = ar_vbi_read_word(d, 0x27u, &w15);
+		if (err)
+			ret = err;
+		else
+			ret = sysfs_emit(buf, "%u %u %u %u %u %u %u %d %u %u %u %u %u %u\n",
+					 (w15 >> 20) & 1u,
+					 (w14 >> 15) & 1u,
+					 (w14 >> 16) & 1u,
+					 (w14 >> 17) & 1u,
+					 (w14 >> 18) & 1u,
+					 (d->p2_ctrl_req >> 8) & 0xfu,
+					 (w14 >> 14) & 1u,
+					 ar_sign_extend_6((w14 >> 8) & 0x3fu),
+					 w14 & 0xffu,
+					 (w14 >> 19) & 1u,
+					 (w15 >> 23) & 1u,
+					 (w15 >> 21) & 3u,
+					 (w15 >> 10) & 0x3ffu,
+					 w15 & 0x3ffu);
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static ssize_t video_phase2_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	unsigned int rfsic, yc_align, asym_iq, cfl, b5, b5_slope = 4;
+	u32 req, w14 = 0, w15 = 0;
+	char extra;
+	int parsed, err;
+	ssize_t ret = count;
+
+	parsed = sscanf(buf, "%u %u %u %u %u %u %c",
+			&rfsic, &yc_align, &asym_iq, &cfl, &b5, &b5_slope, &extra);
+	if ((parsed != 5 && parsed != 6) ||
+	    rfsic > 1u || yc_align > 1u || asym_iq > 1u || cfl > 1u || b5 > 1u ||
+	    (parsed == 6 && b5_slope > 15u))
+		return -EINVAL;
+
+	mutex_lock(&d->lock);
+	if (!d->online || !ar_cti_csr_present(d) || !ar_vbi_csr_present(d)) {
+		ret = -ENODEV;
+	} else {
+		if (parsed == 5)
+			b5_slope = (d->p2_ctrl_req >> 8) & 0xfu;
+		req = (b5_slope << 8) | (b5 << 4) | (cfl << 3) |
+		      (asym_iq << 2) | (yc_align << 1) | rfsic;
+		writel(VIDEO_P2_CTRL_KEY | req, d->regs + VIDEO_CTI_OFFSET);
+		udelay(2);
+		err = ar_vbi_read_word(d, 0x26u, &w14);
+		if (!err)
+			err = ar_vbi_read_word(d, 0x27u, &w15);
+		if (err)
+			ret = err;
+		else if ((w14 >> 20) != 0x2u ||
+			 ((w14 >> 15) & 0xfu) != ((b5 << 3) | (cfl << 2) | (asym_iq << 1) | yc_align) ||
+			 ((w15 >> 20) & 1u) != rfsic)
+			ret = -EIO;
+		else
+			d->p2_ctrl_req = req;
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static DEVICE_ATTR_RW(video_phase2);
+static struct attribute *phase2_attrs[] = { &dev_attr_video_phase2.attr, NULL };
+static const struct attribute_group phase2_group = { .attrs = phase2_attrs };
+
 static ssize_t audio_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct ar_device *d = dev_get_drvdata(dev);
@@ -1014,9 +1126,18 @@ static int ar_probe(struct platform_device *pdev)
 			goto remove_video_osd_group;
 		d->has_rf_eq = true;
 	}
+	if (ar_phase2_csr_present(d)) {
+		ret = sysfs_create_group(&d->dev->kobj, &phase2_group);
+		if (ret)
+			goto remove_rf_eq_group;
+		d->has_phase2 = true;
+	}
 	/* Retain struct/MMIO across detach if an open FD still references d. */
 	get_device(d->dev);
 	return 0;
+remove_rf_eq_group:
+	if (d->has_rf_eq)
+		sysfs_remove_group(&d->dev->kobj, &rf_eq_group);
 remove_video_osd_group:
 	if (d->has_video_osd)
 		sysfs_remove_group(&d->dev->kobj, &video_osd_group);
@@ -1057,6 +1178,8 @@ static void ar_detach(struct platform_device *pdev)
 	struct ar_device *d = platform_get_drvdata(pdev);
 	bool busy;
 
+	if (d->has_phase2)
+		sysfs_remove_group(&d->dev->kobj, &phase2_group);
 	if (d->has_rf_eq)
 		sysfs_remove_group(&d->dev->kobj, &rf_eq_group);
 	if (d->has_video_osd)

@@ -768,4 +768,88 @@ class WebTests(unittest.TestCase):
         self.assertIn(b"/api/video-rf-eq", js)
         self.assertIn(b"/api/video-fm-wb", js)
 
+    def test_video_phase2_controls_telemetry_and_persistence(self):
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertIsNone(status["video_phase2"])
+        headers = {"X-Endgame-Token": status["token"], "Content-Type": "application/json"}
+        self.assertEqual(self.request("POST", "/api/video-phase2", '{"rfsic":1}', headers)[0], 409)
+
+        p2_path = self.path.parent / "video_phase2"
+        rf_eq_path = self.path.parent / "video_rf_eq"
+        # rfsic yc_align asym_iq cfl b5 slope yc_locked yc_shift_q3 b5_sig_h0_q6 rfsic_act lms_lock carr_ok wl wr
+        p2_path.write_text("0 0 0 0 0 4 1 -2 70 0 0 3 0 0\n")
+        # -14.8 dB burst sideband ratio -> rho_db_to_b5_slope -> 7
+        rf_eq_path.write_text("0 0 2 100000 500000 3311 8000 -8000\n")
+        self.server.video_phase2_path = p2_path
+        self.server.video_rf_eq_path = rf_eq_path
+
+        status = json.loads(self.request("GET", "/api/status")[1])
+        p2 = status["video_phase2"]
+        self.assertEqual(p2["rfsic"], 0)
+        self.assertEqual(p2["b5_slope"], 4)
+        self.assertTrue(p2["yc_locked"])
+        self.assertAlmostEqual(p2["yc_shift_px"], -0.25, places=3)
+        self.assertAlmostEqual(p2["b5_noise_ire"], 1.09, places=2)
+        self.assertTrue(p2["carr_l_ok"] and p2["carr_r_ok"])
+
+        # Validation & CSRF checks
+        for bad in ('{}', '{"rfsic":2}', '{"cfl":true}', '{"b5_slope":16}', '{"b5_slope":-1}', '{"bogus":1}'):
+            self.assertEqual(self.request("POST", "/api/video-phase2", bad, headers)[0], 400)
+        self.assertEqual(self.request("POST", "/api/video-phase2", '{"rfsic":1}',
+                                      headers | {"X-Endgame-Token": "wrong"})[0], 403)
+        self.assertEqual(self.request("POST", "/api/video-phase2", '{"rfsic":1}',
+                                      headers | {"Origin": "http://other.invalid"})[0], 403)
+
+        writes = []
+        orig_write = Path.write_text
+        def fake_p2_write(p, text, *a, **kw):
+            if p == p2_path:
+                writes.append(text.strip())
+                parts = text.strip().split()
+                r, y, a_iq, cfl, b5, sl = parts
+                return orig_write(p, f"{r} {y} {a_iq} {cfl} {b5} {sl} 1 4 70 {r} {r} 3 128 64\n", *a, **kw)
+            return orig_write(p, text, *a, **kw)
+
+        with patch.object(Path, "write_text", fake_p2_write):
+            code, body = self.request(
+                "POST", "/api/video-phase2",
+                '{"rfsic":1,"yc_align":1,"asym_iq":1,"cfl":1,"b5_wiener":1}', headers,
+            )
+            self.assertEqual(code, 200)
+            st = json.loads(body)
+            self.assertEqual((st["rfsic"], st["yc_align"], st["asym_iq"], st["cfl"], st["b5_wiener"]), (1, 1, 1, 1, 1))
+            # Auto-derived b5_slope from -14.8 dB rf_eq telemetry!
+            self.assertEqual(st["b5_slope"], 7)
+            self.assertAlmostEqual(st["yc_shift_px"], 0.5, places=3)
+            self.assertTrue(st["rfsic_active"] and st["lms_locked"])
+            self.assertAlmostEqual(st["wl_mag_ire"], 2.0, places=2)
+            self.assertAlmostEqual(st["wr_mag_ire"], 1.0, places=2)
+
+            # Partial update preserves other toggles and honors explicit slope
+            code, body = self.request("POST", "/api/video-phase2", '{"cfl":0,"b5_slope":5}', headers)
+            self.assertEqual(code, 200)
+            st2 = json.loads(body)
+            self.assertEqual((st2["rfsic"], st2["yc_align"], st2["asym_iq"], st2["cfl"], st2["b5_wiener"], st2["b5_slope"]),
+                             (1, 1, 1, 0, 1, 5))
+
+        reloaded = Settings(self.path)
+        self.assertEqual((reloaded.rfsic, reloaded.yc_align, reloaded.asym_iq, reloaded.cfl, reloaded.b5_wiener),
+                         (1, 1, 1, 0, 1))
+        p2_path.write_text("0 0 0 0 0 4 0 0 0 0 0 0 0 0\n")
+        with patch.object(Path, "write_text", fake_p2_write):
+            srv2 = Server(("127.0.0.1", 0), reloaded, video_phase2_path=p2_path, video_rf_eq_path=rf_eq_path)
+            srv2.server_close()
+        self.assertTrue(p2_path.read_text().startswith("1 1 1 0 1 "))
+
+        # Invalid persisted phase2 setting fails explicitly
+        self.path.write_text('{"version":1,"preference":"digital","cfl":2}\n')
+        with self.assertRaises(ValueError):
+            Settings(self.path)
+
+        page = self.request("GET", "/")[1]
+        js = self.request("GET", "/app.js")[1]
+        self.assertIn(b"p2-rfsic", page)
+        self.assertIn(b"p2-b5-wiener", page)
+        self.assertIn(b"/api/video-phase2", js)
+
 if __name__ == "__main__": unittest.main()

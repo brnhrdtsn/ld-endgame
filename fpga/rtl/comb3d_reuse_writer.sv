@@ -28,12 +28,17 @@ module comb3d_reuse_writer #(
  input logic [1:0] bresp,input logic [6:0] bid,input logic bvalid,output wire bready
 );
  localparam integer DATA_BEATS=(WIDTH+3)/4,TOTAL_BEATS=DATA_BEATS+1;
- logic [255:0] header[0:1];
- logic [29:0] address[0:1];
+ logic [63:0] f_field, f_generation;
+ logic [2:0]  f_bank;
+ logic        f_parity, f_known;
+ logic [63:0] h_line_id[0:1];
+ logic signed [15:0] h_phase[0:1];
+ logic [8:0]  h_row[0:1];
+ logic [1:0]  h_pgood, h_setup;
  logic [1:0] occupied,complete,phase_known;
  logic cap,cap_page,tail,head;
  logic [9:0] expected_x;
- logic [255:0] read_data;
+ logic [93:0] low_pair;
  wire [93:0] sample_pair;
  logic pair;
  logic sealing,bad_field;
@@ -41,32 +46,48 @@ module comb3d_reuse_writer #(
  state_t state;
  logic [7:0] offset;
  logic [3:0] beat,count;
+ wire field_compat=(occupied==2'b00)||(line_field==f_field&&line_generation==f_generation&&line_bank==f_bank&&line_parity==f_parity&&line_known==f_known);
  wire accept_start=line_start&&line_ready;
  wire accept_pixel=pixel_valid&&(cap||accept_start)&&!abort_line&&!fault;
  wire selected_page=cap?cap_page:tail;
  wire ordered=pixel_x==(accept_start?10'd0:expected_x)&&pixel_x<WIDTH;
- assign line_ready=!reset&&memory_ready&&!fault&&!sealing&&!seal_done&&!cap&&!occupied[tail];
+ assign line_ready=!reset&&memory_ready&&!fault&&!sealing&&!seal_done&&!cap&&!occupied[tail]&&field_compat;
  assign seal_ready=!reset&&!sealing&&!seal_done;
  assign idle=!cap&&occupied==0&&state==W_IDLE&&!awvalid&&!sealing;
  assign awsize=3'd5;assign awburst=2'b01;assign awid=0;
- assign wstrb=32'hffffffff;assign wdata=read_data;
+ assign wstrb=32'hffffffff;
  assign wvalid=state==W_SEND;assign wlast=beat==count-1;
  assign bready=state==W_RESP;
  comb3d_reuse_capture_ram storage(.clk,.write(accept_pixel&&ordered),.write_address({selected_page,pixel_x}),
   .data({pixel_shallow,pixel_repaired,pixel_c2_good,pixel_c2,pixel_good,pixel_sample}),.read(state==W_LOAD&&offset+beat!=0),
   .read_address({head,9'((offset+beat-1)*2+pair)}),.q(sample_pair));
  always_ff @(posedge clk)begin
-  if(state==W_LOAD&&offset+beat==0)read_data<=header[head];
-  if(state==W_PACK)for(int j=0;j<2;j++)
-   read_data[(2*pair+j)*64+:64]<=((offset+beat-1)*4+2*pair+j)<WIDTH?{17'd0,sample_pair[j*47+:47]}:64'd0;
+  if(state==W_PACK&&!pair)low_pair<=sample_pair;
  end
+ wire [255:0] head_header={32'h43335231,3'd0,h_setup[head],h_pgood[head],f_known,f_parity,h_row[head],h_phase[head],f_generation,h_line_id[head],f_field};
+ wire [7:0] data_beat_idx=offset+{4'd0,beat}-8'd1;
+ wire [9:0] base_px={data_beat_idx,2'b00};
+ logic [255:0] packed_wdata;
+ always_comb begin
+  if(offset==8'd0&&beat==4'd0)begin
+   packed_wdata=head_header;
+  end else begin
+   packed_wdata[  0+:64]=({22'd0,base_px}+32'd0<WIDTH)?{17'd0,low_pair[ 0+:47]}:64'd0;
+   packed_wdata[ 64+:64]=({22'd0,base_px}+32'd1<WIDTH)?{17'd0,low_pair[47+:47]}:64'd0;
+   packed_wdata[128+:64]=({22'd0,base_px}+32'd2<WIDTH)?{17'd0,sample_pair[ 0+:47]}:64'd0;
+   packed_wdata[192+:64]=({22'd0,base_px}+32'd3<WIDTH)?{17'd0,sample_pair[47+:47]}:64'd0;
+  end
+ end
+ assign wdata=packed_wdata;
  always_ff @(posedge clk)begin
   if(reset)begin
    occupied<=0;complete<=0;phase_known<=0;cap<=0;cap_page<=0;tail<=0;head<=0;
    expected_x<=0;pair<=0;sealing<=0;seal_done<=0;seal_good<=0;bad_field<=0;
    dropped_lines<=0;fault<=0;state<=W_IDLE;offset<=0;beat<=0;count<=0;
    awaddr<=0;awlen<=0;awvalid<=0;
-   for(int p=0;p<2;p++)begin header[p]<=0;address[p]<=0;end
+   f_field<=64'd0;f_generation<=64'd0;f_bank<=3'd0;f_parity<=1'b0;f_known<=1'b0;
+   h_pgood<=2'b00;h_setup<=2'b00;
+   for(int p=0;p<2;p++)begin h_line_id[p]<=64'd0;h_phase[p]<=16'sd0;h_row[p]<=9'd0;end
   end else begin
    if(!memory_ready&&!idle)fault<=1;
    if(seal_done&&seal_ack)begin seal_done<=0;bad_field<=0;end
@@ -74,8 +95,10 @@ module comb3d_reuse_writer #(
    if(accept_start)begin
     cap<=1;cap_page<=tail;occupied[tail]<=1;complete[tail]<=0;phase_known[tail]<=0;
     expected_x<=0;
-    address[tail]<=BASE+{5'd0,line_bank,line_row,13'd0};
-    header[tail]<={32'h43335231,3'd0,line_setup,1'b0,line_known,line_parity,line_row,16'd0,line_generation,line_id,line_field};
+    if(occupied==2'b00)begin
+     f_field<=line_field;f_generation<=line_generation;f_bank<=line_bank;f_parity<=line_parity;f_known<=line_known;
+    end
+    h_line_id[tail]<=line_id;h_row[tail]<=line_row;h_phase[tail]<=16'sd0;h_pgood[tail]<=1'b0;h_setup[tail]<=line_setup;
    end
    if(accept_pixel)begin
     if(!ordered)begin cap<=0;occupied[selected_page]<=0;bad_field<=1;end
@@ -84,8 +107,8 @@ module comb3d_reuse_writer #(
      if(pixel_x==WIDTH-1)begin complete[selected_page]<=1;cap<=0;tail<=!selected_page;end
     end
    end
-   if(desc_valid)for(int p=0;p<2;p++)if(occupied[p]&&header[p][127:64]==desc_line)begin
-    header[p][207:192]<=desc_phase;header[p][219]<=desc_good;phase_known[p]<=1;
+   if(desc_valid)for(int p=0;p<2;p++)if(occupied[p]&&h_line_id[p]==desc_line)begin
+    h_phase[p]<=desc_phase;h_pgood[p]<=desc_good;phase_known[p]<=1;
    end
    if(abort_line&&cap)begin cap<=0;occupied[cap_page]<=0;complete[cap_page]<=0;bad_field<=1;end
    if(seal_valid&&seal_ready)begin
@@ -93,15 +116,15 @@ module comb3d_reuse_writer #(
     if(cap&&!(accept_pixel&&ordered&&pixel_x==WIDTH-1))begin cap<=0;occupied[cap_page]<=0;complete[cap_page]<=0;bad_field<=1;end
    end
    // A missing burst result must not deadlock the entire video stream.
-   if(sealing)for(int p=0;p<2;p++)if(occupied[p]&&complete[p]&&!phase_known[p]&&!(desc_valid&&header[p][127:64]==desc_line))begin
-    phase_known[p]<=1;header[p][219]<=0;
+   if(sealing)for(int p=0;p<2;p++)if(occupied[p]&&complete[p]&&!phase_known[p]&&!(desc_valid&&h_line_id[p]==desc_line))begin
+    phase_known[p]<=1;h_pgood[p]<=0;
    end
    if(sealing&&occupied==0&&state==W_IDLE&&!awvalid)begin sealing<=0;seal_done<=1;seal_good<=!fault;end
    if(awvalid&&awready)awvalid<=0;
    case(state)
     W_IDLE:if(occupied[head]&&complete[head]&&phase_known[head]&&!fault&&memory_ready)begin
      offset<=0;beat<=0;pair<=0;count<=4'(TOTAL_BEATS>8?8:TOTAL_BEATS);
-     awaddr<=address[head];awlen<=8'((TOTAL_BEATS>8?8:TOTAL_BEATS)-1);awvalid<=1;state<=W_ADDR;
+     awaddr<=BASE+{5'd0,f_bank,h_row[head],13'd0};awlen<=8'((TOTAL_BEATS>8?8:TOTAL_BEATS)-1);awvalid<=1;state<=W_ADDR;
     end else if(!occupied[head]&&occupied[!head])head<=!head;
     W_ADDR:if(awvalid&&awready)state<=W_LOAD;
     W_LOAD:state<=offset+beat==0?W_SEND:W_PACK;

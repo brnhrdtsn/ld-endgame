@@ -67,7 +67,8 @@ module bwdif_stripe #(parameter integer WIDTH=800,ROWS=240,PX_BITS=8)(
  logic [1:0] gather_mode;
  logic [2:0] response_phase;
  logic response,have_taps;
- logic [PIX_W-1:0] gathered[18],issued[18];
+ logic [PIX_W-1:0] gathered[18];
+ logic [2*PX_BITS-1:0] issued[18];
  logic [1:0] issue_mode;
  logic [1:0] issue_flags;
  wire spatial_parity=parity^second;
@@ -85,9 +86,9 @@ module bwdif_stripe #(parameter integer WIDTH=800,ROWS=240,PX_BITS=8)(
  assign advance=!component_valid||retire_component;
  wire [PIX_W-1:0] incoming[5];
  for(genvar f=0;f<5;f++)assign incoming[f]=gather_second?sample_q[f+1]:sample_q[f];
- wire [1:0] channel=phase[2:1];
  wire [18*PX_BITS-1:0] component_taps;
- for(genvar t=0;t<18;t++)assign component_taps[PX_BITS*t+:PX_BITS]=issued[t][PX_BITS*channel+:PX_BITS];
+ for(genvar t=0;t<18;t++)
+  assign component_taps[PX_BITS*t+:PX_BITS]=(phase==3'd0)?gathered[t][PX_BITS-1:0]:issued[t][PX_BITS-1:0];
  bwdif_component #(.PX_BITS(PX_BITS)) math(.clk,.reset(reset||start),.in_valid(have_taps&&!phase[0]&&advance),
   .out_ready(retire_component),.in_ready(component_ready),.mode(issue_mode),
   .taps(component_taps),.out_valid(component_valid),.pixel(component));
@@ -158,12 +159,16 @@ module bwdif_stripe #(parameter integer WIDTH=800,ROWS=240,PX_BITS=8)(
      if(response_phase==(gather_parity?0:1))gathered[2]<=incoming[2];
      if(response_phase==(gather_parity?3:4))gathered[3]<=incoming[2];
     end
+    if(phase==3'd2)begin
+     for(int t=0;t<18;t++)issued[t][PX_BITS-1:0]<=issued[t][2*PX_BITS-1:PX_BITS];
+    end
     if(phase==5)begin
      have_taps<=gather;phase<=0;
-     for(int t=0;t<18;t++)issued[t]<=gathered[t];
+     // Channel 0 is consumed directly from gathered[] at phase 0 before response overwrites any tap.
+     for(int t=0;t<18;t++)issued[t]<=gathered[t][3*PX_BITS-1:PX_BITS];
      // The last RAM response is concurrent with this transfer.
-     issued[12]<=incoming[1];issued[17]<=incoming[3];
-     if(!gather_parity)issued[3]<=incoming[2];
+     issued[12]<=incoming[1][3*PX_BITS-1:PX_BITS];issued[17]<=incoming[3][3*PX_BITS-1:PX_BITS];
+     if(!gather_parity)issued[3]<=incoming[2][3*PX_BITS-1:PX_BITS];
      issue_mode<=core_flags[1]?gather_mode:2'd3;
      issue_flags<=core_flags[1]?core_flags:spatial_flags;
      if(gather)begin

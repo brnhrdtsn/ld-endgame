@@ -19,32 +19,22 @@ module comb3d_board_preprocess #(
  output wire out_finish,output wire idle,output logic [31:0] dropped_lines,
  output wire [8:0] out_luma_gain_q8
 );
- // Register the stream for the two tag lookups within each core cycle.
- logic q_finish, q_abort_capture, q_meta_valid, q_meta_known, q_meta_parity, q_in_valid, q_in_good, q_in_setup, q_desc_valid, q_desc_good;
- logic [63:0] q_meta_line, q_meta_field, q_in_line, q_desc_line;
- logic [8:0] q_meta_slot;
+ // Register the pixel stream; once-per-line meta/desc payloads latch directly into m_*/d_* (-220 FFs).
+ logic q_finish, q_abort_capture, q_meta_valid, q_in_valid, q_in_good, q_in_setup, q_desc_valid;
+ logic [63:0] q_in_line;
  logic signed [23:0] q_in_sample;
  logic [9:0] q_in_pixel;
- logic signed [15:0] q_desc_phase;
  always_ff @(posedge clk) begin
   q_finish <= finish && !reset && !source_restart;
   q_abort_capture <= abort_capture && !reset && !source_restart;
   q_meta_valid <= meta_valid && !reset && !source_restart;
-  q_meta_known <= meta_known;
-  q_meta_parity <= meta_parity;
   q_in_valid <= in_valid && !reset && !source_restart;
   q_in_good <= in_good;
   q_in_setup <= in_setup;
   q_desc_valid <= desc_valid && !reset && !source_restart;
-  q_desc_good <= desc_good;
-  q_meta_line <= meta_line;
-  q_meta_field <= meta_field;
   q_in_line <= in_line;
-  q_desc_line <= desc_line;
-  q_meta_slot <= meta_slot;
   q_in_sample <= in_sample;
   q_in_pixel <= in_pixel;
-  q_desc_phase <= desc_phase;
  end
  logic [5:0] occupied,complete,phase_good,phase_seen,meta_seen,known,locked;
  logic [12:0] age[0:5];
@@ -205,7 +195,7 @@ module comb3d_board_preprocess #(
  wire [24:0] fixed_sample;
  // 4-phase (4*fsc) horizontal donor cache for top-of-field multi-line scratches where
  // even repaired slot-2 donor is unavailable. Bounded to 8 subcarrier cycles (32 px).
- logic [24:0] h_donor[0:3];
+ (* ramstyle="logic" *) logic [24:0] h_donor[0:3] = '{default: '0};
  logic [3:0] h_donor_valid;
  logic [3:0] h_donor_age[0:3];
  wire [1:0] h_phase = repair_x[1:0];
@@ -243,7 +233,7 @@ module comb3d_board_preprocess #(
  always_ff @(posedge clk)begin
   if(restart)begin
    repaired<=0;dirty<=0;repair_page<=0;repair_state<=WAIT_ROW;repair_x<=0;mask_bits<=0;
-   h_donor_valid<=4'd0;for(int k=0;k<4;k++)begin h_donor[k]<=25'd0;h_donor_age[k]<=4'd0;end
+   h_donor_valid<=4'd0;for(int k=0;k<4;k++) h_donor_age[k]<=4'd0;
   end
   else begin
    if(accept_row)begin dirty[wp]<=0;repaired[wp]<=0;end
@@ -293,9 +283,11 @@ module comb3d_board_preprocess #(
   logic signed [15:0] d;d=b-a-16'sh8000;return d>=-1024&&d<=1024;
  endfunction
  logic previous_good,next_good,prev_phase_ok,next_phase_ok;
- logic signed [18:0] history[0:2][0:3];logic [3:0] history_good[0:2];
+ logic signed [18:0] history[0:2][0:3] = '{default: '{default: '0}};
+ logic [3:0] history_good[0:2];
  logic [3:0] history_clean[0:1];
- logic signed [20:0] bands[0:2],left_bands[0:2];logic [2:0] bands_good,left_good;
+ logic signed [20:0] bands[0:2] = '{default: '0}, left_bands[0:2] = '{default: '0};
+ logic [2:0] bands_good,left_good;
  logic [1:0] bands_clean,left_clean;
  logic signed [20:0] band_now[0:2];logic [2:0] good_now,band_good_now;
  logic [1:0] clean_now,band_clean_now;
@@ -335,12 +327,15 @@ module comb3d_board_preprocess #(
  wire signed [20:0] comb_nl = use_next ? left_bands[2] : left_bands[0];
  wire spatial_ok = bands_good[1] && left_good[1] && (prev_band_ok || next_band_ok);
  wire [31:0] tag_in={spatial_ok,bands_good[1],18'd0,vector_x};
+ wire [4:0] stage6_addr_bus[0:0];
+ wire [20:0] fallback[0:0];
  comb3d_shared_difference spatial(.fast_clk,.clk,.reset(restart||launch),.enable(advance),
   .in_valid(busy&&feeding&&!micro&&vector_valid&&vector_x>=0&&vector_x<WIDTH),.in_ready(spatial_ready),
   .b(bands[1]),.p(comb_p),.n(comb_n),.bl(left_bands[1]),.pl(comb_pl),.nl(comb_nl),
-  .in_tag(tag_in),.out_valid(spatial_out_valid),.out_ready(advance),.out_c(spatial_c),.out_tag(spatial_tag));
+  .in_tag(tag_in),.b_stage6($signed(fallback[0])),.stage6_addr(stage6_addr_bus[0]),
+  .out_valid(spatial_out_valid),.out_ready(advance),.out_c(spatial_c),.out_tag(spatial_tag));
  wire [4:0] address[0:0];assign address[0]=spatial_tag[4:0];
- wire [26:0] original[0:0];wire [20:0] fallback[0:0];
+ wire [26:0] original[0:0];
  // Adjust only the outgoing composite. The spatial high-pass is
  // 2*z^-2 - z^-4 - 1, hence its response to a row constant is zero.
  // Include a guard on both sides of the active comb band. The adjustment
@@ -367,11 +362,11 @@ module comb3d_board_preprocess #(
  comb3d_ring #(.WIDTH(27)) original_delay(.clk,.write_enable(level_write),.write_address(level_address),
   .write_data(level_word),.read_address(address),.read_data(original));
  comb3d_ring #(.WIDTH(21)) band_delay(.clk,.write_enable(update),.write_address(5'(column-2)),
-  .write_data(band_now[1]),.read_address(address),.read_data(fallback));
+  .write_data(band_now[1]),.read_address(stage6_addr_bus),.read_data(fallback));
  assign out_valid=spatial_out_valid&&!restart;
  assign out_sample=original[0][23:0];assign out_good=original[0][24];assign out_repaired=original[0][25];assign out_shallow=original[0][26];assign out_known=1'b1;
  assign out_c2=({slots[rp],parities[rp]}<FIRST_LINE||{slots[rp],parities[rp]}>=LAST_LINE)?19'sd0:
-  c_quantize(spatial_tag[31]?spatial_c:22'($signed(fallback[0])));
+  c_quantize(spatial_c);
  assign out_c2_good=spatial_tag[30];assign out_pixel=spatial_tag[9:0];
  // Single 80 MHz 16x64 MLAB + sequential tag/field scanner replacing the 240 MHz parallel CAMs:
  //   addr 0..5:  page_line[0..5]
@@ -412,6 +407,9 @@ module comb3d_board_preprocess #(
  wire [63:0] tag_wr_data = accept_row ? q_in_line : m_field;
  logic [4:0] tag_rd_addr[0:0];
  wire [63:0] tag_q[0:0];
+ wire [63:0] scan_cmp_target = (scan_st == S_DESC_LINE) ? d_line
+                             : (scan_st == S_META_FIELD) ? m_field : m_line;
+ wire tag_eq_target = (tag_q[0] == scan_cmp_target);
  always_comb begin
   case (scan_st)
    S_META_LINE, S_DESC_LINE: tag_rd_addr[0] = {2'b00, scan_idx};
@@ -446,12 +444,14 @@ module comb3d_board_preprocess #(
    out_line_r<=0;out_field_r<=0;
   end else begin
    for(int p=0;p<6;p++)if(complete[p]&&age[p]<DESCRIPTOR_TIMEOUT)age[p]<=age[p]+13'd1;
-   if(q_meta_valid)begin
-    m_pend<=1'b1;m_line<=q_meta_line;m_field<=q_meta_field;m_slot<=q_meta_slot;m_parity<=q_meta_parity;m_known<=q_meta_known;
+   if(meta_valid && !restart)begin
+    m_line<=meta_line;m_field<=meta_field;m_slot<=meta_slot;m_parity<=meta_parity;m_known<=meta_known;
    end
-   if(q_desc_valid)begin
-    d_pend<=1'b1;d_line<=q_desc_line;d_phase<=q_desc_phase;d_good<=q_desc_good;
+   if(desc_valid && !restart)begin
+    d_line<=desc_line;d_phase<=desc_phase;d_good<=desc_good;
    end
+   if(q_meta_valid) m_pend<=1'b1;
+   if(q_desc_valid) d_pend<=1'b1;
    if(q_abort_capture&&cap)begin cap<=0;occupied[cap_page]<=0;complete[cap_page]<=0;
     if(dropped_lines!=32'hffffffff)dropped_lines<=dropped_lines+1;
    end
@@ -501,37 +501,46 @@ module comb3d_board_preprocess #(
      scan_st <= S_IDLE;
     end
     S_META_LINE: begin
-     if ((accept_row && wp == scan_idx) ? (q_in_line == m_line) : (occupied[scan_idx] && tag_q[0] == m_line))
-      m_hit[scan_idx] <= 1'b1;
-     if (accept_row && wp != scan_idx)
-      m_hit[wp] <= (q_in_line == m_line);
-     if (scan_idx == 3'd5) begin
-      if ((|m_hit) || ((accept_row && wp == 3'd5) ? (q_in_line == m_line) : (occupied[5] && tag_q[0] == m_line)) ||
-          (accept_row && wp != 3'd5 && q_in_line == m_line)) begin
-       f_hit_valid <= 1'b0;
-       f_hit_key <= 3'd0;
-       scan_idx <= 3'd0;
-       scan_st <= S_META_FIELD;
-      end else begin
-       if (!q_meta_valid) m_pend <= 1'b0;
-       scan_st <= S_IDLE;
-      end
+     if (accept_row) begin
+      m_hit <= 6'd0;
+      scan_idx <= 3'd0;
      end else begin
-      scan_idx <= scan_idx + 3'd1;
+      if (occupied[scan_idx] && tag_eq_target)
+       m_hit[scan_idx] <= 1'b1;
+      if (scan_idx == 3'd5) begin
+       if ((|m_hit) || (occupied[5] && tag_eq_target)) begin
+        f_hit_valid <= 1'b0;
+        f_hit_key <= 3'd0;
+        scan_idx <= 3'd0;
+        scan_st <= S_META_FIELD;
+       end else begin
+        if (!q_meta_valid) m_pend <= 1'b0;
+        scan_st <= S_IDLE;
+       end
+      end else begin
+       scan_idx <= scan_idx + 3'd1;
+      end
      end
     end
     S_META_FIELD: begin
-     if (accept_row) m_hit[wp] <= (q_in_line == m_line);
-     if (field_init[scan_idx] && tag_q[0] == m_field) begin
-      f_hit_valid <= 1'b1;
-      f_hit_key <= scan_idx;
+     if (accept_row) begin
+      m_hit <= 6'd0;
+      scan_idx <= 3'd0;
+      scan_st <= S_META_LINE;
+     end else begin
+      if (field_init[scan_idx] && tag_eq_target) begin
+       f_hit_valid <= 1'b1;
+       f_hit_key <= scan_idx;
+      end
+      if (scan_idx == 3'd7) scan_st <= S_META_COMMIT;
+      else scan_idx <= scan_idx + 3'd1;
      end
-     if (scan_idx == 3'd7) scan_st <= S_META_COMMIT;
-     else scan_idx <= scan_idx + 3'd1;
     end
     S_META_COMMIT: begin
      if (accept_row) begin
-      m_hit[wp] <= (q_in_line == m_line);
+      m_hit <= 6'd0;
+      scan_idx <= 3'd0;
+      scan_st <= S_META_LINE;
      end else begin
       if (!f_hit_valid && (|m_hit_elig)) field_init[alloc_key] <= 1'b1;
       for (int p = 0; p < 6; p++) begin
@@ -548,22 +557,20 @@ module comb3d_board_preprocess #(
      end
     end
     S_DESC_LINE: begin
-     if ((accept_row && wp == scan_idx) ? (q_in_line == d_line) :
-         (occupied[scan_idx] && tag_q[0] == d_line && !locked[scan_idx] && (!complete[scan_idx] || age[scan_idx] < DESCRIPTOR_TIMEOUT))) begin
-      phases[scan_idx] <= d_phase;
-      phase_good[scan_idx] <= d_good;
-      phase_seen[scan_idx] <= 1'b1;
-     end
-     if (accept_row && wp != scan_idx && q_in_line == d_line) begin
-      phases[wp] <= d_phase;
-      phase_good[wp] <= d_good;
-      phase_seen[wp] <= 1'b1;
-     end
-     if (scan_idx == 3'd5) begin
-      if (!q_desc_valid) d_pend <= 1'b0;
-      scan_st <= S_IDLE;
+     if (accept_row) begin
+      scan_idx <= 3'd0;
      end else begin
-      scan_idx <= scan_idx + 3'd1;
+      if (occupied[scan_idx] && tag_eq_target && !locked[scan_idx] && (!complete[scan_idx] || age[scan_idx] < DESCRIPTOR_TIMEOUT)) begin
+       phases[scan_idx] <= d_phase;
+       phase_good[scan_idx] <= d_good;
+       phase_seen[scan_idx] <= 1'b1;
+      end
+      if (scan_idx == 3'd5) begin
+       if (!q_desc_valid) d_pend <= 1'b0;
+       scan_st <= S_IDLE;
+      end else begin
+       scan_idx <= scan_idx + 3'd1;
+      end
      end
     end
     default: scan_st <= S_IDLE;
@@ -583,7 +590,10 @@ module comb3d_board_preprocess #(
     next_good<=next_adj_w;
     prev_phase_ok<=prev_adj_w&&phase_seen[rp]&&phase_seen[prev_page]&&phase_good[rp]&&phase_good[prev_page]&&opposite(phases[rp],phases[prev_page]);
     next_phase_ok<=next_adj_w&&phase_seen[rp]&&phase_seen[next_page]&&phase_good[rp]&&phase_good[next_page]&&opposite(phases[rp],phases[next_page]);
-    for(int r=0;r<3;r++)begin history_good[r]<=0;for(int j=0;j<4;j++)history[r][j]<=0;bands[r]<=0;left_bands[r]<=0;end
+    for(int r=0;r<3;r++)begin
+     history_good[r]<=0;
+     if(ACTIVE_START<2)begin for(int j=0;j<4;j++)history[r][j]<=0;bands[r]<=0;left_bands[r]<=0;end
+    end
     for(int r=0;r<2;r++)history_clean[r]<=0;
    end else if(busy&&advance)begin
     if(feeding)begin

@@ -58,7 +58,7 @@ module tbc_timing_history (
     wire ignore_duplicate,restore_lock;
     wire keep_edge=edge_valid && !ignore_duplicate;
     wire [6:0] flags={sample_valid,possible_dropout,hard_break,keep_edge,vertical,possible_eq,field_valid};
-    (* ramstyle="M20K" *) logic [6:0] calendar[0:DELAY-1];
+    (* ramstyle="M20K, no_rw_check" *) logic [6:0] calendar[0:DELAY-1];
     logic [6:0] read_flags;
     always_ff @(posedge clk) begin
         calendar[address]<=flags;
@@ -84,9 +84,26 @@ module tbc_timing_history (
     tbc_event_history #(.WIDTH(76),.DEPTH(32),.STYLE("M20K")) edge_history(.clk,.reset,
         .push(keep_edge),.pop(delayed_edge),.data({edge_good,edge_locked||restore_lock,edge_missed,edge_index,edge_phase}),
         .head({dg,dl,dm,dp}));
-    tbc_event_history #(.WIDTH(66),.DEPTH(4),.STYLE("logic")) field_history(.clk,.reset,
-        .push(field_valid),.pop(video_field),.data({field_start,parity_known,field_parity}),
-        .head({video_start,video_known,video_parity}));
+
+    // At most one field_valid can ever reside inside the 6144-clock calendar window;
+    // a 2-entry ping-pong register replaces 4x66 + 66 head FFs (-121 ALMs).
+    (* ramstyle="logic" *) logic [65:0] field_slot [0:1] = '{default: '0};
+    logic field_wp, field_rp;
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            field_wp <= 1'b0;
+            field_rp <= 1'b0;
+        end else begin
+            if (field_valid) begin
+                field_slot[field_wp] <= {field_start, parity_known, field_parity};
+                field_wp <= ~field_wp;
+            end
+            if (video_field) begin
+                field_rp <= ~field_rp;
+            end
+        end
+    end
+    assign {video_start, video_known, video_parity} = field_slot[field_rp];
     wire covered;
     assign timing_vertical=delayed_vertical && !(delayed_eq && covered);
     assign geometry_break=delayed_geometry || (delayed_dropout && !covered) ||

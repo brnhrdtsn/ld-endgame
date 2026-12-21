@@ -84,10 +84,9 @@ module ntsc_early_coordinates #(
     wire [20:0] span_local = span_signed[20:0];
     wire span_in_range = !span_signed[21] && span_local >= 21'd1240064 && span_local <= 21'd1362944;
     wire predict_quality = PREDICT_PILOT ? (quality == 2'd1 || quality == 2'd3) : (quality == 2'd1);
+    wire [21:0] period_bias = {1'b0, span_local} - {1'b0, timing_period} + 22'd4096;
     wire can_predict = continuous && !origin && old_timing_good && have_period && predict_quality && timing_age<3 &&
-        span_in_range &&
-        ({1'b0, span_local} + 22'd4096 >= {1'b0, timing_period}) &&
-        ({1'b0, span_local} <= {1'b0, timing_period} + 22'd4096);
+        span_in_range && ((period_bias[21:13] == 9'd0) || (period_bias == 22'd8192));
     wire gain_valid,gain_measured;wire[19:0] gain_period;
     line_speed_guard guard(.clk,.reset(cancel),.in_valid(state==SELECT_MAP&&continuous&&!poisoned),
       .in_good(continuous&&!poisoned),.in_period(duration),.out_valid(gain_valid),.out_measured(gain_measured),.out_period(gain_period));
@@ -106,6 +105,8 @@ module ntsc_early_coordinates #(
                                  $signed({10'd0, timing_period, 3'd0});
     assign error_sum={1'b0,error_term}+{1'b0,remainder_step};
     assign div_start=state==PS_START || state==PO_START || state==SH_START || state==SS_START || state==SO_START || state==GAIN_START;
+    wire signed [36:0] mag_in = (state == SH_START) ? product : 37'(offset_numerator);
+    wire [35:0] mag_abs = 36'(mag_in[36] ? -mag_in : mag_in);
     always_comb begin
         div_numerator=0; div_denominator=910;
         case(state)
@@ -119,28 +120,27 @@ module ntsc_early_coordinates #(
                 else begin div_numerator=36'(duration)*84+455; div_denominator=910; end
             end
             SH_START: begin
-                div_numerator=36'(product<0 ? -product : product)+36'd7454720;
+                div_numerator=mag_abs+36'd7454720;
                 div_denominator=14909440;
             end
             SS_START: begin div_numerator={14'd0,span,1'b0}; div_denominator=3640; end
             SO_START: begin
-                div_numerator=36'(offset_numerator<0 ? -offset_numerator : offset_numerator);
+                div_numerator=mag_abs;
                 div_denominator=3640;
             end
             default: ;
         endcase
     end
     wire geometry_valid,geometry_origin;
-    wire [63:0] geometry_line;
     wire [1:0] geometry_state;
     wire signed [15:0] geometry_correction;
     burst_geometry_policy geometry(.clk,.reset(cancel),
       .in_valid(burst_valid && state==FEEDBACK && burst_line_index==base[71:8]),
       .in_discontinuous(gap),.in_reference_reset(burst_reference_reset),
       .in_pilot_predicted(pilot_predicted),
-      .in_line(burst_line_index),.in_state(burst_state),.in_correction(burst_correction),
+      .in_line(64'd0),.in_state(burst_state),.in_correction(burst_correction),
       .out_valid(geometry_valid),.out_reference_reset(geometry_origin),
-      .out_line(geometry_line),.out_state(geometry_state),.out_correction(geometry_correction));
+      .out_line(),.out_state(geometry_state),.out_correction(geometry_correction));
     ntsc_setup_divider divider(.clk,.reset(cancel),.start(div_start),.numerator(div_numerator),
         .denominator(div_denominator),.done(div_done),.quotient(div_quotient),.remainder(div_remainder));
 
@@ -158,17 +158,14 @@ module ntsc_early_coordinates #(
         line_dropped<=0; request_expired<=0;
         if(reset) begin
             state<=IDLE; cached<=0; continuous<=0; poisoned<=0; negative<=0;
-            base<=0; old_base<=0; pos_off<=0; duration<=650809;
-            shift<=0; old_shift<=0; product<=0; raw_anchor_local<=0; anchor_local<=0; pilot93_off<=0;
+            duration<=650809;
             quality<=0; old_quality<=0; origin<=0; old_origin<=0; gap<=1; old_gap<=1;
             timing_good<=0;old_timing_good<=0;have_period<=0;timing_age<=0;timing_period<=0;
             pilot_cand<=0; pilot_predicted<=0; old_pilot_pred<=0; use_affine_q<=0;
             pilot_origin_qual<=0; pilot_origin_sign<=0;
-            old_anchor_plus_period<=0; pred_anchor_signed<=0; pilot_base_num<=0; pilot84_num<=0;
-            pilot_step<=0; old_step<=0; step_size<=0; pilot_remainder<=0; old_remainder<=0;
-            remainder_step<=0; error_term<=0; denom<=910; span<=0; old_anchor_local<=0; offset_numerator<=0;
-            watchdog<=0; req_gain<=65536; req_pixel<=0; req_pilot<=0; req_slope<=0; req_line_index<=0;
-            req_line_phase<=0; req_discontinuous<=1; req_reference_reset<=0; req_burst_state<=0; dropped_intervals<=0;
+            denom<=910;
+            watchdog<=0; req_gain<=65536; req_pixel<=0; req_pilot<=0; req_slope<=0;
+            req_discontinuous<=1; req_reference_reset<=0; req_burst_state<=0; dropped_intervals<=0;
         end else if(cancel) begin
             if(state!=IDLE || cached) begin
                 line_dropped<=1;
@@ -234,7 +231,7 @@ module ntsc_early_coordinates #(
                     if(req_pixel==103) state<=FEEDBACK;
                     else req_pixel<=req_pixel+10'd1;
                 end
-                FEEDBACK: if(geometry_valid && geometry_line==base[71:8]) begin
+                FEEDBACK: if(geometry_valid) begin
                     product<=$signed({1'b0, pilot_predicted ? timing_period[20:1] : duration})*$signed(geometry_correction);
                     quality<=geometry_state; origin<=geometry_origin; state<=SH_START;
                 end
@@ -315,7 +312,7 @@ module ntsc_early_coordinates #(
             if(req_valid && req_ready) begin
                 pos_off<=pos_off+22'(step_size)+(error_sum>={1'b0,denom} ? 22'sd1 : 22'sd0);
                 error_term<=12'(error_sum>={1'b0,denom} ? error_sum-{1'b0,denom} : error_sum);
-                if(latest_index-req_start>=64'd4096) request_expired<=1;
+                if(lead_diff[63:0] >= 64'd4049 && lead_diff[63:0] <= 64'hffffffffffffffd0) request_expired<=1;
             end
             if(edge_valid && state!=IDLE) begin
                 poisoned<=1; cached<=0; line_dropped<=1;

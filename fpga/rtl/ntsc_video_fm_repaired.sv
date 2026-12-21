@@ -11,7 +11,10 @@ module ntsc_video_fm_repaired #(parameter bit GUARDED_REPAIR=0,parameter bit REF
  input logic rf_mtf_mode=1'b0,
  output logic rf_mtf_applied,
  input logic [23:0] rf_eq_ctrl_bus=24'd0,
+ input logic        rfsic_en=1'b0,
  output wire [137:0] rf_eq_tel_bus,
+ output wire        rfsic_active,
+ output wire [23:0] rfsic_status,
  output logic in_ready,
  input logic [(ANALYTIC_CONJ?10:(CENTERED_Q4?17:10))-1:0] in_sample,
  input logic [63:0] in_index,
@@ -25,7 +28,7 @@ module ntsc_video_fm_repaired #(parameter bit GUARDED_REPAIR=0,parameter bit REF
 , output wire fm_rep_valid, output wire [4:0] fm_rep_group
 , output wire drain_idle
 );
-wire d_hilbert,d_eq,d_phase_detector,d_repair,d_lowpass;
+wire d_hilbert,d_eq,d_phase_detector,d_repair,d_sic,d_lowpass;
 wire rf_eq_applied_w, fm_wb_applied_w;
 wire [15:0] tel_seq;
 wire [23:0] tel_p_m1, tel_p_0, tel_p_p1;
@@ -34,11 +37,10 @@ assign rf_eq_tel_bus = {fm_wb_applied_w, rf_eq_applied_w, tel_seq, tel_p_m1, tel
 logic repair_engine_fault;wire iir_fault;
 assign repair_fault=repair_engine_fault||iir_fault;
 
+ logic dv,dg,ds,dfreq_ok;
  logic en;
  wire low_en=!out_valid||out_ready;wire repair_ready;
  assign en=GUARDED_REPAIR?(!dv||repair_ready):low_en;
-
- logic dv,dg,ds,dfreq_ok;
  logic [63:0] dindex;
  logic [36:0] interval_power;
  logic signed [45:0] scaled;
@@ -118,11 +120,23 @@ assign repair_fault=repair_engine_fault||iir_fault;
   wire [23:0] bounded_delta = (cj_delta[23] || cj_delta < 24'd2306867) ? 24'd2306867
                             : (cj_delta > 24'd5033165) ? 24'd5033165 : cj_delta;
   // bounded_delta - 3397386 spans [-1,090,519 .. +1,635,779] -> fits in signed 22b (22x21 = 1 native 27x27 DSP).
+  // Hard tennm_mac with output_clken("0") locks the 43-bit output register inside the DSP site (saves 39 fabric FFs!).
   wire signed [21:0] ref_diff = 22'($signed({1'b0, bounded_delta}) - 25'sd3397386);
-  (* multstyle="dsp" *) logic signed [42:0] ref_prod;
-  always_ff @(posedge clk) if (en && cj_valid) ref_prod <= ref_diff * 21'sd843294;
-  assign reference_scaled = 46'(ref_prod);
+  wire [63:0] ref_mac_out;
+  tennm_mac #(
+   .operation_mode("m27x27"), .ax_width(27), .ay_scan_in_width(27),
+   .signed_max("true"), .signed_may("true"), .result_a_width(64),
+   .chain_inout_width(64), .use_chainadder("false"),
+   .output_clken("0"), .clear_type("none")
+  ) ref_scale_mac (
+   .clk(clk), .clr(2'b00), .ena({2'b00, en && cj_valid}),
+   .ax(27'(ref_diff)), .ay(27'sd843294),
+   .chainin(64'd0), .chainout(), .resulta(ref_mac_out)
+  );
+  assign reference_scaled = 46'($signed(ref_mac_out[42:0]));
   assign scaled = reference_scaled;
+  logic [17:0] cj_rf_power_r;
+  assign interval_power = {7'd0, cj_rf_power_r, 12'd0};
   always_ff @(posedge clk) begin
    if (reset) begin dv <= 0; dg <= 0; ds <= 0; dfreq_ok <= 1'b1; end
    else if (en) begin
@@ -132,7 +146,7 @@ assign repair_fault=repair_engine_fault||iir_fault;
      ds <= cj_supp;
      dfreq_ok <= !cj_delta[23] && (cj_delta != 24'd0);
      dindex <= cj_index;
-     interval_power <= cj_power;
+     cj_rf_power_r <= (|cj_power[36:30]) ? 18'h3ffff : cj_power[29:12];
     end
    end
   end
@@ -195,6 +209,7 @@ assign repair_fault=repair_engine_fault||iir_fault;
  logic rv,rg,ro,rr;
  logic signed [23:0] repaired_sample;
  logic [63:0] repaired_index;
+ wire sic_in_ready;
  generate if(GUARDED_REPAIR && BRIDGE_1FSC)begin: live_repair
   wire finish_repair=finish&&d_hilbert&&d_eq&&d_phase_detector&&!dv;
   wire bridge_drained;
@@ -202,7 +217,7 @@ assign repair_fault=repair_engine_fault||iir_fault;
    .clk,.reset,.finish(finish_repair),
    .in_valid(dv),.in_ready(repair_ready),.in_sample(24'(reference_level)),
    .in_good(dg),.in_freq_ok(dfreq_ok),.in_supported(ds),.in_power(rf_power),.in_index(dindex),
-   .out_valid(rv),.out_ready(low_ready),.out_sample(repaired_sample),
+   .out_valid(rv),.out_ready(sic_in_ready),.out_sample(repaired_sample),
    .out_good(rg),.out_original_good(ro),.out_repaired(rr),.out_index(repaired_index),
    .discontinuity(repair_discontinuity),.repaired_intervals,.rejected_intervals,
    .drained(bridge_drained)
@@ -241,11 +256,36 @@ assign repair_fault=repair_engine_fault||iir_fault;
   .out_original_good(ro),.out_repaired(rr),.out_sample(repaired_sample),.out_index(repaired_index),
   .fault(repair_engine_fault),.discontinuity(repair_discontinuity),.repaired_intervals,.rejected_intervals);
  end endgenerate
+ // A5a2: Luma-Adaptive Coherent RF Audio-Carrier Intermodulation Canceller (1 M20K)
+ // Sits cleanly between fm_repair_1fsc_bridge and acausal_lowpass (exact 124-sample RF delay match).
+ logic sv, sg, so, sr;
+ logic signed [23:0] sic_sample;
+ logic [63:0] sic_index;
+ generate if (ANALYTIC_CONJ && GUARDED_REPAIR && BRIDGE_1FSC) begin: audio_sic
+  ntsc_rf_audio_sic rfsic (
+   .clk, .reset, .rfsic_en,
+   .rf_valid(in_valid && in_ready), .rf_good(in_good),
+   .rf_sample(in_sample[9:0]), .rf_index(in_index),
+   .vid_valid(rv), .vid_ready(sic_in_ready),
+   .vid_sample(repaired_sample), .vid_good(rg), .vid_orig_good(ro), .vid_repaired(rr), .vid_index(repaired_index),
+   .out_valid(sv), .out_ready(low_ready),
+   .out_sample(sic_sample), .out_good(sg), .out_orig_good(so), .out_repaired(sr), .out_index(sic_index),
+   .rfsic_active, .rfsic_status, .drain_idle(d_sic)
+  );
+ end else begin: no_audio_sic
+  assign sv = rv; assign sg = rg; assign so = ro; assign sr = rr;
+  assign sic_sample = repaired_sample; assign sic_index = repaired_index;
+  assign sic_in_ready = low_ready;
+  assign rfsic_active = 1'b0;
+  assign rfsic_status = 24'd0;
+  assign d_sic = 1'b1;
+ end endgenerate
+
  // The accepted board uses guarded repair with a ready/valid output.
  // Retain the original FIR for the legacy clock-enable repair configuration.
  generate if(GUARDED_REPAIR)begin: acausal_lowpass
- ntsc_fm_iir_stream lowpass(.clk,.reset,.finish(finish&&d_hilbert&&d_eq&&d_phase_detector&&d_repair&&!dv&&!rv),
-  .in_valid(rv),.in_ready(low_ready),.in_sample(repaired_sample),.in_good(rg),.in_original_good(ro),.in_repaired(rr),.in_index(repaired_index),
+ ntsc_fm_iir_stream lowpass(.clk,.reset,.finish(finish&&d_hilbert&&d_eq&&d_phase_detector&&d_repair&&d_sic&&!dv&&!rv&&!sv),
+  .in_valid(sv),.in_ready(low_ready),.in_sample(sic_sample),.in_good(sg),.in_original_good(so),.in_repaired(sr),.in_index(sic_index),
   .out_valid,.out_ready,.out_sample,.out_good,.out_original_good,.out_repaired,.out_index,.drain_idle(d_lowpass),.fault(iir_fault),
   .wideband(rf_eq_ctrl_bus[17]),.wideband_applied(fm_wb_applied_w));
  end else begin: legacy_lowpass
@@ -272,9 +312,9 @@ assign repair_fault=repair_engine_fault||iir_fault;
  assign out_original_good=original_pipe[8];
  assign out_repaired=repair_pipe[8];
  end endgenerate
-assign drain_idle=d_hilbert&&d_eq&&d_phase_detector&&d_repair&&d_lowpass&&!dv&&!in_valid;
-assign rf_power=(|interval_power[36:30]) ? 18'h3ffff : interval_power[29:12];
+assign drain_idle=d_hilbert&&d_eq&&d_phase_detector&&d_repair&&d_sic&&d_lowpass&&!dv&&!sv&&!in_valid;
+assign rf_power=ANALYTIC_CONJ ? interval_power[29:12] : ((|interval_power[36:30]) ? 18'h3ffff : interval_power[29:12]);
 assign burst_rf_valid=dv&&en;assign burst_rf_good=dg;assign burst_rf_supported=ds;assign burst_rf_sample=24'(level);assign burst_rf_index=dindex;
-assign fm_rep_valid=(GUARDED_REPAIR && BRIDGE_1FSC) ? (rv && low_ready && rr) : 1'b0;
+assign fm_rep_valid=(GUARDED_REPAIR && BRIDGE_1FSC) ? (rv && sic_in_ready && rr) : 1'b0;
 assign fm_rep_group=repaired_index[7:3];
 endmodule

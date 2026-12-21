@@ -12,9 +12,11 @@ module ntsc_rf_preview_av #(parameter COEFFICIENT_FILE="coefficients.bin",
  input logic [1:0] dnr_y_mode=2'd0,dnr_c_mode=2'd0,dehalo_mode=2'd0,cti_mode=2'd0,
  input logic rf_mtf_mode=1'b0,
  input logic [23:0] rf_eq_ctrl_bus=24'd0,
+ input logic [8:0]  p2_ctrl_bus=9'd0, // {b5_slope[3:0], b5_wiener_en, cfl_en, asym_iq_en, yc_align_en, rfsic_en}
  output logic [1:0] dnr_y_applied,dnr_c_applied,dehalo_applied,cti_applied,
  output logic rf_mtf_applied,
  output wire [137:0] rf_eq_tel_bus,
+ output wire [47:0] p2_tel_bus,       // {p2_sel15_rfsic[23:0], p2_sel14_status[23:0]}
  output logic ire0_applied,
  input logic in_valid, output logic in_ready,
  input logic in_good, input logic [9:0] in_sample,
@@ -65,7 +67,15 @@ input wire comb_rlast,
 input wire comb_rvalid,
 output wire comb_rready
 );
-wire d_decoder,d_preview;
+wire d_decoder,d_align,d_preview;
+ wire rfsic_active_w;
+ wire [23:0] rfsic_status_w;
+ wire p2_rfsic_en    = p2_ctrl_bus[0];
+ wire p2_yc_align_en = p2_ctrl_bus[1];
+ wire p2_asym_iq_en  = p2_ctrl_bus[2];
+ wire p2_cfl_en      = p2_ctrl_bus[3];
+ wire p2_b5_en       = p2_ctrl_bus[4];
+ wire [3:0] p2_b5_slope = p2_ctrl_bus[8:5];
 
  logic rgb_valid,rgb_ready,rgb_good,rgb_luma,rgb_known,rgb_parity,rgb_setup;
  logic signed [39:0] r,g,b;
@@ -74,23 +84,49 @@ wire d_decoder,d_preview;
  logic [9:0] pixel; logic [8:0] slot;
  wire [17:0] agc_gain_bus;
  ntsc_rf_rgb_av #(.COEFFICIENT_FILE(COEFFICIENT_FILE),.HILBERT_FILE(HILBERT_FILE),.LOWPASS_FILE(LOWPASS_FILE),.RF_FILTER_FILE(RF_FILTER_FILE),.RF_FILTER(RF_FILTER),.RF_POWER_MIN(RF_POWER_MIN),.FM_REPAIR(FM_REPAIR),.SKIP_RGB_MATRIX(ENABLE_DNR)) decoder(.sync_fast_clk,.status_observe,.core_cold_reset,.source_restart,.memory_ready,.comb_awaddr(comb_awaddr),.comb_awlen(comb_awlen),.comb_awsize(comb_awsize),.comb_awburst(comb_awburst),.comb_awid(comb_awid),.comb_awvalid(comb_awvalid),.comb_awready(comb_awready),.comb_wdata(comb_wdata),.comb_wstrb(comb_wstrb),.comb_wlast(comb_wlast),.comb_wvalid(comb_wvalid),.comb_wready(comb_wready),.comb_bresp(comb_bresp),.comb_bid(comb_bid),.comb_bvalid(comb_bvalid),.comb_bready(comb_bready),.comb_araddr(comb_araddr),.comb_arlen(comb_arlen),.comb_arsize(comb_arsize),.comb_arburst(comb_arburst),.comb_arid(comb_arid),.comb_arvalid(comb_arvalid),.comb_arready(comb_arready),.comb_rdata(comb_rdata),.comb_rresp(comb_rresp),.comb_rid(comb_rid),.comb_rlast(comb_rlast),.comb_rvalid(comb_rvalid),.comb_rready(comb_rready),.finish,.drain_idle(d_decoder),.audio_sync_bus,.vbi_bus,.agc_gain_bus,
-  .clk,.reset,.setup_75,.mode,.rf_mtf_mode,.rf_mtf_applied,.rf_eq_ctrl_bus,.rf_eq_tel_bus,.in_valid,.in_ready,.in_good,.in_sample,.in_index,
+  .clk,.reset,.setup_75,.mode,.rf_mtf_mode,.rf_mtf_applied,.rf_eq_ctrl_bus,.rfsic_en(p2_rfsic_en),.asym_iq_en(p2_asym_iq_en),.rf_eq_tel_bus,.rfsic_active(rfsic_active_w),.rfsic_status(rfsic_status_w),.in_valid,.in_ready,.in_good,.in_sample,.in_index,
   .out_valid(rgb_valid),.out_ready(rgb_ready),.out_r(r),.out_g(g),.out_b(b),
   .out_y_iq(y_iq),.out_i_iq(i_iq),.out_q_iq(q_iq),
   .out_good(rgb_good),.out_luma_good(rgb_luma),.out_field_known(rgb_known),.out_parity(rgb_parity),
   .out_field_start(field_id),.out_line_index(line_id),.out_pixel(pixel),.out_slot(slot),.out_setup(rgb_setup),
   .out_cancel(),.out_index(),.out_phase(),.line_dropped,.meta_aborted,.protocol_error,.dropped_intervals,.fm_repair_diagnostic);
  generate if (ENABLE_DNR) begin: dnr_preview
-  ntsc_yiq_dnr_preview #(.USE_LINE_SETUP(1),.OUTPUT_YCBCR10(OUTPUT_YCBCR10)) preview(.drain_idle(d_preview),.clk,.fast_clk(sync_fast_clk),.reset,.setup_75,.in_setup(rgb_setup),
+  wire al_valid, al_ready, al_good, al_luma, al_known, al_parity, al_setup;
+  wire signed [26:0] al_y, al_i, al_q;
+  wire [63:0] al_field_id, al_line_id;
+  wire [9:0] al_pixel; wire [8:0] al_slot;
+  wire signed [5:0] yc_shift_q3_w;
+  wire yc_locked_w;
+  wire [7:0] b5_sig_h0_w;
+  yc_auto_align yc_align (
+   .clk, .reset, .yc_align_en(p2_yc_align_en),
+   .in_valid(rgb_valid), .in_ready(rgb_ready),
+   .in_y_iq(y_iq), .in_i_iq(i_iq), .in_q_iq(q_iq),
+   .in_luma_good(rgb_luma), .in_good(rgb_good), .in_field_known(rgb_known), .in_parity(rgb_parity), .in_setup(rgb_setup),
+   .in_field_start(field_id), .in_line_index(line_id), .in_slot(slot), .in_pixel(pixel),
+   .out_valid(al_valid), .out_ready(al_ready),
+   .out_y_iq(al_y), .out_i_iq(al_i), .out_q_iq(al_q),
+   .out_luma_good(al_luma), .out_good(al_good), .out_field_known(al_known), .out_parity(al_parity), .out_setup(al_setup),
+   .out_field_start(al_field_id), .out_line_index(al_line_id), .out_slot(al_slot), .out_pixel(al_pixel),
+   .yc_shift_q3(yc_shift_q3_w), .yc_locked(yc_locked_w), .drain_idle(d_align)
+  );
+  assign p2_tel_bus = {
+   rfsic_status_w,
+   4'h2, rfsic_active_w, p2_b5_en, p2_cfl_en, p2_asym_iq_en, p2_yc_align_en, yc_locked_w, yc_shift_q3_w, b5_sig_h0_w
+  };
+  ntsc_yiq_dnr_preview #(.USE_LINE_SETUP(1),.OUTPUT_YCBCR10(OUTPUT_YCBCR10)) preview(.drain_idle(d_preview),.clk,.fast_clk(sync_fast_clk),.reset,.setup_75,.in_setup(al_setup),
    .luma_gain_q8(agc_gain_bus[17:9]),.chroma_gain_q8(agc_gain_bus[8:0]),
-   .dnr_y_mode,.dnr_c_mode,.dehalo_mode,.cti_mode,.dnr_y_applied,.dnr_c_applied,.dehalo_applied,.cti_applied,.ire0_applied,
-   .in_valid(rgb_valid),.in_ready(rgb_ready),
-   .in_y_iq(y_iq),.in_i_iq(i_iq),.in_q_iq(q_iq),
-   .in_good(rgb_good),.in_luma_good(rgb_luma),
-   .in_field_known(rgb_known),.in_parity(rgb_parity),.in_field_start(field_id),.in_line_index(line_id),
-   .in_pixel(pixel),.in_slot(slot),.out_valid,.out_ready,.out_rgb,.out_ycbcr10,.out_good,.out_colour_good,
+   .dnr_y_mode,.dnr_c_mode,.dehalo_mode,.cti_mode,.cfl_en(p2_cfl_en),.b5_wiener_en(p2_b5_en),.b5_slope(p2_b5_slope),.b5_sig_h0(b5_sig_h0_w),
+   .dnr_y_applied,.dnr_c_applied,.dehalo_applied,.cti_applied,.ire0_applied,
+   .in_valid(al_valid),.in_ready(al_ready),
+   .in_y_iq(al_y),.in_i_iq(al_i),.in_q_iq(al_q),
+   .in_good(al_good),.in_luma_good(al_luma),
+   .in_field_known(al_known),.in_parity(al_parity),.in_field_start(al_field_id),.in_line_index(al_line_id),
+   .in_pixel(al_pixel),.in_slot(al_slot),.out_valid,.out_ready,.out_rgb,.out_ycbcr10,.out_good,.out_colour_good,
    .out_parity,.out_field_start,.out_line_index,.out_x,.out_y,.line_rejected);
  end else begin: direct_preview
+  assign d_align = 1'b1;
+  assign p2_tel_bus = {rfsic_status_w, 4'h2, rfsic_active_w, 19'd0};
   assign out_ycbcr10 = 30'd0;
   assign dnr_y_applied = 2'd0;
   assign dnr_c_applied = 2'd0;
@@ -103,5 +139,5 @@ wire d_decoder,d_preview;
    .in_pixel(pixel),.in_slot(slot),.out_valid,.out_ready,.out_rgb,.out_good,.out_colour_good,
    .out_parity,.out_field_start,.out_line_index,.out_x,.out_y,.line_rejected);
  end endgenerate
-assign drain_idle=d_decoder&&d_preview;
+assign drain_idle=d_decoder&&d_align&&d_preview;
 endmodule

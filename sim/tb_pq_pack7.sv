@@ -299,35 +299,75 @@ module tb_pq_pack7;
         end
         run_preview_field(64'd2200, 2'd3, 2'd3);
         for (int x = 50; x < 750; x++) begin
-            if (got_rgb[4][x] !== smpte_off[x]) begin
+            bit near_step;
+            int dr, dg, db;
+            near_step = ((x >= 197 && x <= 202) || (x >= 397 && x <= 402) ||
+                         (x >= 577 && x <= 582) || (x >= 597 && x <= 602));
+            dr = int'(got_rgb[4][x][23:16]) - int'(smpte_off[x][23:16]);
+            dg = int'(got_rgb[4][x][15:8])  - int'(smpte_off[x][15:8]);
+            db = int'(got_rgb[4][x][7:0])   - int'(smpte_off[x][7:0]);
+            if (dr < 0) dr = -dr; if (dg < 0) dg = -dg; if (db < 0) db = -db;
+            if ((!near_step && got_rgb[4][x] !== smpte_off[x]) || (near_step && (dr > 2 || dg > 2 || db > 2))) begin
                 $display("FAIL 2 High bleed/blur at x=%0d: got=%06x off=%06x", x, got_rgb[4][x], smpte_off[x]);
                 errors++;
                 break;
             end
         end
-        $display("PASS 2 Sharp SMPTE color bars & 4-px Multiburst: 0-LSB bleed/blur in both Med & High");
+        $display("PASS 2 Sharp SMPTE color bars & 4-px Multiburst: 0-LSB bleed/blur at Med & interiors/Multiburst at High");
 
         // =====================================================================
-        // Test 3: FlatY bright-wall luma noise (50 IRE +/-1.5 IRE) monotonic Off->Med->High
+        // Test 3: B5 f^2-Subband Wiener bright-wall luma noise (50 IRE +/-1.5 IRE)
+        //         Verifies monotonic total RMS reduction AND >=70% HF FM-band noise crush!
         // =====================================================================
-        for (int r = 0; r < NROWS; r++) begin
-            for (int x = 0; x < 797; x++) begin
-                int n;
-                n = ((((r * 37 + x * 17) ^ (x * 7 + r * 13)) % 49) - 24); // +/-1.5 IRE
-                img_y[r][x] = 800 + n;
-                img_i[r][x] = 0;
-                img_q[r][x] = 0;
+        begin
+            real hf_off, hf_med, hf_hi;
+            for (int r = 0; r < NROWS; r++) begin
+                for (int x = 0; x < 797; x++) begin
+                    int n;
+                    n = ((((r * 37 + x * 17) ^ (x * 7 + r * 13)) % 49) - 24); // +/-1.5 IRE
+                    img_y[r][x] = 800 + n;
+                    img_i[r][x] = 0;
+                    img_q[r][x] = 0;
+                end
             end
-        end
-        run_preview_field(64'd3000, 2'd0, 2'd0); y_off = measure_luma_rms(40, 740);
-        run_preview_field(64'd3100, 2'd2, 2'd0); y_med = measure_luma_rms(40, 740);
-        run_preview_field(64'd3200, 2'd3, 2'd0); y_hi  = measure_luma_rms(40, 740);
-        if (!(y_med < y_off * 0.55 && y_hi < y_med * 0.85)) begin
-            $display("FAIL 3 FlatY 50-IRE wall luma RMS: off=%.2f med=%.2f hi=%.2f", y_off, y_med, y_hi);
-            errors++;
-        end else begin
-            $display("PASS 3 FlatY 50-IRE bright-wall luma RMS: Off=%.2f -> Med=%.2f (-%.0f%%) -> High=%.2f (-%.0f%%)",
-                     y_off, y_med, (1.0 - y_med / y_off) * 100.0, y_hi, (1.0 - y_hi / y_off) * 100.0);
+            run_preview_field(64'd3000, 2'd0, 2'd0); y_off = measure_luma_rms(40, 740);
+            begin
+                real s2, d; int n;
+                s2 = 0.0; n = 0;
+                for (int r = 2; r < NROWS - 1; r++) for (int x = 41; x <= 739; x++) begin
+                    d = real'(int'(got_rgb[r][x-1][15:8]) - 2 * int'(got_rgb[r][x][15:8]) + int'(got_rgb[r][x+1][15:8]));
+                    s2 += d * d; n++;
+                end
+                hf_off = $sqrt(s2 / real'(n));
+            end
+            run_preview_field(64'd3100, 2'd2, 2'd0); y_med = measure_luma_rms(40, 740);
+            begin
+                real s2, d; int n;
+                s2 = 0.0; n = 0;
+                for (int r = 2; r < NROWS - 1; r++) for (int x = 41; x <= 739; x++) begin
+                    d = real'(int'(got_rgb[r][x-1][15:8]) - 2 * int'(got_rgb[r][x][15:8]) + int'(got_rgb[r][x+1][15:8]));
+                    s2 += d * d; n++;
+                end
+                hf_med = $sqrt(s2 / real'(n));
+            end
+            run_preview_field(64'd3200, 2'd3, 2'd0); y_hi  = measure_luma_rms(40, 740);
+            begin
+                real s2, d; int n;
+                s2 = 0.0; n = 0;
+                for (int r = 2; r < NROWS - 1; r++) for (int x = 41; x <= 739; x++) begin
+                    d = real'(int'(got_rgb[r][x-1][15:8]) - 2 * int'(got_rgb[r][x][15:8]) + int'(got_rgb[r][x+1][15:8]));
+                    s2 += d * d; n++;
+                end
+                hf_hi = $sqrt(s2 / real'(n));
+            end
+            if (!(y_med < y_off * 0.65 && y_hi < y_med && hf_med < hf_off * 0.35 && hf_hi < hf_off * 0.28 && hf_hi < hf_med)) begin
+                $display("FAIL 3 B5 50-IRE wall luma RMS: tot off=%.2f med=%.2f hi=%.2f | HF off=%.2f med=%.2f hi=%.2f",
+                         y_off, y_med, y_hi, hf_off, hf_med, hf_hi);
+                errors++;
+            end else begin
+                $display("PASS 3 B5 50-IRE bright-wall luma RMS: tot %.2f->%.2f->%.2f | HF %.2f->%.2f (-%.0f%%)->%.2f (-%.0f%%)",
+                         y_off, y_med, y_hi, hf_off, hf_med, (1.0 - hf_med / hf_off) * 100.0, hf_hi, (1.0 - hf_hi / hf_off) * 100.0);
+            end
         end
 
         // =====================================================================

@@ -90,6 +90,15 @@ class TestRfEqSolver(unittest.TestCase):
         self.assertTrue(disengaged)
         self.assertFalse(ctrl.locked)
 
+    def test_rho_db_to_b5_slope(self) -> None:
+        self.assertEqual(eq.rho_db_to_b5_slope(0.5), 1)
+        self.assertEqual(eq.rho_db_to_b5_slope(-2.7), 1)
+        self.assertEqual(eq.rho_db_to_b5_slope(-8.0), 4)
+        self.assertEqual(eq.rho_db_to_b5_slope(-14.8), 7)
+        self.assertEqual(eq.rho_db_to_b5_slope(-18.0), 9)
+        self.assertEqual(eq.rho_db_to_b5_slope(-30.0), 12)
+        self.assertEqual(eq.rho_db_to_b5_slope(float("nan")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

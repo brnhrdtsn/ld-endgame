@@ -77,14 +77,27 @@ module rf_stream_memory #(
  endfunction
  assign awsize=5;assign awburst=1;assign awid=0;assign wstrb='1;
  assign arsize=5;assign arburst=1;assign arid=0;
- (* ramstyle = "M20K, no_rw_check" *) logic [255:0] buffer[0:15];
+ // Synchronous 64x64 fill-then-drain burst RAM (2 M20Ks instead of 16x256 = 7 M20Ks, 0 async-read bypass FFs).
+ (* ramstyle = "M20K, no_rw_check" *) logic [63:0] buffer[0:63];
+ logic [63:0] buf_q;
+ logic [191:0] wdata_lo;
  logic [4:0] gathered,write_beats,write_lane;
- logic write_plan;
+ logic [1:0] wr_sub,rd_step;
+ logic write_plan,send_w;
  logic [16:0] write_remaining;logic [29:0] write_address;
- assign data_ready=writing&&write_plan&&!waiting_b&&!awvalid&&!wvalid&&gathered<write_beats&&!stop_new;
- assign wdata=buffer[write_lane[3:0]];
+ wire fill_active=writing&&write_plan&&!waiting_b&&!awvalid&&!send_w&&gathered<write_beats&&!stop_new;
+ assign data_ready=fill_active&&(wr_sub==2'd3);
+ wire launch_w=writing&&write_plan&&!waiting_b&&!awvalid&&!send_w&&!wvalid&&gathered==write_beats&&!stop_new;
+ wire buf_we=fill_active&&data_valid;
+ wire buf_re=launch_w||(send_w&&(!wvalid||(wready&&!wlast)));
+ wire [5:0] buf_raddr=launch_w?6'd0:(wvalid?{4'(write_lane[3:0]+4'd1),2'd0}:{write_lane[3:0],rd_step});
+ always_ff @(posedge mem_clk) begin
+  if(buf_we) buffer[{gathered[3:0],wr_sub}]<=data[64*wr_sub+:64];
+  if(buf_re) buf_q<=buffer[buf_raddr];
+ end
+ assign wdata={buf_q,wdata_lo};
  assign wlast=write_lane==write_beats-1;
- assign bready=waiting_b&&!awvalid&&!wvalid;
+ assign bready=waiting_b&&!awvalid&&!send_w;
  logic [16:0] read_remaining;logic [29:0] read_address;
  logic [63:0] read_sequence,read_index;logic read_last;
  logic [4:0] read_beats,read_lane;
@@ -109,11 +122,12 @@ module rf_stream_memory #(
   .data({final_word,read_index[63:4],fifo_in_pad_good,fifo_in_samples}),.valid(fifo_valid),.ready(fifo_ready),
   .q(fifo_q),.available(fifo_available),.take(fifo_take));
  logic armed;logic [4:0] prefetched;
- assign transactions_idle=!awvalid&&!wvalid&&!waiting_b&&!arvalid&&!reading;
+ assign transactions_idle=!awvalid&&!send_w&&!waiting_b&&!arvalid&&!reading;
  always_ff @(posedge mem_clk) begin
   if(mem_reset) begin
    io_error<=0;sealed<=0;sealed_sequence<=0;seal_valid<=0;seal_ack_wait<=0;seal_ack_pending<=0;seal_sequence<=0;seal_words<=0;seal_last<=0;start_pending<=0;
    desc_pending<=0;writing<=0;write_plan<=0;waiting_b<=0;gathered<=0;write_beats<=0;write_lane<=0;
+   wr_sub<=0;rd_step<=0;send_w<=0;wdata_lo<=0;
    write_remaining<=0;write_address<=0;awaddr<=0;awlen<=0;awvalid<=0;wvalid<=0;
    read_active<=0;reading<=0;read_remaining<=0;read_address<=0;
    read_sequence<=0;read_index<=0;read_last<=0;read_beats<=0;read_lane<=0;
@@ -138,25 +152,36 @@ module rf_stream_memory #(
     if(!descriptor_good) io_error<=1;
     else if(claim_ready) begin
      desc_pending<=0;writing<=1;write_remaining<=17'(seal_words);write_address<=claim_address;
-     write_plan<=0;gathered<=0;
+     write_plan<=0;gathered<=0;wr_sub<=0;
     end
    end
-   if(stop_new) begin desc_pending<=0;seal_valid<=0;retire_valid<=0;start_pending<=0;end
+   if(stop_new) begin desc_pending<=0;seal_valid<=0;retire_valid<=0;start_pending<=0;wr_sub<=0;end
    if(writing&&!write_plan&&!stop_new) begin
-    write_beats<=burst_size(write_remaining,write_address);write_plan<=1;
+    write_beats<=burst_size(write_remaining,write_address);write_plan<=1;wr_sub<=0;
    end
-   if(data_valid&&data_ready) begin buffer[gathered[3:0]]<=data;gathered<=gathered+1'b1;end
-   if(writing&&write_plan&&!waiting_b&&!awvalid&&!wvalid&&gathered==write_beats&&!stop_new) begin
+   if(fill_active&&data_valid) begin
+    if(wr_sub==2'd3) begin wr_sub<=2'd0;gathered<=gathered+1'b1;end
+    else wr_sub<=wr_sub+2'd1;
+   end
+   if(launch_w) begin
     awaddr<=write_address;awlen<=8'(write_beats)-1'b1;awvalid<=1;
-    wvalid<=1;write_lane<=0;waiting_b<=1;
+    send_w<=1;write_lane<=0;rd_step<=2'd1;wvalid<=0;waiting_b<=1;
    end
    // An admitted AXI transaction is never withdrawn on abort/error.
    if(awvalid&&awready) awvalid<=0;
-   if(wvalid&&wready) begin
-    if(wlast) wvalid<=0;else write_lane<=write_lane+1'b1;
+   if(send_w&&!wvalid) begin
+    case(rd_step)
+     2'd1: begin wdata_lo[63:0]<=buf_q;rd_step<=2'd2;end
+     2'd2: begin wdata_lo[127:64]<=buf_q;rd_step<=2'd3;end
+     default: begin wdata_lo[191:128]<=buf_q;wvalid<=1;end
+    endcase
+   end else if(wvalid&&wready) begin
+    wvalid<=0;
+    if(wlast) send_w<=0;
+    else begin write_lane<=write_lane+1'b1;rd_step<=2'd1;end
    end
    if(bvalid&&bready) begin
-    waiting_b<=0;gathered<=0;write_plan<=0;
+    waiting_b<=0;gathered<=0;write_plan<=0;wr_sub<=0;
     if(bresp!=0||bid!=0) io_error<=1;
     else if(!stop_new) begin
      if(write_remaining==write_beats) begin writing<=0;seal_valid<=1;end
@@ -165,7 +190,7 @@ module rf_stream_memory #(
      end
     end
    end
-   if(stop_new&&!waiting_b&&!awvalid&&!wvalid) writing<=0;
+   if(stop_new&&!waiting_b&&!awvalid&&!send_w) writing<=0;
    if(fetch_valid&&fetch_ready) begin
     read_active<=1;read_remaining<=17'(fetch_words);read_address<=fetch_address;
     read_sequence<=fetch_sequence;read_index<=fetch_first_index;read_last<=fetch_last;

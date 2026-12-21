@@ -49,7 +49,7 @@ module neural_cached_raster #(
  logic [9:0] request_x;
  always_ff @(posedge pixel_clk)if(cache_read)request_x<=load_x;
  wire [3*PX_BITS-1:0] pre_rgb;wire pre_de,pre_good,pre_colour;wire [9:0] pre_x;
- reconstructed_pixel #(.PX_BITS(PX_BITS),.YCBCR10(YCBCR10)) reconstruction(.clk(pixel_clk),.reset,
+ reconstructed_pixel #(.PX_BITS(PX_BITS),.YCBCR10(YCBCR10),.PIPE_STAGES(1)) reconstruction(.clk(pixel_clk),.reset,
   .native_line(make_row[0]==parity),.de(cache_valid),.valid(cache_valid&&source_good),
   .x(request_x),.data(cache_data),.rgb(pre_rgb),.out_de(pre_de),.good(pre_good),
   .colour_good(pre_colour),.out_x(pre_x));
@@ -65,12 +65,25 @@ module neural_cached_raster #(
    if(issue)sample_q[b]<=data[first[9:2]+8'(b<first[1:0])];
   end
  end
- (* ramstyle="M20K" *) logic [51:0] hc[0:63];
- initial $readmemh("scale_h.hex",hc);
- logic [51:0] hcoeff;logic [4*PIX_W-1:0] hsamples;
+ // Partition of unity c0 + c1 + c2 + c3 == 4096 holds on all 44 active phases (0..43);
+ // packing {c3, c2, c0} into 39 bits fits hc in 1 M20K (<=40 bits) instead of 2 M20Ks.
+ (* ramstyle="M20K" *) logic [38:0] hc[0:63];
+ initial begin : init_hc
+  logic [51:0] tmp_hc[0:63];
+  $readmemh("scale_h.hex",tmp_hc);
+  for(int idx=0;idx<64;idx++)
+   hc[idx]={tmp_hc[idx][51:39],tmp_hc[idx][38:26],tmp_hc[idx][12:0]};
+ end
+ logic [38:0] hc_q;logic hc_active_q;
+ wire signed [12:0] hc_c0=$signed(hc_q[12:0]);
+ wire signed [12:0] hc_c2=$signed(hc_q[25:13]);
+ wire signed [12:0] hc_c3=$signed(hc_q[38:26]);
+ wire signed [12:0] hc_c1=hc_active_q?(13'sd4096-hc_c0-hc_c2-hc_c3):13'sd0;
+ wire [51:0] hcoeff={hc_c3,hc_c2,hc_c1,hc_c0};
+ logic [4*PIX_W-1:0] hsamples;
  always_ff @(posedge pixel_clk)begin
   hvalid_q<=!reset&&issue;
-  if(issue)begin low_q<=2'(base-1'b1);hcoeff<=hc[phase];end
+  if(issue)begin low_q<=2'(base-1'b1);hc_q<=hc[phase];hc_active_q<=(phase<6'd44);end
  end
  for(genvar t=0;t<4;t++)assign hsamples[t*PIX_W+:PIX_W]=sample_q[2'(low_q+t)];
  wire hdone;wire [31:0] hpixel;
@@ -159,17 +172,36 @@ module neural_cached_raster #(
     .dither_xy(vdither_q),.out_valid(vdone),.result(vpixel));
   end
  endgenerate
- logic [91:0] meta[0:META_DEPTH-1];
- wire [91:0] incoming={h<1280&&v<720,h>=1390&&h<1430,((v==724&&h>=1390)||(v>724&&v<729)||(v==729&&h<1390)),h==0&&v==0,parity,field_id,h[10:0],v[9:0],picture,1'b0};
- wire picture_out,unused;
- assign {out_de,out_hsync_n,out_vsync_n,out_frame_start,out_parity,out_field,out_x,out_y[9:0],picture_out,unused}=meta[META_DEPTH-1];
- assign out_y[10]=0;
+ // Cycle-exact delayed raster coordinates & held field metadata replace 6x92b meta[] shift register.
+ logic [META_DEPTH-1:0] meta_warm,parity_pipe,field_hold_pipe;
+ logic [63:0] prev_field_id;
+ wire meta_live=meta_warm[META_DEPTH-1];
+ wire [11:0] h_del=(h>=12'(META_DEPTH))?(h-12'(META_DEPTH)):(h+12'(HT-META_DEPTH));
+ wire [9:0]  v_del=(h>=12'(META_DEPTH))?v:((v==10'd0)?10'(VT-1):(v-10'd1));
+ wire picture_out=meta_live&&(h_del>=12'd160)&&(h_del<12'd1120)&&(v_del<10'd720);
+ assign out_de=meta_live&&(h_del<12'd1280)&&(v_del<10'd720);
+ assign out_hsync_n=meta_live&&(h_del>=12'd1390)&&(h_del<12'd1430);
+ assign out_vsync_n=meta_live&&((v_del==10'd724&&h_del>=12'd1390)||(v_del>10'd724&&v_del<10'd729)||(v_del==10'd729&&h_del<12'd1390));
+ assign out_frame_start=meta_live&&(h_del==12'd0)&&(v_del==10'd0);
+ assign out_parity=parity_pipe[META_DEPTH-1];
+ assign out_field=meta_live?(field_hold_pipe[META_DEPTH-1]?prev_field_id:field_id):64'd0;
+ assign out_x=meta_live?h_del[10:0]:11'd0;
+ assign out_y={1'b0,meta_live?v_del:10'd0};
  assign out_good=out_de&&(!picture_out||(vdone&&vpixel[25]));
  assign out_colour_good=out_de&&(!picture_out||(vdone&&vpixel[25]&&vpixel[24]));
  assign out_rgb=picture_out&&vdone&&vpixel[25]?vpixel[23:0]:(LIMITED_RANGE?24'h101010:24'd0);
  always_ff @(posedge pixel_clk)begin
-  for(integer i=0;i<META_DEPTH;i++)begin
-   if(reset)meta[i]<=0;else if(i==0)meta[i]<=incoming;else meta[i]<=meta[i-1];
+  if(reset)begin
+   meta_warm<='0;parity_pipe<='0;field_hold_pipe<='0;prev_field_id<=64'd0;
+  end else begin
+   meta_warm<={meta_warm[META_DEPTH-2:0],1'b1};
+   parity_pipe<={parity_pipe[META_DEPTH-2:0],parity};
+   if(h==0&&v==747&&adopt)begin
+    prev_field_id<=field_id;
+    field_hold_pipe<={META_DEPTH{1'b1}};
+   end else begin
+    field_hold_pipe<={field_hold_pipe[META_DEPTH-2:0],1'b0};
+   end
   end
  end
  always_ff @(posedge pixel_clk)begin

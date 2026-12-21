@@ -56,7 +56,8 @@ module bwdif_picture_queue (
  logic [1:0] head,tail;
  logic [2:0] count;
  logic [3:0] occupied;
- assign valid=!flush&&count!=0;
+ logic tag_phase,tag_ready;
+ assign valid=!flush&&count!=0&&tag_ready;
  wire pop=valid&&ready;
  assign picture_ready=!flush&&(!emit_picture||count<4||pop);
  wire pair_take=picture_valid&&picture_ready;
@@ -87,18 +88,35 @@ module bwdif_picture_queue (
   end
  end
  assign {film,long_frame,parity,bank,opposite}=queue[head];
- // Prefetch the next head's timestamp on the same edge as its descriptor.
+ // Two-cycle 32x32 M20K timestamp store (1 M20K instead of 2 M20Ks); 60 Hz seal/pop rate.
  // Seals write a different (unpinned) bank than any publishable picture.
- (* ramstyle="M20K, no_rw_check" *) logic [63:0] tags[16];
- logic [63:0] head_time;
+ (* ramstyle="M20K, no_rw_check" *) logic [31:0] tags[0:31];
+ logic [31:0] tag_q,head_time_lo,seal_hi_data;
+ logic [3:0] tag_bank_hi,seal_hi_bank;
+ logic seal_hi_pending;
  wire next_is_input=push&&(count==0||(count==1&&pop));
  wire [1:0] next_head=head+2'(pop);
  wire [3:0] fetch_tag=next_is_input?incoming.bank:queue[next_head].bank;
+ wire tag_reload=next_is_input||(pop&&count>3'd1);
+ wire [4:0] tag_rd_addr=tag_reload?{fetch_tag,1'b0}:(tag_phase?{tag_bank_hi,1'b1}:{queue[head].bank,1'b1});
+ wire tags_we=sealed||seal_hi_pending;
+ wire [4:0] tags_waddr=sealed?{sealed_bank,1'b0}:{seal_hi_bank,1'b1};
+ wire [31:0] tags_wdata=sealed?sealed_time[31:0]:seal_hi_data;
  always_ff @(posedge clk)begin
-  if(sealed)tags[sealed_bank]<=sealed_time;
-  head_time<=tags[fetch_tag];
+  if(tags_we)tags[tags_waddr]<=tags_wdata;
+  tag_q<=tags[tag_rd_addr];
  end
- assign source_time=head_time;
+ always_ff @(posedge clk)begin
+  if(reset)seal_hi_pending<=1'b0;
+  else if(sealed)begin
+   seal_hi_pending<=1'b1;seal_hi_bank<=sealed_bank;seal_hi_data<=sealed_time[63:32];
+  end else seal_hi_pending<=1'b0;
+  if(reset||flush)begin tag_phase<=1'b0;tag_ready<=1'b0;end
+  else if(tag_reload)begin tag_bank_hi<=fetch_tag;tag_phase<=1'b1;tag_ready<=1'b0;end
+  else if(tag_phase)begin head_time_lo<=tag_q;tag_phase<=1'b0;tag_ready<=1'b1;end
+  else if(pop&&count==3'd1)tag_ready<=1'b0;
+ end
+ assign source_time={tag_q,head_time_lo};
  always_comb begin
   pins=0;
   for(int i=0;i<4;i++)if(occupied[i])begin

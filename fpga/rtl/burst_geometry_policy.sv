@@ -5,14 +5,15 @@
 module burst_geometry_policy (
  input logic clk,reset,in_valid,in_discontinuous,in_reference_reset,
  input logic in_pilot_predicted = 1'b0,
- input logic [63:0] in_line,
+ input logic [63:0] in_line = 64'd0,
  input logic [1:0] in_state,
  input logic signed [15:0] in_correction,
  output logic out_valid,out_reference_reset,
- output logic [63:0] out_line,
+ output wire [63:0] out_line,
  output logic [1:0] out_state,
  output logic signed [15:0] out_correction
 );
+ assign out_line = 64'd0;
  logic established,recovering;
  logic [3:0] age;
  logic signed [15:0] applied;
@@ -29,10 +30,10 @@ module burst_geometry_policy (
   out_valid<=0;
   if(reset) begin
    established<=0;recovering<=0;age<=0;applied<=0;
-   out_reference_reset<=0;out_line<=0;out_state<=0;out_correction<=0;
+   out_reference_reset<=0;out_state<=0;out_correction<=0;
   end else if(in_valid) begin
    out_valid<=1;out_reference_reset<=in_reference_reset;
-   out_line<=in_line;out_state<=in_state;
+   out_state<=in_state;
    if(in_pilot_predicted) begin
     // Pilot window is already positioned at the predicted burst-locked anchor,
     // so in_correction is a residual: pass through when measured, else 0.

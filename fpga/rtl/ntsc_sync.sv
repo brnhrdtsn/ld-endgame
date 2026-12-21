@@ -28,8 +28,8 @@ module ntsc_sync #(
 );
     logic armed, low, have_index, have_h;
     logic end_pending, hold_used, vertical_pending;
-    logic [63:0] pending_end;
-    logic [11:0] pulse_count,pending_width;
+    logic [63:0] pending_end = 64'd0;
+    logic [11:0] pulse_count, pending_width = 12'd0;
     logic [8:0] pending_count;
     wire [11:0] pulse_age = (&pulse_count)?12'hfff:pulse_count+12'd1;
     wire [8:0] pending_age = (&pending_count)?9'h1ff:pending_count+9'd1;
@@ -38,7 +38,7 @@ module ntsc_sync #(
     // RF indices; discontinuities take the original reset path.
     wire [63:0] pending_elapsed = H_END_HOLD<=255 && V_END_HOLD<=255 ?
         {55'd0,pending_age} : in_index-pending_end;
-    logic [63:0] previous_index, low_start, last_h, first_eq;
+    logic [63:0] previous_index = 64'd0, low_start = 64'd0, last_h = 64'd0, first_eq = 64'd0;
     // The sequence expires 4001 samples after its previous leading edge.
     // Accepted EQ/broad pulses finish within 1200 samples plus the short hold.
     // An invalid-data bridge starts within 1331+960 samples and ends within
@@ -198,18 +198,14 @@ module ntsc_sync #(
             (have_index && !contiguous)))) begin
             vertical_gap_used <= 0; v_skip_used <= 0;
             bad_run <= 0;
-            pulse_count<=0;pending_width<=0;pending_count<=0;
-            end_pending <= 0; pending_end <= 0; hold_used <= 0; vertical_pending <= 0;
+            pulse_count<=0;pending_count<=0;
+            end_pending <= 0; hold_used <= 0; vertical_pending <= 0;
             armed <= 0;
             low <= 0;
             have_index <= 0;
             have_h <= 0;
-            previous_index <= 0;
-            low_start <= 0;
-            last_h <= 0;
             h_age <= 0;
             last_pulse <= 0;
-            first_eq <= 0;
             position <= 0;
             line_run <= 0;
             line_locked <= 0;

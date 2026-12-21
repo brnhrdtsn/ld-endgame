@@ -220,6 +220,13 @@ def format_apply_cmd(taps_q14: Sequence[int]) -> str:
     return "apply " + " ".join(str(int(v)) for v in taps_q14)
 
 
+def rho_db_to_b5_slope(rho_db: float) -> int:
+    """Map measured burst upper/lower sideband ratio rho_db to B5 f^2-Wiener slope (1..12)."""
+    if not math.isfinite(rho_db) or rho_db >= 0.0:
+        return 1
+    return max(1, min(12, int(round(-rho_db * 0.5))))
+
+
 class RfEqAutoController:
     """Stateful open-loop Auto-EQ controller with EMA smoothing & deadband hysteresis.
 

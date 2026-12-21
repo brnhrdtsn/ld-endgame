@@ -15,9 +15,11 @@ module ntsc_rf_memory_av #(parameter bit NATIVE_SD=0,BOB=0,RESTARTABLE=0,paramet
  input logic [1:0] dnr_y_mode=2'd0,dnr_c_mode=2'd0,dehalo_mode=2'd0,cti_mode=2'd0,
  input logic rf_mtf_mode=1'b0,
  input logic [23:0] rf_eq_ctrl_bus=24'd0,
+ input logic [8:0] p2_ctrl_bus=9'd0,
  output logic [1:0] dnr_y_applied,dnr_c_applied,dehalo_applied,cti_applied,
  output logic rf_mtf_applied,
  output wire [137:0] rf_eq_tel_bus,
+ output wire [47:0] p2_tel_bus,
  output logic ire0_applied,
 
  input logic in_valid,output logic in_ready,input logic in_good,
@@ -151,7 +153,7 @@ wire comb_rready;
 
  wire [9:0] x;wire [8:0] y;
 
- ntsc_rf_preview_av #(.RF_FILTER(1),.RF_POWER_MIN(RF_POWER_MIN),.FM_REPAIR(FM_REPAIR),.ENABLE_DNR(ENABLE_DNR),.OUTPUT_YCBCR10(ENABLE_DNR)) decoder(.sync_fast_clk,.status_observe,.core_cold_reset(comb_cold_reset),.source_restart(comb_restart),.memory_ready(comb_memory_ready),.comb_awaddr(comb_awaddr),.comb_awlen(comb_awlen),.comb_awsize(comb_awsize),.comb_awburst(comb_awburst),.comb_awid(comb_awid),.comb_awvalid(comb_awvalid),.comb_awready(comb_awready),.comb_wdata(comb_wdata),.comb_wstrb(comb_wstrb),.comb_wlast(comb_wlast),.comb_wvalid(comb_wvalid),.comb_wready(comb_wready),.comb_bresp(comb_bresp),.comb_bid(comb_bid),.comb_bvalid(comb_bvalid),.comb_bready(comb_bready),.comb_araddr(comb_araddr),.comb_arlen(comb_arlen),.comb_arsize(comb_arsize),.comb_arburst(comb_arburst),.comb_arid(comb_arid),.comb_arvalid(comb_arvalid),.comb_arready(comb_arready),.comb_rdata(comb_rdata),.comb_rresp(comb_rresp),.comb_rid(comb_rid),.comb_rlast(comb_rlast),.comb_rvalid(comb_rvalid),.comb_rready(comb_rready),.finish(input_ended),.drain_idle(d_decoder),.audio_sync_bus,.vbi_bus,.clk,.reset(cr),.setup_75,.mode,.dnr_y_mode,.dnr_c_mode,.dehalo_mode,.cti_mode,.rf_mtf_mode,.rf_eq_ctrl_bus,.dnr_y_applied,.dnr_c_applied,.dehalo_applied,.cti_applied,.rf_mtf_applied,.rf_eq_tel_bus,.ire0_applied,
+ ntsc_rf_preview_av #(.RF_FILTER(1),.RF_POWER_MIN(RF_POWER_MIN),.FM_REPAIR(FM_REPAIR),.ENABLE_DNR(ENABLE_DNR),.OUTPUT_YCBCR10(ENABLE_DNR)) decoder(.sync_fast_clk,.status_observe,.core_cold_reset(comb_cold_reset),.source_restart(comb_restart),.memory_ready(comb_memory_ready),.comb_awaddr(comb_awaddr),.comb_awlen(comb_awlen),.comb_awsize(comb_awsize),.comb_awburst(comb_awburst),.comb_awid(comb_awid),.comb_awvalid(comb_awvalid),.comb_awready(comb_awready),.comb_wdata(comb_wdata),.comb_wstrb(comb_wstrb),.comb_wlast(comb_wlast),.comb_wvalid(comb_wvalid),.comb_wready(comb_wready),.comb_bresp(comb_bresp),.comb_bid(comb_bid),.comb_bvalid(comb_bvalid),.comb_bready(comb_bready),.comb_araddr(comb_araddr),.comb_arlen(comb_arlen),.comb_arsize(comb_arsize),.comb_arburst(comb_arburst),.comb_arid(comb_arid),.comb_arvalid(comb_arvalid),.comb_arready(comb_arready),.comb_rdata(comb_rdata),.comb_rresp(comb_rresp),.comb_rid(comb_rid),.comb_rlast(comb_rlast),.comb_rvalid(comb_rvalid),.comb_rready(comb_rready),.finish(input_ended),.drain_idle(d_decoder),.audio_sync_bus,.vbi_bus,.clk,.reset(cr),.setup_75,.mode,.dnr_y_mode,.dnr_c_mode,.dehalo_mode,.cti_mode,.rf_mtf_mode,.rf_eq_ctrl_bus,.p2_ctrl_bus,.dnr_y_applied,.dnr_c_applied,.dehalo_applied,.cti_applied,.rf_mtf_applied,.rf_eq_tel_bus,.p2_tel_bus,.ire0_applied,
 
   .in_valid,.in_ready,.in_good,.in_sample,.in_index,
 

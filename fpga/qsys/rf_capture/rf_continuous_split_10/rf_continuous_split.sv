@@ -152,12 +152,45 @@ module rf_continuous_split #(parameter integer TRANSPORT_DEPTH=2048) (
             if(remaining==1) sending<=0;
         end else if(send_end) sending<=0;
     end
-    video_cdc_fifo #(.WIDTH(66),.RAM_BLOCK_TYPE("M20K")) requests(.aclr(dma_reset),.wrclk(clk),.rdclk(dma_clk),
+    // Two-beat 16x34 CDC request FIFO (1 M20K instead of 2 M20Ks, DEPTH=16 preserved).
+    wire req_fifo_ready, req_fifo_avail;
+    wire [33:0] req_q;
+    logic tx_hi_pend, tx_kind1;
+    logic [31:0] tx_hi32;
+    assign forward_ready = !tx_hi_pend && req_fifo_ready;
+    wire [65:0] req_full = send_command ? {COMMAND,cmd_address,cmd_words} :
+                           send_end     ? {END_DESCRIPTOR,64'd0} : {DATA,tw};
+    wire req_push_lo = send_command || send_word || send_end;
+    wire [33:0] req_in = tx_hi_pend ? {1'b1, tx_kind1, tx_hi32} : {1'b0, req_full[64], req_full[31:0]};
+    always_ff @(posedge clk) begin
+        if (recorder_reset) begin
+            tx_hi_pend <= 1'b0; tx_kind1 <= 1'b0; tx_hi32 <= 32'd0;
+        end else if (!tx_hi_pend && req_push_lo) begin
+            tx_hi_pend <= 1'b1; tx_kind1 <= req_full[65]; tx_hi32 <= req_full[63:32];
+        end else if (tx_hi_pend && req_fifo_ready) begin
+            tx_hi_pend <= 1'b0;
+        end
+    end
+    logic rx_have_lo, rx_kind0;
+    logic [31:0] rx_lo32;
+    wire pop_req_lo = !rx_have_lo && req_fifo_avail;
+    wire pop_req_hi = rx_have_lo && req_fifo_avail && take;
+    always_ff @(posedge dma_clk) begin
+        if (dma_reset) begin
+            rx_have_lo <= 1'b0; rx_kind0 <= 1'b0; rx_lo32 <= 32'd0;
+        end else if (pop_req_lo) begin
+            rx_have_lo <= 1'b1; rx_kind0 <= req_q[32]; rx_lo32 <= req_q[31:0];
+        end else if (pop_req_hi) begin
+            rx_have_lo <= 1'b0;
+        end
+    end
+    assign head = {req_q[32], rx_kind0, req_q[31:0], rx_lo32};
+    assign forward_valid = rx_have_lo && req_fifo_avail;
+    video_cdc_fifo #(.WIDTH(34),.RAM_BLOCK_TYPE("M20K")) requests(.aclr(dma_reset),.wrclk(clk),.rdclk(dma_clk),
         .wrreset(recorder_reset),.rdreset(dma_reset),
-        .data(send_command ? {COMMAND,cmd_address,cmd_words} :
-              send_end ? {END_DESCRIPTOR,64'd0} : {DATA,tw}),
-        .valid(send_command || send_word || send_end),.ready(forward_ready),
-        .q(head),.available(forward_valid),.take(take));
+        .data(req_in),
+        .valid(tx_hi_pend || req_push_lo),.ready(req_fifo_ready),
+        .q(req_q),.available(req_fifo_avail),.take(pop_req_lo || pop_req_hi));
 
     wire writer_cmd_ready,writer_in_ready,writer_complete,reply_ready;
     wire [31:0] writer_words;
