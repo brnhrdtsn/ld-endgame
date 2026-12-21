@@ -45,7 +45,7 @@ module edid_480p_check #(parameter integer AUDIO_RATE_HZ=48000)(
      if(remain==0) begin
       tag<=byte_data[7:5];remain<=byte_data[4:0];length<=byte_data[4:0];position<=0;oui_match<=1;
       sad_position<=0;
-      if(byte_data[7:5]==1 && (byte_data[4:0]==0 || byte_data[4:0]%3!=0)) audio_invalid<=1;
+      if(byte_data[7:5]==1 && !((32'h49249248 >> byte_data[4:0]) & 32'd1)) audio_invalid<=1;
       if({1'b0,index}+9'd1+{4'b0,byte_data[4:0]}>(9'd128+{1'b0,cta_end})) invalid<=1;
      end else begin
       remain<=remain-1'b1;position<=position+1'b1;

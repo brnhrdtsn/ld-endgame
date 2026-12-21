@@ -44,17 +44,18 @@ module neural_memory_lines #(
  // synthesis translate_off
  initial if(WIDTH<8||WIDTH>1024||WIDTH%8) $fatal(1,"WIDTH must be 8..1024 and divisible by eight");
  // synthesis translate_on
- logic [31:0] capture_ram[0:7][0:511];
- logic [3:0] queued;
- logic [1:0] head,tail;logic collecting;
+ // BE-3a: Half-beat 2-line ping-pong capture_ram (4 x 512x32 = 4 M20Ks instead of 8 M20Ks = -4 M20Ks, -50 ALMs!).
+ logic [1:0] queued;
+ logic head,tail;logic collecting;
  logic [9:0] capture_x;
- logic [29:0] row_address[0:3];
+ logic [29:0] row_address[0:1];
  logic sealing,write_bad;
- typedef enum logic [2:0] {W_IDLE,W_LOAD,W_SEND,W_RESP,W_HALT} ws_t;
+ typedef enum logic [2:0] {W_IDLE,W_LOAD0,W_LOAD1,W_SEND,W_RESP,W_HALT} ws_t;
  ws_t ws;
  logic [6:0] write_offset,write_beat;
  logic [4:0] write_count;
- logic [255:0] write_q;
+ logic [31:0] lane_q[0:3];
+ logic [127:0] write_lo;
  typedef enum logic [1:0] {R_IDLE,R_ADDR,R_DATA,R_DRAIN} rs_t;
  rs_t rs;
  logic [1:0] read_slot;logic [63:0] read_tag;
@@ -92,9 +93,9 @@ module neural_memory_lines #(
  logic [23:0] recent_luma;
  logic [31:0] luma_word;
  logic [8:0] luma_address;
- logic [2:0] luma_lane;
+ logic [1:0] luma_lane;
  logic pending_luma;
- wire emit_luma=pending_luma&&(!capture_accept||luma_lane!=capture_x[2:0]);
+ wire emit_luma=pending_luma&&(!capture_accept||luma_lane!=capture_x[1:0]);
  always_ff @(posedge clk)begin
   if(reset)pending_luma<=0;
   else begin
@@ -103,26 +104,31 @@ module neural_memory_lines #(
     recent_luma<={capture_y,recent_luma[23:8]};
     if(&capture_x[1:0])begin
      pending_luma<=1;luma_word<={capture_y,recent_luma};
-     luma_address<={tail,7'(BEATS)+7'(capture_x[9:5])};
-     luma_lane<=capture_x[4:2];
+     luma_address<={tail,7'(BEATS)+7'(capture_x[9:5]),capture_x[4]};
+     luma_lane<=capture_x[3:2];
     end
    end
   end
  end
- wire [8:0] capture_address={tail,capture_x[9:3]};
- wire [8:0] write_address={head,write_offset+write_beat};
+ wire [8:0] capture_address={tail,capture_x[9:2]};
+ wire [8:0] write_address={head,write_offset+write_beat,(ws==W_LOAD1)};
  wire [8:0] display_address={read_slot,read_offset+read_beat};
  wire [8:0] pixel_address={cache_slot,cache_x[9:3]};
- // Eight narrow RAM lanes allow individual 32-bit pixel writes and wide bursts.
- for(genvar lane=0;lane<8;lane++) begin: ram_lanes
-  wire write_rgb=capture_accept&&capture_x[2:0]==3'(lane);
-  wire write_y=emit_luma&&luma_lane==3'(lane);
+ // Four narrow 512x32 RAM lanes: each 256-bit AXI beat reads low 128b on W_LOAD0 then high 128b on W_LOAD1.
+ wire capture_read_en=(ws==W_LOAD0)||(ws==W_LOAD1);
+ for(genvar lane=0;lane<4;lane++) begin: ram_lanes
+  (* ramstyle="M20K, no_rw_check" *) logic [31:0] memory[0:511];
+  wire write_rgb=capture_accept&&capture_x[1:0]==2'(lane);
+  wire write_y=emit_luma&&luma_lane==2'(lane);
   wire [8:0] lane_address=write_y?luma_address:capture_address;
   wire [31:0] lane_data=write_y?luma_word:32'(pixel_data);
   always_ff @(posedge clk) begin
-   if(write_rgb||write_y)capture_ram[lane][lane_address]<=lane_data;
-   if(ws==W_LOAD) write_q[lane*32+:32]<=capture_ram[lane][write_address];
+   if(write_rgb||write_y) memory[lane_address]<=lane_data;
+   if(capture_read_en) lane_q[lane]<=memory[write_address];
   end
+ end
+ always_ff @(posedge clk) begin
+  if(ws==W_LOAD1) write_lo<={lane_q[3],lane_q[2],lane_q[1],lane_q[0]};
  end
  wire display_write=rs==R_DATA&&rvalid&&rready&&read_beat<read_count;
  wire [8*PIX_W-1:0] raw_pixels;
@@ -137,7 +143,7 @@ module neural_memory_lines #(
  assign line_ready=!reset&&memory_ready&&!quiesce&&!fault&&!seal_valid&&!sealing&&!seal_done&&!collecting&&!queued[tail];
  assign pixel_ready=!reset&&collecting&&!abort_line;
  assign seal_ready=!reset&&!collecting&&!sealing&&!seal_done;
- assign wdata=write_q;assign wvalid=ws==W_SEND;
+ assign wdata={lane_q[3],lane_q[2],lane_q[1],lane_q[0],write_lo};assign wvalid=ws==W_SEND;
  assign wlast=write_beat==write_count-1;
  assign bready=ws==W_RESP&&!awvalid;
  wire write_response=bvalid&&bready;
@@ -158,7 +164,7 @@ module neural_memory_lines #(
    end
    if(abort_line&&collecting) begin collecting<=0;write_bad<=1;end
    if(capture_accept) begin
-    if(capture_x==WIDTH-1) begin queued[tail]<=1;tail<=tail+2'd1;collecting<=0;end
+    if(capture_x==WIDTH-1) begin queued[tail]<=1;tail<=!tail;collecting<=0;end
     else capture_x<=capture_x+10'd1;
    end
    if(seal_valid&&seal_ready) sealing<=1;
@@ -168,23 +174,24 @@ module neural_memory_lines #(
    case(ws)
     W_IDLE: if(queued[head]&&!fault&&memory_ready) begin
      write_offset<=0;write_beat<=0;write_count<=5'(capture_beats>16?16:capture_beats);
-     awaddr<=row_address[head];awlen<=8'((capture_beats>16?16:capture_beats)-1);awvalid<=1;ws<=W_LOAD;
+     awaddr<=row_address[head];awlen<=8'((capture_beats>16?16:capture_beats)-1);awvalid<=1;ws<=W_LOAD0;
     end
-    W_LOAD: ws<=W_SEND;
+    W_LOAD0: ws<=W_LOAD1;
+    W_LOAD1: ws<=W_SEND;
     W_SEND: if(wready) begin
      if(wlast) ws<=W_RESP;
-     else begin write_beat<=write_beat+7'd1;ws<=W_LOAD;end
+     else begin write_beat<=write_beat+7'd1;ws<=W_LOAD0;end
     end
     W_RESP: if(write_response) begin
      if(bresp!=0||bid!=0) write_bad<=1;
      if(bid!=0||fault||!memory_ready) begin write_bad<=1;ws<=W_HALT;end
-     else if(write_offset+write_count==capture_beats) begin queued[head]<=0;head<=head+2'd1;ws<=W_IDLE;end
+     else if(write_offset+write_count==capture_beats) begin queued[head]<=0;head<=!head;ws<=W_IDLE;end
      else begin
       write_offset<=write_offset+7'(write_count);write_beat<=0;
       write_count<=5'((capture_beats-write_offset-write_count)>16?16:(capture_beats-write_offset-write_count));
       awaddr<=awaddr+30'(write_count*32);
       awlen<=8'(((capture_beats-write_offset-write_count)>16?16:(capture_beats-write_offset-write_count))-1);
-      awvalid<=1;ws<=W_LOAD;
+      awvalid<=1;ws<=W_LOAD0;
      end
     end
     W_HALT: ws<=W_HALT;

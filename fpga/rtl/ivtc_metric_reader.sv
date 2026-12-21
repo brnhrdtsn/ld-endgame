@@ -99,7 +99,7 @@ module ivtc_metric_reader #(parameter integer WIDTH=720, ROWS=240)(
  wire signed [8:0] delta=$signed({1'b0,smoothed[0]})-$signed({1'b0,smoothed[1]});
  wire [9:0] tile_x=delayed_column-10'd2;
  wire [5:0] tile=tile_x[9:4];
- (* ramstyle="MLAB, no_rw_check" *) logic [5:0] tile_sums[0:63];
+ (* ramstyle="M20K, no_rw_check" *) logic [5:0] tile_sums[0:63];
  logic [5:0] tile_sum_q,running_sum,peak;
  wire [5:0] seed=tile_x[3:0]!=0?running_sum:(row_index[3:0]==4'd2 ? 6'd0 : tile_sum_q);
  wire [5:0] sum=seed+((seed<6'd48&&(delta>8||delta< -8))?6'd4:6'd0);
@@ -138,6 +138,10 @@ module ivtc_metric_reader #(parameter integer WIDTH=720, ROWS=240)(
  endfunction
 
  logic [7:0] c_n0, c_cur, c_p1, c_n1, c_up;
+ logic       en_pend, en_box_moving;
+ logic [4:0] en_x;
+ logic [7:0] en_c_cur, en_c_n0, en_c_n1;
+ logic [8:0] en_intra_pen;
  logic signed [11:0] cell_sum_p, cell_sum_n;
  logic signed [10:0] mot_sum_0, mot_sum_1;
  logic [3:0] blk_cnt_p, blk_cnt_n, rows_hit_p, rows_hit_n, rows_sym;
@@ -150,8 +154,21 @@ module ivtc_metric_reader #(parameter integer WIDTH=720, ROWS=240)(
                     (row_cnt_p >= 8'd12) && (row_cnt_n >= 8'd12) &&
                     ({1'b0, row_cnt_p} < {row_cnt_n, 1'b0}) &&
                     ({1'b0, row_cnt_n} < {row_cnt_p, 1'b0});
+ // Single time-shared comb_excess_signed unit (ep at delayed_sub==6, en on the next clock via en_pend -> -180 ALUTs!).
+ wire signed [8:0] du_s_w = $signed({1'b0, c_cur}) - $signed({1'b0, c_up});
+ wire signed [8:0] dd_s_w = $signed({1'b0, c_cur}) - $signed({1'b0, luma_q});
+ wire [7:0] du_a_w = du_s_w[8] ? 8'(-du_s_w) : du_s_w[7:0];
+ wire [7:0] dd_a_w = dd_s_w[8] ? 8'(-dd_s_w) : dd_s_w[7:0];
+ wire [8:0] intra_pen_w = {(du_a_w < dd_a_w) ? du_a_w : dd_a_w, 1'b0};
+ wire signed [9:0] comb_e_shared = comb_excess_signed(
+  en_pend ? en_c_cur     : c_cur,
+  en_pend ? en_c_n0      : luma_p0,
+  en_pend ? en_c_n1      : c_p1,
+  en_pend ? en_intra_pen : intra_pen_w
+ );
  always_ff @(posedge clk) begin
   if (reset || start) begin
+   en_pend <= 1'b0; en_box_moving <= 1'b0;
    cell_sum_p <= 0; cell_sum_n <= 0;
    mot_sum_0 <= 0; mot_sum_1 <= 0;
    blk_cnt_p <= 0; blk_cnt_n <= 0;
@@ -159,78 +176,81 @@ module ivtc_metric_reader #(parameter integer WIDTH=720, ROWS=240)(
    row_hit_p <= 0; row_hit_n <= 0;
    rows_hit_p <= 0; rows_hit_n <= 0; rows_sym <= 0;
    tot_cnt_p <= 0; tot_cnt_n <= 0;
-  end else if (comb_px_active) begin
-   if (delayed_sub == 3'd1) begin
-    c_n0  <= luma_q;
-   end else if (delayed_sub == 3'd2) begin
-    c_cur <= luma_q;
-   end else if (delayed_sub == 3'd3) begin
-    c_p1  <= luma_q;
-   end else if (delayed_sub == 3'd4) begin
-    c_n1  <= luma_q;
-   end else if (delayed_sub == 3'd5) begin
-    c_up  <= luma_q;
-   end else if (delayed_sub == 3'd6) begin
-    logic signed [8:0] du_s, dd_s;
-    logic [7:0] du_a, dd_a, d_min;
-    logic [8:0] intra_pen;
-    logic signed [9:0] ep, en;
-    logic signed [11:0] sp_next, sn_next;
-    logic [11:0] ap, an;
-    logic [10:0] am0, am1;
-    logic signed [8:0] dm0, dm1;
-    logic signed [10:0] m0_next, m1_next;
-    logic box_moving, hit_p, hit_n;
-    logic [3:0] bp_next, bn_next;
-    du_s = $signed({1'b0, c_cur}) - $signed({1'b0, c_up});
-    dd_s = $signed({1'b0, c_cur}) - $signed({1'b0, luma_q});
-    du_a = du_s[8] ? 8'(-du_s) : du_s[7:0];
-    dd_a = dd_s[8] ? 8'(-dd_s) : dd_s[7:0];
-    d_min = (du_a < dd_a) ? du_a : dd_a;
-    intra_pen = {d_min, 1'b0};
-    ep = comb_excess_signed(c_cur, luma_p0, c_p1, intra_pen);
-    en = comb_excess_signed(c_cur, c_n0,    c_n1, intra_pen);
-    sp_next = (comb_x[1:0] == 2'd0) ? {{2{ep[9]}}, ep} : (cell_sum_p + {{2{ep[9]}}, ep});
-    sn_next = (comb_x[1:0] == 2'd0) ? {{2{en[9]}}, en} : (cell_sum_n + {{2{en[9]}}, en});
-    dm0 = $signed({1'b0, luma_p0}) - $signed({1'b0, c_n0});
-    dm1 = $signed({1'b0, c_p1})    - $signed({1'b0, c_n1});
-    m0_next = (comb_x[1:0] == 2'd0) ? {{2{dm0[8]}}, dm0} : (mot_sum_0 + {{2{dm0[8]}}, dm0});
-    m1_next = (comb_x[1:0] == 2'd0) ? {{2{dm1[8]}}, dm1} : (mot_sum_1 + {{2{dm1[8]}}, dm1});
-    cell_sum_p <= sp_next;
+  end else begin
+   en_pend <= 1'b0;
+   if (en_pend) begin
+    logic signed [11:0] sn_next;
+    logic [11:0] an;
+    logic hit_n;
+    logic [3:0] bn_next;
+    sn_next = (en_x[1:0] == 2'd0) ? {{2{comb_e_shared[9]}}, comb_e_shared} : (cell_sum_n + {{2{comb_e_shared[9]}}, comb_e_shared});
     cell_sum_n <= sn_next;
-    mot_sum_0  <= m0_next;
-    mot_sum_1  <= m1_next;
-    if (comb_x[1:0] == 2'd3) begin
-     ap  = sp_next[11] ? 12'(-sp_next) : 12'(sp_next);
-     an  = sn_next[11] ? 12'(-sn_next) : 12'(sn_next);
-     am0 = m0_next[10] ? 11'(-m0_next) : 11'(m0_next);
-     am1 = m1_next[10] ? 11'(-m1_next) : 11'(m1_next);
-     // 4-px signed temporal motion >= 64 (>= 16 LSB/px avg) rejects static/jittering 1-line horizontal
-     // detail (pine needles, beach sand/towel, ocean ripples) while passing true 60i/edit motion.
-     box_moving = (am0 >= 11'd64) || (am1 >= 11'd64);
-     // 4-pixel signed box excess > 128 (> 16 LSB/px coherent excursion outside vertical partner span)
-     hit_p = box_moving && (ap > 12'd128);
-     hit_n = box_moving && (an > 12'd128);
-     bp_next = (comb_x[4:2] == 3'd0) ? {3'd0, hit_p} : (blk_cnt_p + {3'd0, hit_p});
-     bn_next = (comb_x[4:2] == 3'd0) ? {3'd0, hit_n} : (blk_cnt_n + {3'd0, hit_n});
-     blk_cnt_p <= bp_next;
+    if (en_x[1:0] == 2'd3) begin
+     an = sn_next[11] ? 12'(-sn_next) : 12'(sn_next);
+     hit_n = en_box_moving && (an > 12'd128);
+     bn_next = (en_x[4:2] == 3'd0) ? {3'd0, hit_n} : (blk_cnt_n + {3'd0, hit_n});
      blk_cnt_n <= bn_next;
-     if (bp_next >= 4'd4) row_hit_p <= 1'b1;
      if (bn_next >= 4'd4) row_hit_n <= 1'b1;
-     if (hit_p && row_cnt_p != 8'd255) row_cnt_p <= row_cnt_p + 8'd1;
      if (hit_n && row_cnt_n != 8'd255) row_cnt_n <= row_cnt_n + 8'd1;
-     if (hit_p && tot_cnt_p != 12'd4095) tot_cnt_p <= tot_cnt_p + 12'd1;
      if (hit_n && tot_cnt_n != 12'd4095) tot_cnt_n <= tot_cnt_n + 12'd1;
     end
    end
-  end else if (state == FINISH_ROW && !sample_valid && comb_row) begin
-   if (row_hit_p   && rows_hit_p != 4'd15) rows_hit_p <= rows_hit_p + 4'd1;
-   if (row_hit_n   && rows_hit_n != 4'd15) rows_hit_n <= rows_hit_n + 4'd1;
-   if (row_sym_cur && rows_sym   != 4'd15) rows_sym   <= rows_sym   + 4'd1;
-   row_hit_p <= 1'b0;
-   row_hit_n <= 1'b0;
-   row_cnt_p <= 8'd0;
-   row_cnt_n <= 8'd0;
+   if (comb_px_active) begin
+    if (delayed_sub == 3'd1) begin
+     c_n0  <= luma_q;
+    end else if (delayed_sub == 3'd2) begin
+     c_cur <= luma_q;
+    end else if (delayed_sub == 3'd3) begin
+     c_p1  <= luma_q;
+    end else if (delayed_sub == 3'd4) begin
+     c_n1  <= luma_q;
+    end else if (delayed_sub == 3'd5) begin
+     c_up  <= luma_q;
+    end else if (delayed_sub == 3'd6) begin
+     logic signed [11:0] sp_next;
+     logic [11:0] ap;
+     logic [10:0] am0, am1;
+     logic signed [8:0] dm0, dm1;
+     logic signed [10:0] m0_next, m1_next;
+     logic box_moving, hit_p;
+     logic [3:0] bp_next;
+     sp_next = (comb_x[1:0] == 2'd0) ? {{2{comb_e_shared[9]}}, comb_e_shared} : (cell_sum_p + {{2{comb_e_shared[9]}}, comb_e_shared});
+     dm0 = $signed({1'b0, luma_p0}) - $signed({1'b0, c_n0});
+     dm1 = $signed({1'b0, c_p1})    - $signed({1'b0, c_n1});
+     m0_next = (comb_x[1:0] == 2'd0) ? {{2{dm0[8]}}, dm0} : (mot_sum_0 + {{2{dm0[8]}}, dm0});
+     m1_next = (comb_x[1:0] == 2'd0) ? {{2{dm1[8]}}, dm1} : (mot_sum_1 + {{2{dm1[8]}}, dm1});
+     cell_sum_p <= sp_next;
+     mot_sum_0  <= m0_next;
+     mot_sum_1  <= m1_next;
+     am0 = m0_next[10] ? 11'(-m0_next) : 11'(m0_next);
+     am1 = m1_next[10] ? 11'(-m1_next) : 11'(m1_next);
+     box_moving = (am0 >= 11'd64) || (am1 >= 11'd64);
+     en_pend       <= 1'b1;
+     en_x          <= comb_x[4:0];
+     en_c_cur      <= c_cur;
+     en_c_n0       <= c_n0;
+     en_c_n1       <= c_n1;
+     en_intra_pen  <= intra_pen_w;
+     en_box_moving <= box_moving;
+     if (comb_x[1:0] == 2'd3) begin
+      ap    = sp_next[11] ? 12'(-sp_next) : 12'(sp_next);
+      hit_p = box_moving && (ap > 12'd128);
+      bp_next = (comb_x[4:2] == 3'd0) ? {3'd0, hit_p} : (blk_cnt_p + {3'd0, hit_p});
+      blk_cnt_p <= bp_next;
+      if (bp_next >= 4'd4) row_hit_p <= 1'b1;
+      if (hit_p && row_cnt_p != 8'd255) row_cnt_p <= row_cnt_p + 8'd1;
+      if (hit_p && tot_cnt_p != 12'd4095) tot_cnt_p <= tot_cnt_p + 12'd1;
+     end
+    end
+   end else if (state == FINISH_ROW && !sample_valid && !en_pend && comb_row) begin
+    if (row_hit_p   && rows_hit_p != 4'd15) rows_hit_p <= rows_hit_p + 4'd1;
+    if (row_hit_n   && rows_hit_n != 4'd15) rows_hit_n <= rows_hit_n + 4'd1;
+    if (row_sym_cur && rows_sym   != 4'd15) rows_sym   <= rows_sym   + 4'd1;
+    row_hit_p <= 1'b0;
+    row_hit_n <= 1'b0;
+    row_cnt_p <= 8'd0;
+    row_cnt_n <= 8'd0;
+   end
   end
  end
 
@@ -300,7 +320,7 @@ module ivtc_metric_reader #(parameter integer WIDTH=720, ROWS=240)(
           scan_sub<=3'd0;
           if(int'(column)==WIDTH+1)state<=FINISH_ROW;else column<=column+1'b1;
          end else scan_sub<=scan_sub+3'd1;
-    FINISH_ROW:if(!sample_valid)begin
+    FINISH_ROW:if(!sample_valid && !en_pend)begin
      if(stop||(int'(row_index)+4>=ROWS)||(peak==6'd48&&row_index>=8'd218))begin
       good<=all_good&&!stop;repeat_peak<=peak;
       previous_peak<=comb_bad_p ? 5'd31 : ((tot_cnt_p >= 12'd30) ? 5'd30 : tot_cnt_p[4:0]);

@@ -14,25 +14,29 @@ module folded_history #(parameter integer SLOTS=6, LANES=(33+SLOTS-1)/SLOTS)(
     function automatic [AW-1:0] next_row(input logic [AW-1:0] x);
         return x==AW'(SLOTS-1) ? '0 : x+1'b1;
     endfunction
+    wire [AW-1:0] next_left_row  = reset ? '0 :
+                                   start ? write_row :
+                                   (|phase[SLOTS-2:0]) ? (left_row==0 ? AW'(SLOTS-1) : left_row-1'b1) : left_row;
+    wire [AW-1:0] next_right_row = reset ? '0 :
+                                   start ? (write_row>=AW'(REM) ? write_row-AW'(REM) : write_row+AW'(SLOTS-REM)) :
+                                   (|phase[SLOTS-2:0]) ? next_row(right_row) : right_row;
     always_ff @(posedge fast_clk) begin
         if(reset) begin
             initialized<='0; write_row<='0; left_row<='0; right_row<='0;
-        end else if(start) begin
-            initialized[write_row]<=1;
-            write_row<=next_row(write_row);
-            left_row<=write_row;
-            right_row<=write_row>=AW'(REM) ? write_row-AW'(REM) : write_row+AW'(SLOTS-REM);
-        end else if(|phase[SLOTS-2:0]) begin
-            left_row<=left_row==0 ? AW'(SLOTS-1) : left_row-1'b1;
-            right_row<=next_row(right_row);
+        end else begin
+            left_row  <= next_left_row;
+            right_row <= next_right_row;
+            if(start) begin
+                initialized[write_row]<=1;
+                write_row<=next_row(write_row);
+            end
         end
     end
 
     generate if (SLOTS == 6) begin : gen_split6
-        (* ramstyle="MLAB" *) logic [143:0] left_mem[0:5];
-        (* ramstyle="MLAB" *) logic [143:0] right_mem[0:5];
-        wire [143:0] left_word  = left_mem[left_row];
-        wire [143:0] right_word = right_mem[right_row];
+        (* ramstyle="M20K, no_rw_check" *) logic [143:0] left_mem[0:5];
+        (* ramstyle="M20K, no_rw_check" *) logic [143:0] right_mem[0:5];
+        logic [143:0] left_word, right_word;
         logic [143:0] new_left, new_right;
         logic [AW-1:0] target_row;
         always_ff @(posedge fast_clk) if (start && !reset) begin
@@ -40,9 +44,13 @@ module folded_history #(parameter integer SLOTS=6, LANES=(33+SLOTS-1)/SLOTS)(
             new_right  <= initialized[write_row] ? {right_word[119:0], left_word[119:96]} : 144'd0;
             target_row <= write_row;
         end
-        always_ff @(posedge fast_clk) if (phase[0] && !reset) begin
-            left_mem[target_row]  <= new_left;
-            right_mem[target_row] <= new_right;
+        always @(posedge fast_clk) begin
+            if (phase[0] && !reset) begin
+                left_mem[target_row]  <= new_left;
+                right_mem[target_row] <= new_right;
+            end
+            left_word  <= left_mem[next_left_row];
+            right_word <= right_mem[next_right_row];
         end
         for (genvar lane = 0; lane < LANES; lane++) begin : tap
             localparam integer BASE = lane * SLOTS, RC_SH = 5 - lane;

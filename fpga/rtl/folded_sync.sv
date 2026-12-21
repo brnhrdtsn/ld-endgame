@@ -56,7 +56,7 @@ module folded_sync #(
     always_ff @(posedge fast_clk) fast_reset <= reset;
 
     logic request_q, consumed;
-    logic [SLOTS-1:0] phase;
+    (* maxfan = 32 *) logic [SLOTS-1:0] phase;
     wire start=request_q!=consumed;
     always_ff @(posedge fast_clk) begin
         if(fast_reset) begin
@@ -82,9 +82,9 @@ module folded_sync #(
 
     // Coefficients are all positive and sum to 2^18. All partial sums fit
     // signed 42 bits and the rounded result fits signed 24 bits at both rails.
-    logic first_q, last_q, save_result;
+    logic last_q, save_result;
     always_ff @(posedge fast_clk) begin
-        first_q<=phase[0]; last_q<=phase[SLOTS-1]; save_result<=last_q;
+        last_q<=phase[SLOTS-1]; save_result<=last_q;
     end
     wire signed [41:0] result[0:7];
     wire [23:0] bank_left[0:LANES-1],bank_right[0:LANES-1];
@@ -105,29 +105,28 @@ module folded_sync #(
                 if(T<32) assign right[slot+1]=right[slot] | ({24{phase[slot]}} & history[64-T]);
                 else assign right[slot+1]=right[slot];
             end
-            logic signed [23:0] a,b;
-            logic signed [17:0] c;
-            always_ff @(posedge fast_clk) begin
-                a<=BANKED ? bank_left[lane] : left[SLOTS];
-                b<=BANKED ? bank_right[lane] : right[SLOTS];
-                c<=weights[SLOTS];
-            end
+            // Input registers absorbed inside hard sync_native_mac DSP (saves 396 fabric FFs!).
+            wire signed [23:0] a = BANKED ? bank_left[lane] : left[SLOTS];
+            wire signed [23:0] b = BANKED ? bank_right[lane] : right[SLOTS];
+            wire signed [17:0] c = weights[SLOTS];
             wire [63:0] accumulator;
-            sync_native_mac mac(.clk(fast_clk),.ena(3'b001),.accumulate(!first_q),
+            sync_native_mac mac(.clk(fast_clk),.ena(3'b001),.accumulate(!phase[0]),
                 .ax(27'($signed(c))),.ay(26'($signed(a))),.az(26'($signed(b))),.resulta(accumulator));
             logic signed [41:0] held;
             always_ff @(posedge fast_clk) if(save_result) held<=accumulator[41:0];
             assign result[lane]=held;
         end else assign result[lane]='0;
     end
-    // Fast results are held until the next job completes. Capture at the
-    // fourth core edge after acceptance and finish in the reference's 7 cycles.
-    logic signed [41:0] landed[0:7], pairs[0:3], halves[0:1], total;
+    // Fast results are held until the next job completes. 2-stage ternary sum +
+    // 2-stage 24-bit output delay preserves exact 4-edge latency (-456 FFs).
+    logic signed [41:0] sum_lo, sum_hi, total;
+    logic signed [23:0] out_d2, out_d3;
     always_ff @(posedge clk) begin
-        for(int k=0;k<8;k++) landed[k]<=result[k];
-        for(int k=0;k<4;k++) pairs[k]<=landed[2*k]+landed[2*k+1];
-        for(int k=0;k<2;k++) halves[k]<=pairs[2*k]+pairs[2*k+1];
-        total<=halves[0]+halves[1];
+        sum_lo <= result[0] + result[1] + result[2] + result[6];
+        sum_hi <= result[3] + result[4] + result[5] + result[7];
+        total  <= sum_lo + sum_hi;
+        out_d2 <= 24'((total + 42'sd131072) >>> 18);
+        out_d3 <= out_d2;
     end
-    assign out_sample=24'((total+42'sd131072)>>>18);
+    assign out_sample = out_d3;
 endmodule

@@ -41,7 +41,7 @@ module ntsc_fm_conj_phase #(
  logic signed [17:0] h_i      [0:11];
  logic signed [17:0] h_q      [0:11];
  logic [36:0]        h_p      [0:6];
- (* ramstyle = "MLAB,no_rw_check" *) logic [63:0] idx_fifo [0:15];
+ (* ramstyle = "M20K,no_rw_check" *) logic [63:0] idx_fifo [0:15];
  logic [3:0]         idx_wp, idx_rp;
  logic [36:0]        ewcd_typ_p;
  logic [5:0]         ewcd_warm;

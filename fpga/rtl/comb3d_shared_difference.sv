@@ -55,22 +55,18 @@ module comb3d_shared_difference #(
  assign in_ready=!reset&&advance;
  logic [6:0] valid;
  // Reuse band_delay in comb3d_board_preprocess for b (eliminating bs[0:6]), and store
- // {p, n, tag[31:30], tag[11:0]} (56 bits = 3 MLABs) across stages 0..4 (-427 FFs).
+ // {p, n, tag[31:30], tag[11:0]} (56 bits) in reset-free M20K across stages 0..4 (-3 MLAB LABs!).
  logic [2:0] fifo_wp, fifo_rp;
- wire [4:0] ring_rd_addr[0:0];
- wire [55:0] ring_q[0:0];
- assign ring_rd_addr[0] = {2'b00, fifo_rp};
- comb3d_ring #(.WIDTH(56)) pn_tag_delay(
-  .clk,
-  .write_enable(advance && in_valid && !reset),
-  .write_address({2'b00, fifo_wp}),
-  .write_data({p, n, in_tag[31:30], in_tag[11:0]}),
-  .read_address(ring_rd_addr),
-  .read_data(ring_q)
- );
+ (* ramstyle="M20K, no_rw_check" *) logic [55:0] pn_tag_mem [0:7];
  logic signed [20:0] p5, n5, p6, n6;
  logic [13:0] tag5_act, tag6_act;
  assign stage6_addr = tag6_act[4:0];
+ always @(posedge clk) begin
+  if (advance && in_valid && !reset)
+   pn_tag_mem[fifo_wp] <= {p, n, in_tag[31:30], in_tag[11:0]};
+  if (advance && valid[4] && !reset)
+   {p5, n5, tag5_act} <= pn_tag_mem[fifo_rp];
+ end
  logic [10:0] wp1, wn1;
  wire [11:0] denom = {1'b0, wp1} + {1'b0, wn1};
  logic [19:0] recip_rom_q;
@@ -185,7 +181,6 @@ end
    if(valid[2])begin wp1<=saved_wpa[id2];wn1<=saved_wna[id2];end
    if(valid[3])begin wp2<=wp1;zero2<=(wp1==11'd0)&&(wn1==11'd0);end
    if(valid[4])begin
-    {p5,n5,tag5_act}<=ring_q[0];
     fifo_rp<=fifo_rp+3'd1;
     ratio_product=wp2*recip2+34'd512;
     ratio3<=(ratio_product>>10)>4096?13'd4096:13'(ratio_product>>10);zero3<=zero2;

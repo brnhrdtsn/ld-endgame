@@ -26,9 +26,9 @@ module comb3d_reuse_reader #(
  localparam integer TOTAL_BEATS=(WIDTH+3)/4+1;
  typedef enum logic [2:0] {R_IDLE,R_ADDR,R_DATA,R_DRAIN,R_WAIT} state_t;
  state_t state;
- // 8x256 synchronous M20K show-ahead FIFO (7 M20Ks, saves 130 MLAB ALMs).
- (* ramstyle="M20K, no_rw_check" *) logic [255:0] fifo[0:7];
- logic [255:0] word;
+ // 8x188 synchronous M20K show-ahead FIFO (5 M20Ks vs 7 M20Ks: Beat 0 header & [63:47] pad validated at push!).
+ (* ramstyle="M20K, no_rw_check" *) logic [187:0] fifo[0:7];
+ logic [187:0] word;
  logic head_valid;
  logic [2:0] wp,rp;logic [3:0] used;
  logic [5:0] count,received;
@@ -38,14 +38,20 @@ module comb3d_reuse_reader #(
  logic [8:0] row;
  logic [63:0] field_id,generation;
  logic bad,header_good;
- wire push=state==R_DATA&&rvalid&&rready&&received<count;
- wire pop=head_valid&&(decoded==0||pair==1);
+ wire push_any=state==R_DATA&&rvalid&&rready&&received<count;
+ wire push_hdr=push_any&&offset==8'd0&&received==6'd0;
+ wire push=push_any&&!push_hdr;
+ wire pop=head_valid&&(pair==1'b1);
  wire [2:0] next_rp=pop?(rp+3'd1):rp;
  wire [3:0] next_used=used+{3'd0,push}-{3'd0,pop};
- wire [63:0] a=word[128*pair+:64],b=word[128*pair+64+:64];
- wire [10:0] pixel=11'((decoded-1)*4+pair*2);
- wire malformed_sample=decoded!=0&&head_valid&&
-  ((pixel<WIDTH?(|a[63:47]):a!=0)||((pixel+1)<WIDTH?(|b[63:47]):b!=0));
+ wire [46:0] a=word[94*pair+:47],b=word[94*pair+47+:47];
+ wire [10:0] in_beat_px=11'((int'(offset)+int'(received)-1)*4);
+ wire malformed_push=push&&(
+  ((in_beat_px      <WIDTH)?(|rdata[63:47])   :(|rdata[63:0]))   ||
+  ((in_beat_px+11'd1<WIDTH)?(|rdata[127:111]) :(|rdata[127:64])) ||
+  ((in_beat_px+11'd2<WIDTH)?(|rdata[191:175]) :(|rdata[191:128]))||
+  ((in_beat_px+11'd3<WIDTH)?(|rdata[255:239]) :(|rdata[255:192])));
+ wire [187:0] push_packed={rdata[238:192],rdata[174:128],rdata[110:64],rdata[46:0]};
  function automatic logic signed [18:0] quantize(input logic signed [23:0] raw);
   logic signed [24:0] q;
   q=(25'(raw)+25'sd16)>>>5;
@@ -66,7 +72,7 @@ module comb3d_reuse_reader #(
  assign arsize=3'd5;assign arburst=2'b01;assign arid=0;
  assign rready=(state==R_DATA&&(used<8||pop))||state==R_DRAIN;
  always_ff @(posedge clk)begin
-  if(push)fifo[wp]<=rdata;
+  if(push)fifo[wp]<=push_packed;
   word<=fifo[next_rp];
  end
  always_ff @(posedge clk)begin
@@ -85,12 +91,13 @@ module comb3d_reuse_reader #(
    used<=next_used;
    head_valid<=(next_used!=0)&&!(push&&(next_rp==wp));
    if(push&&used==8&&!pop)begin fault<=1;bad<=1;end
-   if(head_valid&&decoded==0)begin
-    header_good<=word[255:224]==32'h43335231&&word[63:0]==field_id&&word[191:128]==generation&&word[216:208]==row&&word[218];
-    if(word[255:224]!=32'h43335231||word[63:0]!=field_id||word[191:128]!=generation||word[216:208]!=row||!word[218])bad<=1;
-    fetch_phase<=word[207:192];fetch_phase_good<=word[219];fetch_parity<=word[217];fetch_setup<=word[220];fetch_line<=word[127:64];
+   if(push_hdr)begin
+    decoded<=8'd1;
+    header_good<=rdata[255:224]==32'h43335231&&rdata[63:0]==field_id&&rdata[191:128]==generation&&rdata[216:208]==row&&rdata[218];
+    if(rdata[255:224]!=32'h43335231||rdata[63:0]!=field_id||rdata[191:128]!=generation||rdata[216:208]!=row||!rdata[218])bad<=1;
+    fetch_phase<=rdata[207:192];fetch_phase_good<=rdata[219];fetch_parity<=rdata[217];fetch_setup<=rdata[220];fetch_line<=rdata[127:64];
    end
-   if(malformed_sample)bad<=1;
+   if(malformed_push)bad<=1;
    case(state)
     R_IDLE:if(fetch_valid&&fetch_ready)begin
      slot<=fetch_slot;row<=fetch_row;field_id<=fetch_field;generation<=fetch_generation;

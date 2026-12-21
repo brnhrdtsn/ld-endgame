@@ -10,8 +10,8 @@ module neural_cached_raster #(
 )(
  input logic pixel_clk,reset,film_request,
  output wire film_mode,
- input logic [103:0] command,input logic command_valid,output wire command_take,
- output logic [42:0] event_data,output logic event_valid,input logic event_ready,
+ input logic [79:0] command,input logic command_valid,output wire command_take,
+ output logic [17:0] event_data,output logic event_valid,input logic event_ready,
  output logic cache_read,output logic [1:0] cache_slot,output logic [9:0] cache_x,
  input logic cache_valid,input logic [2*(2+3*PX_BITS)-1:0] cache_data,
  output logic [23:0] out_rgb,output logic out_de,out_hsync_n,out_vsync_n,out_good,out_colour_good,
@@ -30,7 +30,8 @@ module neural_cached_raster #(
  assign film_mode=1'b1;assign command_take=!reset;
  logic [11:0] h;logic [9:0] v;
  logic pending,have_field,active,visible,parity,weave;
- logic [31:0] pending_epoch,epoch,age,grant_epoch[0:3];
+ logic [7:0] pending_epoch,epoch,grant_epoch[0:3];
+ logic [31:0] age;
  logic [63:0] pending_field,field_id;
  logic pending_parity,pending_weave;
  logic [7:0] grant_row[0:3];logic [3:0] grant_present,grant_good;
@@ -217,15 +218,15 @@ module neural_cached_raster #(
    event_valid<=0;
    if(event_valid&&!event_ready)event_overflow<=1;
    if(command_valid)begin
-    if(command[103])begin pending<=1;pending_epoch<=command[102:71];pending_field<=command[70:7];pending_parity<=command[6];pending_weave<=command[5];end
-    else begin grant_present[command[2:1]]<=1;grant_good[command[2:1]]<=command[0];grant_epoch[command[2:1]]<=command[102:71];grant_row[command[2:1]]<=command[10:3];end
+    if(command[79])begin pending<=1;pending_epoch<=command[78:71];pending_field<=command[70:7];pending_parity<=command[6];pending_weave<=command[5];end
+    else begin grant_present[command[2:1]]<=1;grant_good[command[2:1]]<=command[0];grant_epoch[command[2:1]]<=command[78:71];grant_row[command[2:1]]<=command[10:3];end
    end
    if(h==HT-1)begin
     h<=0;v<=v==VT-1?10'd0:v+1'b1;
     if(v==VT-1)begin ybase<=-1;yphase<=0;end
     else if(v<720)begin ybase<=next_ybase;yphase<=yphase==2?2'd0:yphase+1'b1;end
    end else h<=h+1'b1;
-   if(h==0&&v==720)begin event_valid<=1;event_data<={2'b00,32'd0,8'd0,1'b0};end
+   if(h==0&&v==720)begin event_valid<=1;event_data<={2'b00,8'd0,8'd0};end
    if(h==160&&v<720&&active&&visible&&!rows_available)begin
     if(row_underflows!=32'hffffffff)row_underflows<=row_underflows+1'b1;
     video_pixel_flags[0]<=1;
@@ -240,7 +241,7 @@ module neural_cached_raster #(
      pending<=0;epoch<=pending_epoch;field_id<=pending_field;parity<=pending_parity;weave<=pending_weave;have_field<=1;
      if(!have_field||pending_field!=field_id)age<=0;
      else begin if(age<STALE_FRAMES)age<=age+1'b1;if(frames_repeated!=32'hffffffff)frames_repeated<=frames_repeated+1'b1;end
-     make_row<=0;event_valid<=1;event_data<={2'b01,pending_epoch,8'd0,1'b0};
+     make_row<=0;event_valid<=1;event_data<={2'b01,pending_epoch,8'd0};
     end
    end else case(state)
     IDLE:if(active&&make_row<480&&space&&row_match&&!event_overflow)begin
@@ -255,7 +256,7 @@ module neural_cached_raster #(
     end
     FINISH:if(hdone&&hx_pipe[3]==959)begin
      row_tag[mod5_9(make_row)]<=make_row;row_valid[mod5_9(make_row)]<=1;
-     if(make_row[0])begin event_valid<=1;event_data<={2'b10,epoch,make_row[8:1],1'b0};end
+     if(make_row[0])begin event_valid<=1;event_data<={2'b10,epoch,make_row[8:1]};end
      make_row<=make_row+1'b1;state<=IDLE;
     end
     default:state<=IDLE;

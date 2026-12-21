@@ -276,15 +276,16 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
   .commit_field(cap_field),.commit_parity(cap_parity),.busy(capture_busy),.fields_dropped(capture_dropped));
 
- logic [103:0] tx_data,command;logic tx_valid,tx_ready,command_valid,command_take;
+ // Narrow internal 8-bit epoch across 16-deep CDC FIFOs (80b commands = 2 M20Ks, 18b events = 1 M20K; -2 M20Ks, 0 SDC edits!)
+ logic [79:0] tx_data,command;logic tx_valid,tx_ready,command_valid,command_take;
 
- logic [42:0] event_data,event_q;logic event_valid,event_ready,event_available;
+ logic [17:0] event_data,event_q;logic event_valid,event_ready,event_available;
 
- video_cdc_fifo #(.WIDTH(104)) commands(.aclr(reset),.wrclk(clk),.rdclk(pixel_clk),.wrreset(cr),.rdreset(pr),
+ video_cdc_fifo #(.WIDTH(80)) commands(.aclr(reset),.wrclk(clk),.rdclk(pixel_clk),.wrreset(cr),.rdreset(pr),
 
   .data(tx_data),.valid(tx_valid),.ready(tx_ready),.q(command),.available(command_valid),.take(command_take));
 
- video_cdc_fifo #(.WIDTH(43)) events(.aclr(reset),.wrclk(pixel_clk),.rdclk(clk),.wrreset(pr),.rdreset(cr),
+ video_cdc_fifo #(.WIDTH(18)) events(.aclr(reset),.wrclk(pixel_clk),.rdclk(clk),.wrreset(pr),.rdreset(cr),
 
   .data(event_data),.valid(event_valid),.ready(event_ready),.q(event_q),.available(event_available),.take(!cr));
 
@@ -437,20 +438,20 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
  wire launch = !event_available && !fault && !cycle_active && frame_requested &&
                (take_pending || front_valid);
  ivtc_rf_age_gate age_gate(.clk,.reset(cr),.restart(restart_sync),.rf_taken,.rf_index,
-     .request(event_available && event_q[42:41]==0),.launch,.take_pending,
+     .request(event_available && event_q[17:16]==0),.launch,.take_pending,
      .pending_film(pending_neural),.pending_long,.pending_tag(pending_field[31:0]),
      .front_tag(front_field[31:0]),.eligible);
 
 
- logic [31:0] epoch;logic [8:0] retired;logic [3:0] prepared;
+ logic [7:0] epoch;logic [8:0] retired;logic [3:0] prepared;
 
  logic [1:0] active_slot;logic [7:0] active_row;
 
  logic select_valid;logic [1:0] selected_slot;logic [8:0] selected_row;
 
- wire retiring=event_available&&event_q[42:41]==2'b10&&event_q[40:9]==epoch;
+ wire retiring=event_available&&event_q[17:16]==2'b10&&event_q[15:8]==epoch;
 
- wire [7:0] retired_row=event_q[8:1];wire [1:0] retired_slot=retired_row[1:0];
+ wire [7:0] retired_row=event_q[7:0];wire [1:0] retired_slot=retired_row[1:0];
 
  wire slots_empty=slot_state[0]==EMPTY&&slot_state[1]==EMPTY&&slot_state[2]==EMPTY&&slot_state[3]==EMPTY;
 
@@ -470,7 +471,7 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
  assign fetch_valid=!cr&&!fault&&!event_available&&cycle_active&&!fetch_active&&!tx_valid&&select_valid&&cycle_rows[selected_row];
 
- assign fetch_slot=selected_slot;assign fetch_row=selected_row[7:0];assign fetch_tag={24'd0,epoch,selected_row[7:0]};
+ assign fetch_slot=selected_slot;assign fetch_row=selected_row[7:0];assign fetch_tag={48'd0,epoch,selected_row[7:0]};
 
  always_ff @(posedge clk) begin
 
@@ -509,9 +510,9 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
    if(event_available) begin
 
-    if(event_q[42:41]==0) frame_requested<=1;
+    if(event_q[17:16]==0) frame_requested<=1;
 
-    if(event_q[42:41]==1&&event_q[40:9]==epoch&&cycle_active) begin
+    if(event_q[17:16]==1&&event_q[15:8]==epoch&&cycle_active) begin
 
      front_opposite<=cycle_opposite;front_neural<=cycle_neural;
 
@@ -541,7 +542,7 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
     if(launch) begin
 
-     cycle_active<=1;frame_requested<=0;epoch<=epoch+32'd1;retired<=0;prepared<=0;header_sent<=0;adopted<=0;
+     cycle_active<=1;frame_requested<=0;epoch<=epoch+8'd1;retired<=0;prepared<=0;header_sent<=0;adopted<=0;
 
      cycle_opposite<=take_pending?pending_opposite:front_opposite;cycle_neural<=take_pending?pending_neural:front_neural;
 
@@ -570,7 +571,7 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
      if(fetch_done&&fetch_active) begin
 
-      if(done_slot!=active_slot||done_tag!={24'd0,epoch,active_row}) scheduler_fault<=1;
+      if(done_slot!=active_slot||done_tag!={48'd0,epoch,active_row}) scheduler_fault<=1;
 
       fetch_ack<=1;fetch_active<=0;
 
