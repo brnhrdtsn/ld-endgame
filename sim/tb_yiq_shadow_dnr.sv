@@ -83,8 +83,6 @@ module tb_yiq_shadow_dnr;
  int ref_q [0:MAX_ROWS-1][0:796];
  int yh_ref [0:MAX_ROWS-1][0:796];
  int y_b5_ref [0:MAX_ROWS-1][0:799];
- int p4_plat_ref [0:MAX_ROWS-1][0:799];
- int p4_spr_ref [0:MAX_ROWS-1][0:799];
  int iir_i [0:MAX_ROWS-1][0:796];
  int iir_q [0:MAX_ROWS-1][0:796];
  bit ref_lg [0:MAX_ROWS-1][0:796];
@@ -245,22 +243,33 @@ module tb_yiq_shadow_dnr;
    end
   end
 
-  // 2) Zero-Mean B5 f^2-Subband Wiener Luma + C3v2 4-px plateau precompute (nrows <= 5 -> sig2_h0_q8 = 64)
+  // 2) Zero-Mean B5 f^2-Subband Wiener Luma w/ Vertical-Coherence Detail Guard (nrows <= 5 -> sig2_h0_q8 = 64)
   for (int r = 0; r < nrows; r++) begin
    int r_top, r_bot;
    r_top = (r == 0) ? 0 : (r - 1);
    r_bot = (r == nrows - 1) ? (nrows - 1) : (r + 1);
    for (int x = 0; x < 800; x++) begin
-    int cx, c_y, y_use, v0, v1, v2, v3, hi, lo;
+    int cx, c_y, y_use;
     cx  = (x > 796) ? 796 : x;
     c_y = ref_y[r][cx];
     if (ym == 0 || !ref_lg[r][cx]) begin
      y_use = c_y;
     end else begin
-     int yh_c, b5_tot, v_loc, n2_base, diff_vn, vsh, vnorm9, inv, diff_sh, g_p, gq8, yh_cl;
+     int yh_c, wt_c, wb_c, m01, yh_v3, v3_x16, b5_tot, vloc_15, v_loc, n2_base, diff_vn, vsh, vnorm9, inv, diff_sh, g_p, gq8, yh_cl;
      bit high_snr;
      logic [18:0] vloc19;
      yh_c   = yh_ref[r][cx];
+     wt_c   = ref_lg[r_top][cx] ? yh_ref[r_top][cx] : yh_c;
+     wb_c   = ref_lg[r_bot][cx] ? yh_ref[r_bot][cx] : yh_c;
+     if (wt_c > 0 && yh_c > 0 && wb_c > 0) begin
+      m01   = (wt_c < yh_c) ? wt_c : yh_c;
+      yh_v3 = (m01  < wb_c) ? m01  : wb_c;
+     end else if (wt_c < 0 && yh_c < 0 && wb_c < 0) begin
+      m01   = (wt_c > yh_c) ? wt_c : yh_c;
+      yh_v3 = (m01  > wb_c) ? m01  : wb_c;
+     end else begin
+      yh_v3 = 0;
+     end
      b5_tot = 0;
      for (int ri = 0; ri < 3; ri++) begin
       int rr = (ri == 0) ? r_top : ((ri == 1) ? r : r_bot);
@@ -270,9 +279,13 @@ module tb_yiq_shadow_dnr;
        b5_tot += w * w;
       end
      end
-     v_loc    = (b5_tot * 17 + 128) >> 8;
+     vloc_15  = (b5_tot * 17 + 128) >> 8;
+     v3_x16   = (ym == 1)
+                ? (((yh_v3 * yh_v3) >= 32768) ? 524287 : ((yh_v3 * yh_v3) << 4))
+                : (((yh_v3 * yh_v3) >= 131072) ? 524287 : ((yh_v3 * yh_v3) << 2));
+     v_loc    = (v3_x16 > vloc_15) ? v3_x16 : vloc_15;
      vloc19   = v_loc[18:0];
-     n2_base  = (ym == 1) ? 80 : ((ym == 2) ? 128 : 288);
+     n2_base  = (ym == 1) ? 32 : ((ym == 2) ? 128 : 288);
      diff_vn  = (v_loc > n2_base) ? (v_loc - n2_base) : 0;
      high_snr = (v_loc >= (n2_base << 3));
      if      (vloc19[18]) begin vsh = 9; vnorm9 = vloc19[18:10]; end
@@ -295,81 +308,73 @@ module tb_yiq_shadow_dnr;
      y_use = iclamp(c_y + (yh_cl - yh_c), -2048, 2047);
     end
     y_b5_ref[r][x] = y_use;
-    v0 = y_b5_ref[r][iclamp(x - 3, 0, 799)];
-    v1 = y_b5_ref[r][iclamp(x - 2, 0, 799)];
-    v2 = y_b5_ref[r][iclamp(x - 1, 0, 799)];
-    v3 = y_use;
-    p4_plat_ref[r][x] = (v0 + v1 + v2 + v3 + 2) >>> 2;
-    hi = v0; if (v1 > hi) hi = v1; if (v2 > hi) hi = v2; if (v3 > hi) hi = v3;
-    lo = v0; if (v1 < lo) lo = v1; if (v2 < lo) lo = v2; if (v3 < lo) lo = v3;
-    p4_spr_ref[r][x] = iclamp(hi - lo, 0, 255);
    end
   end
  endtask
 
- function automatic int c3v2_dehalo_ref(input int r, input int x, input int dm);
-  int cx, cy, ym4, ym1, yp1, yp4;
-  int c1_pl, c1_pr, c1_sl, c1_sr, c2_pl, c2_pr, c2_sl, c2_sr;
-  int gd, sr, sl, ghere, astep_r, astep_l;
-  int ps1, ov1, ap1, aov1, ps2, ov2, ap2, aov2;
-  int str5, cap_q4, lim1, m1, c1_mag, lim2, m2, c2_mag;
-  int best_mag, best_ap, max_st, m_att;
-  bit ok1, ok2, best_neg, is_mono;
+ function automatic int dehalo_one_side_ref(
+  input int yn [0:12], input bit right_side, input int dm
+ );
+  int b1, b2, b3, bm2, p1, p2, p3, p4, p5, p6;
+  int hi3, lo3, bg, bg_max, pk_near, pk_far, peak;
+  int rim_step, bg_spread, opp_step, near_step, deficit;
+  int w_rim, w_flat, w_opp, w_near, w_depth, str5, cap_q4;
+  int rim_pos, ratio_lim, w1, w2, w3, w4, w_eff, def_c;
   if (dm == 0) return 0;
-  cx = (x > 796) ? 796 : x;
+  b1  = right_side ? yn[9]  : yn[3];
+  b2  = right_side ? yn[10] : yn[2];
+  b3  = right_side ? yn[11] : yn[1];
+  bm2 = right_side ? yn[8]  : yn[4];
+  p1  = right_side ? yn[5]  : yn[7];
+  p2  = right_side ? yn[4]  : yn[8];
+  p3  = right_side ? yn[3]  : yn[9];
+  p4  = right_side ? yn[2]  : yn[10];
+  p5  = right_side ? yn[1]  : yn[11];
+  p6  = right_side ? yn[0]  : yn[12];
+  hi3 = (b1 > b2) ? b1 : b2; if (b3 > hi3) hi3 = b3;
+  lo3 = (b1 < b2) ? b1 : b2; if (b3 < lo3) lo3 = b3;
+  bg  = b1 + b2 + b3 - hi3 - lo3;
+  bg_max = (bm2 > hi3) ? bm2 : hi3;
+  pk_near = (p1 > p2) ? p1 : p2; if (p3 > pk_near) pk_near = p3;
+  pk_far  = (p4 > p5) ? p4 : p5; if (p6 > pk_far) pk_far = p6;
+  peak = (pk_near > pk_far) ? pk_near : pk_far;
+  rim_step  = peak - bg;
+  bg_spread = hi3 - lo3;
+  opp_step  = bg_max - bg;
+  near_step = pk_near - yn[6];
+  deficit   = bg - yn[6];
+  w_rim  = iclamp((rim_step - 224) >>> 4, 0, 16);
+  w_flat = iclamp((192 - bg_spread) >>> 3, 0, 16);
+  w_opp  = iclamp((160 - opp_step) >>> 3, 0, 16);
+  w_near = iclamp((near_step - 32) >>> 3, 0, 16);
+  rim_pos = (rim_step > 0) ? rim_step : 0;
+  ratio_lim = (rim_pos * 3) >>> 3;
+  w_depth = iclamp((ratio_lim + 128 - deficit) >>> 3, 0, 16);
+  if (dm == 1) begin str5 = 9; cap_q4 = 192; end
+  else if (dm == 2) begin str5 = 13; cap_q4 = 256; end
+  else begin str5 = 15; cap_q4 = 320; end
+  w1 = (w_rim * w_flat + 8) >> 4;
+  w2 = (w_opp * w_near + 8) >> 4;
+  w3 = (w1 * w2 + 8) >> 4;
+  w4 = (w3 * w_depth + 8) >> 4;
+  w_eff = (w4 * str5 + 8) >> 4;
+  def_c = iclamp(deficit, 0, cap_q4);
+  return (def_c * w_eff + 8) >> 4;
+ endfunction
+
+ function automatic int rim_dehalo_ref(input int r, input int x, input int dm);
+  int yn [0:12];
+  int cy, lift_l, lift_r;
+  if (dm == 0) return 0;
   cy = y_b5_ref[r][x];
-  case (dm)
-   1: begin str5 = 9;  cap_q4 = 256; end
-   2: begin str5 = 13; cap_q4 = 352; end
-   default: begin str5 = 15; cap_q4 = 448; end
-  endcase
-  begin
-   int xm5, xm4, xm1, xp1, xp4, xp6, xp8;
-   xm5 = iclamp(x - 5, 0, 799); xm4 = iclamp(x - 4, 0, 799);
-   xm1 = iclamp(x - 1, 0, 799); xp1 = iclamp(x + 1, 0, 799);
-   xp4 = iclamp(x + 4, 0, 799); xp6 = iclamp(x + 6, 0, 799); xp8 = iclamp(x + 8, 0, 799);
-   ym4   = ref_lg[r][(xm4 > 796) ? 796 : xm4] ? y_b5_ref[r][xm4]    : cy;
-   ym1   = ref_lg[r][(xm1 > 796) ? 796 : xm1] ? y_b5_ref[r][xm1]    : cy;
-   yp1   = ref_lg[r][(xp1 > 796) ? 796 : xp1] ? y_b5_ref[r][xp1]    : cy;
-   yp4   = ref_lg[r][(xp4 > 796) ? 796 : xp4] ? y_b5_ref[r][xp4]    : cy;
-   c1_pl = ref_lg[r][(xm4 > 796) ? 796 : xm4] ? p4_plat_ref[r][xm4] : cy;
-   c1_sl = ref_lg[r][(xm4 > 796) ? 796 : xm4] ? p4_spr_ref[r][xm4]  : 255;
-   c1_pr = ref_lg[r][(xp8 > 796) ? 796 : xp8] ? p4_plat_ref[r][xp8] : cy;
-   c1_sr = ref_lg[r][(xp8 > 796) ? 796 : xp8] ? p4_spr_ref[r][xp8]  : 255;
-   c2_pl = ref_lg[r][(xm5 > 796) ? 796 : xm5] ? p4_plat_ref[r][xm5] : cy;
-   c2_sl = ref_lg[r][(xm5 > 796) ? 796 : xm5] ? p4_spr_ref[r][xm5]  : 255;
-   c2_pr = ref_lg[r][(xp6 > 796) ? 796 : xp6] ? p4_plat_ref[r][xp6] : cy;
-   c2_sr = ref_lg[r][(xp6 > 796) ? 796 : xp6] ? p4_spr_ref[r][xp6]  : 255;
+  for (int k = 0; k < 13; k++) begin
+   int tx = iclamp(x + k - 6, 0, 799);
+   int tcx = (tx > 796) ? 796 : tx;
+   yn[k] = ref_lg[r][tcx] ? y_b5_ref[r][tx] : cy;
   end
-  gd = yp1 - ym1; sr = yp4 - yp1; sl = ym1 - ym4;
-  ghere = iabs(gd) >> 1; astep_r = iabs(sr); astep_l = iabs(sl);
-
-  ps1 = c1_pr - c1_pl; ap1 = iabs(ps1); ov1 = cy - c1_pl; aov1 = iabs(ov1);
-  ok1 = (astep_r > 192) && ((ps1 < 0) == (sr < 0)) && (ps1 != 0) &&
-        (ap1 * 8 > astep_r * 5) && (c1_sl * 4 < ap1) && (c1_sr * 4 < ap1) &&
-        ((ps1 < 0 && ov1 > 6) || (ps1 > 0 && ov1 < -6));
-  lim1 = (ap1 * 7) >> 4;
-  m1   = (aov1 < lim1) ? aov1 : lim1;
-  c1_mag = ok1 ? ((((m1 > cap_q4) ? cap_q4 : m1) * str5 + 8) >> 4) : 0;
-
-  ps2 = c2_pr - c2_pl; ap2 = iabs(ps2); ov2 = cy - c2_pr; aov2 = iabs(ov2);
-  ok2 = (astep_l > 192) && ((ps2 < 0) == (sl < 0)) && (ps2 != 0) &&
-        (ap2 * 8 > astep_l * 5) && (c2_sl * 4 < ap2) && (c2_sr * 4 < ap2) &&
-        ((ps2 > 0 && ov2 > 6) || (ps2 < 0 && ov2 < -6));
-  lim2 = (ap2 * 7) >> 4;
-  m2   = (aov2 < lim2) ? aov2 : lim2;
-  c2_mag = ok2 ? ((((m2 > cap_q4) ? cap_q4 : m2) * str5 + 8) >> 4) : 0;
-
-  if (c2_mag > c1_mag) begin
-   best_mag = c2_mag; best_neg = !(ov2 < 0); best_ap = ap2;
-  end else begin
-   best_mag = c1_mag; best_neg = !(ov1 < 0); best_ap = ap1;
-  end
-  is_mono = (((cy - ym1) < 0) == ((yp1 - cy) < 0)) && (cy != ym1) && (yp1 != cy);
-  max_st  = (astep_r > astep_l) ? astep_r : astep_l;
-  if (best_ap > max_st) max_st = best_ap;
-  m_att   = (is_mono && (ghere * 8 > max_st * 3)) ? (best_mag >> 2) : best_mag;
-  return best_neg ? -m_att : m_att;
+  lift_l = dehalo_one_side_ref(yn, 1'b0, dm);
+  lift_r = dehalo_one_side_ref(yn, 1'b1, dm);
+  return (lift_l > lift_r) ? lift_l : lift_r;
  endfunction
 
  function automatic logic [23:0] expected_pixel_dh(
@@ -387,7 +392,7 @@ module tb_yiq_shadow_dnr;
   if (!c_lg) return 24'd0;
 
   yf  = (ym == 0 && dm == 0) ? ref_y[r][cx]
-                             : iclamp(y_b5_ref[r][x] + c3v2_dehalo_ref(r, x, dm), -2048, 2047);
+                             : iclamp(y_b5_ref[r][x] + rim_dehalo_ref(r, x, dm), -2048, 2047);
   if_ = (cm != 0) ? iir_i[r][cx] : ref_i[r][cx];
   qf  = (cm != 0) ? iir_q[r][cx] : ref_q[r][cx];
 

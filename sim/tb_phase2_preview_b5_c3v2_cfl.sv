@@ -1,8 +1,8 @@
 `timescale 1ns/1ps
 // Self-checking testbench for Phase 2 Preview Algorithms inside ntsc_yiq_dnr_preview:
-//  1) C3v2: 17-tap (x-8..x+8) Symmetric Bright+Dark Plateau-Verified De-Halo:
-//     - Crushes BOTH bright overshoot (+15 IRE) AND dark undershoot (-12 IRE) monotonically Off->Low->Med->High
-//     - Exact 0-LSB untouched on 2-px bright Crosshatch line, 2-px dark line, and 4-px Multiburst!
+//  1) 13-tap (x-6..x+6) Rim-Guided Dark-Halo Remover:
+//     - Crushes dark black halos next to BOTH wide bright walls AND narrow 3-px backlit rims (T2 Sarah arm!) monotonically Off->Low->Med->High
+//     - Exact 0-LSB untouched on bright vertical light strips (zero carved dark slits!), 2-px Crosshatch line, 2-px dark line, and 4-px Multiburst!
 //  2) B4c: Matched-LPF 13-tap CfL Chroma Super-Resolution:
 //     - Sharpens band-limited chroma transition along sharp luma edge with 0-LSB overshoot/ringing
 //     - Exact 0-LSB false color on sharp high-contrast B&W edges (R==G==B!)
@@ -180,24 +180,25 @@ module tb_phase2_preview_b5_c3v2_cfl;
 
  initial begin
   // =========================================================================
-  // TEST 1: C3v2 Symmetric Bright+Dark Plateau-Verified De-Halo
+  // TEST 1: 13-Tap Rim-Guided De-Halo (dark halo next to wide wall + narrow 3-px backlit rim)
   // =========================================================================
   for (int r = 0; r < NROWS; r++) begin
    for (int x = 0; x < 797; x++) begin
     img_i[r][x] = 0; img_q[r][x] = 0;
-    if (x < 140)                    img_y[r][x] = 480;       // 30 IRE dark plateau
+    if (x < 140)                    img_y[r][x] = 480;       // 30 IRE dark background
     else if (x == 140)              img_y[r][x] = 352;       // 22 IRE dark pre-edge shoulder
     else if (x == 141)              img_y[r][x] = 288;       // 18 IRE dark pre-edge halo trough (-12 IRE!)
     else if (x == 142)              img_y[r][x] = 768;       // 48 IRE rising edge
-    else if (x == 143)              img_y[r][x] = 1440;      // 90 IRE bright post-edge overshoot (+15 IRE, unclipped!)
-    else if (x == 144)              img_y[r][x] = 1344;      // 84 IRE bright shoulder
-    else if (x < 220)               img_y[r][x] = 1200;      // 75 IRE bright plateau
-    else if (x == 220)              img_y[r][x] = 1344;      // 84 IRE bright pre-edge shoulder
-    else if (x == 221)              img_y[r][x] = 1440;      // 90 IRE bright pre-edge overshoot (+15 IRE!)
+    else if (x < 222)               img_y[r][x] = 1200;      // 75 IRE wide bright plateau
     else if (x == 222)              img_y[r][x] = 768;       // 48 IRE falling edge
     else if (x == 223)              img_y[r][x] = 288;       // 18 IRE dark post-edge trough (-12 IRE!)
     else if (x == 224)              img_y[r][x] = 352;       // 22 IRE dark shoulder
-    else if (x < 320)               img_y[r][x] = 480;       // 30 IRE dark plateau
+    else if (x < 260)               img_y[r][x] = 480;       // 30 IRE dark background
+    // Narrow 3-px backlit rim (T2 Sarah arm profile: 35 IRE wall -> 3-px 85 IRE rim -> 18 IRE dark halo -> 30 IRE arm!)
+    else if (x >= 260 && x <= 262)  img_y[r][x] = 1360;      // 3-px bright backlit rim (85 IRE)
+    else if (x == 263)              img_y[r][x] = 288;       // 18 IRE dark halo trench on arm (-12 IRE!)
+    else if (x == 264)              img_y[r][x] = 352;       // 22 IRE halo shoulder
+    else if (x < 320)               img_y[r][x] = 480;       // 30 IRE flat dark arm
     else if (x >= 350 && x <= 351)  img_y[r][x] = 1520;      // 2-px bright Crosshatch line on 10 IRE!
     else if (x >= 320 && x < 420)   img_y[r][x] = 160;       // 10 IRE Crosshatch bg
     else if (x >= 450 && x < 550)   img_y[r][x] = (x & 2) ? 1360 : 240; // 4-px Multiburst
@@ -208,48 +209,51 @@ module tb_phase2_preview_b5_c3v2_cfl;
 
   begin
    int d1_off, d1_lo, d1_md, d1_hi;
-   int b1_off, b1_lo, b1_md, b1_hi;
-   int b2_off, b2_hi, d2_off, d2_hi;
+   int d2_off, d2_hi;
+   int rm_off, rm_lo, rm_md, rm_hi;
    run_field(64'd100, 2'd0, 2'd0, 2'd0, 2'd0, 1'b0, 1'b0, 4'd4, 1'b1, 1'b0);
    for (int x = 0; x < 800; x++) ref_off[x] = got_rgb[4][x];
-   d1_off = got_rgb[4][141][15:8]; b1_off = got_rgb[4][143][15:8];
-   b2_off = got_rgb[4][221][15:8]; d2_off = got_rgb[4][223][15:8];
+   d1_off = got_rgb[4][141][15:8]; d2_off = got_rgb[4][223][15:8];
+   rm_off = got_rgb[4][263][15:8];
 
    run_field(64'd101, 2'd0, 2'd0, 2'd1, 2'd0, 1'b0, 1'b0, 4'd4, 1'b1, 1'b0);
-   d1_lo = got_rgb[4][141][15:8]; b1_lo = got_rgb[4][143][15:8];
+   d1_lo = got_rgb[4][141][15:8]; rm_lo = got_rgb[4][263][15:8];
 
    run_field(64'd102, 2'd0, 2'd0, 2'd2, 2'd0, 1'b0, 1'b0, 4'd4, 1'b1, 1'b0);
-   d1_md = got_rgb[4][141][15:8]; b1_md = got_rgb[4][143][15:8];
+   d1_md = got_rgb[4][141][15:8]; rm_md = got_rgb[4][263][15:8];
 
    run_field(64'd103, 2'd0, 2'd0, 2'd3, 2'd0, 1'b0, 1'b0, 4'd4, 1'b1, 1'b0);
-   d1_hi = got_rgb[4][141][15:8]; b1_hi = got_rgb[4][143][15:8];
-   b2_hi = got_rgb[4][221][15:8]; d2_hi = got_rgb[4][223][15:8];
+   d1_hi = got_rgb[4][141][15:8]; d2_hi = got_rgb[4][223][15:8];
+   rm_hi = got_rgb[4][263][15:8];
 
    if (!(d1_off < d1_lo && d1_lo < d1_md && d1_md < d1_hi && (d1_hi - d1_off) >= 20)) begin
-    $display("FAIL 1A C3v2 dark pre-edge halo lift not monotonic: off=%0d lo=%0d md=%0d hi=%0d", d1_off, d1_lo, d1_md, d1_hi);
+    $display("FAIL 1A Rim-Guided dark pre-edge halo lift not monotonic: off=%0d lo=%0d md=%0d hi=%0d", d1_off, d1_lo, d1_md, d1_hi);
     errors++;
-   end else if (!(b1_off > b1_lo && b1_lo > b1_md && b1_md > b1_hi && (b1_off - b1_hi) >= 25)) begin
-    $display("FAIL 1B C3v2 bright post-edge overshoot cut not monotonic: off=%0d lo=%0d md=%0d hi=%0d", b1_off, b1_lo, b1_md, b1_hi);
+   end else if (!(rm_off < rm_lo && rm_lo < rm_md && rm_md < rm_hi && (rm_hi - rm_off) >= 20)) begin
+    $display("FAIL 1B Rim-Guided narrow 3-px backlit rim halo lift failed (T2 Sarah arm): off=%0d lo=%0d md=%0d hi=%0d", rm_off, rm_lo, rm_md, rm_hi);
     errors++;
-   end else if (!((b2_off - b2_hi) >= 25 && (d2_hi - d2_off) >= 20)) begin
-    $display("FAIL 1C C3v2 falling-edge symmetric halo crush failed: b2 %0d->%0d, d2 %0d->%0d", b2_off, b2_hi, d2_off, d2_hi);
+   end else if (!((d2_hi - d2_off) >= 20)) begin
+    $display("FAIL 1C Rim-Guided falling-edge dark halo lift failed: d2 %0d->%0d", d2_off, d2_hi);
     errors++;
    end else begin
-    $display("PASS 1A/B/C C3v2 symmetric bright+dark De-Halo: darkL %0d->%0d->%0d->%0d, brightL %0d->%0d->%0d->%0d, brightR %0d->%0d, darkR %0d->%0d",
-             d1_off, d1_lo, d1_md, d1_hi, b1_off, b1_lo, b1_md, b1_hi, b2_off, b2_hi, d2_off, d2_hi);
+    $display("PASS 1A/B/C Rim-Guided De-Halo: pre-edge %0d->%0d->%0d->%0d, 3-px backlit rim %0d->%0d->%0d->%0d, post-edge %0d->%0d",
+             d1_off, d1_lo, d1_md, d1_hi, rm_off, rm_lo, rm_md, rm_hi, d2_off, d2_hi);
    end
 
-   // Crosshatch 2-px bright line (340..362), Multiburst (470..530), 2-px dark line (590..612) MUST be 0-LSB untouched!
+   // Bright 3-px highlight strip (x=260..262), Crosshatch (340..362), Multiburst (470..530), 2-px dark line (590..612) MUST be 0-LSB untouched!
+   for (int x = 260; x <= 262; x++) if (got_rgb[4][x] !== ref_off[x]) begin
+    $display("FAIL 1G Rim-Guided De-Halo altered bright 3-px highlight strip at x=%0d: got=%06x ref=%06x", x, got_rgb[4][x], ref_off[x]); errors++; break;
+   end
    for (int x = 340; x <= 362; x++) if (got_rgb[4][x] !== ref_off[x]) begin
-    $display("FAIL 1D C3v2 touched Crosshatch at x=%0d: got=%06x ref=%06x", x, got_rgb[4][x], ref_off[x]); errors++; break;
+    $display("FAIL 1D Rim-Guided De-Halo touched Crosshatch at x=%0d: got=%06x ref=%06x", x, got_rgb[4][x], ref_off[x]); errors++; break;
    end
    for (int x = 470; x <= 530; x++) if (got_rgb[4][x] !== ref_off[x]) begin
-    $display("FAIL 1E C3v2 touched Multiburst at x=%0d: got=%06x ref=%06x", x, got_rgb[4][x], ref_off[x]); errors++; break;
+    $display("FAIL 1E Rim-Guided De-Halo touched Multiburst at x=%0d: got=%06x ref=%06x", x, got_rgb[4][x], ref_off[x]); errors++; break;
    end
    for (int x = 590; x <= 612; x++) if (got_rgb[4][x] !== ref_off[x]) begin
-    $display("FAIL 1F C3v2 touched 2-px dark line at x=%0d: got=%06x ref=%06x", x, got_rgb[4][x], ref_off[x]); errors++; break;
+    $display("FAIL 1F Rim-Guided De-Halo touched 2-px dark line at x=%0d: got=%06x ref=%06x", x, got_rgb[4][x], ref_off[x]); errors++; break;
    end
-   $display("PASS 1D/E/F C3v2 Crosshatch, Multiburst & thin dark line: exact 0-LSB untouched at High!");
+   $display("PASS 1D/E/F/G Bright 3-px strip, Crosshatch, Multiburst & thin dark line: exact 0-LSB untouched at High!");
   end
 
   // =========================================================================
@@ -342,15 +346,19 @@ module tb_phase2_preview_b5_c3v2_cfl;
     end else if (x < 640) begin
      // 4-px high-contrast Multiburst (50 +/- 30 IRE)
      img_y[r][x] = (x & 2) ? 1280 : 320;
+    end else if (x == 700 || x == 704 || x == 708) begin
+     // Fine 1-px vertically coherent hair strands (+3.5 IRE on 35 IRE midtone) -> MUST be preserved!
+     img_y[r][x] = 560 + 56;
     end else begin
-     // Dark noisy flat wall (Y = 15 IRE + milder HF noise)
-     img_y[r][x] = 240 + (n_bp);
+     // Midtone flat wall (35 IRE)
+     img_y[r][x] = 560;
     end
    end
   end
 
   begin
    real hf_off, hf_s0, hf_s7, lo_off, lo_b5, mb_off, mb_b5;
+   int hair_off, hair_low, hair_med;
    logic [7:0] sig_meas;
    // Field 1: warm up back-porch tracker (needs 1 field to lock sig_h0_q6!) + capture baseline Off
    run_field(64'd300, 2'd0, 2'd0, 2'd0, 2'd0, 1'b0, 1'b0, 4'd4, 1'b1, 1'b0);
@@ -358,16 +366,22 @@ module tb_phase2_preview_b5_c3v2_cfl;
    hf_off = measure_hf_rms(2, 5, 50, 220);
    lo_off = measure_swing(4, 260, 420);
    mb_off = measure_swing(4, 460, 620);
+   hair_off = int'(got_rgb[4][704][15:8]) - int'(got_rgb[4][702][15:8]);
 
-   // Field 2 (no reset so locked b5_sig_h0 persists!): B5 Wiener Med with slope=0
-   run_field(64'd301, 2'd2, 2'd0, 2'd0, 2'd0, 1'b0, 1'b1, 4'd0, 1'b0, 1'b0);
+   // Field 2 (no reset): default Low Y (y_mode=1, smin3 x16) -> fine 1-px vertical hair strand MUST stay >=90% crisp!
+   run_field(64'd301, 2'd1, 2'd0, 2'd0, 2'd0, 1'b0, 1'b1, 4'd7, 1'b0, 1'b0);
+   hair_low = int'(got_rgb[4][704][15:8]) - int'(got_rgb[4][702][15:8]);
+
+   // Field 3 (no reset so locked b5_sig_h0 persists!): B5 Wiener Med with slope=0
+   run_field(64'd302, 2'd2, 2'd0, 2'd0, 2'd0, 1'b0, 1'b1, 4'd0, 1'b0, 1'b0);
    hf_s0 = measure_hf_rms(2, 5, 50, 220);
 
-   // Field 3 (no reset): B5 Wiener Med with slope=7 (strong bright-luma heteroscedastic scaling!)
-   run_field(64'd302, 2'd2, 2'd0, 2'd0, 2'd0, 1'b0, 1'b1, 4'd7, 1'b0, 1'b0);
+   // Field 4 (no reset): B5 Wiener Med with slope=7 (strong bright-luma heteroscedastic scaling!)
+   run_field(64'd303, 2'd2, 2'd0, 2'd0, 2'd0, 1'b0, 1'b1, 4'd7, 1'b0, 1'b0);
    hf_s7 = measure_hf_rms(2, 5, 50, 220);
    lo_b5 = measure_swing(4, 260, 420);
    mb_b5 = measure_swing(4, 460, 620);
+   hair_med = int'(got_rgb[4][704][15:8]) - int'(got_rgb[4][702][15:8]);
 
    if (sig_meas < 8'd45 || sig_meas > 8'd180) begin
     $display("FAIL 3A B5 back-porch noise tracker out of range: b5_sig_h0=%0d Q6 (%.2f IRE)", sig_meas, real'(sig_meas)/64.0);
@@ -378,9 +392,12 @@ module tb_phase2_preview_b5_c3v2_cfl;
    end else if (lo_b5 < lo_off * 0.96 || mb_b5 < mb_off * 0.96) begin
     $display("FAIL 3C B5 attenuated low-band or Multiburst: lo %.1f->%.1f, mb %.1f->%.1f", lo_off, lo_b5, mb_off, mb_b5);
     errors++;
+   end else if (hair_low * 10 < hair_off * 9 || hair_med * 10 < hair_off * 7) begin
+    $display("FAIL 3D B5 softened vertically coherent 1-px hair strand: off=%0d low=%0d med=%0d", hair_off, hair_low, hair_med);
+    errors++;
    end else begin
-    $display("PASS 3 B5 f^2-Wiener: auto sig_h0=%.2f IRE, bright HF RMS %.2f->%.2f (s=0)->%.2f (s=7, -%.0f%%), lo-band %.0f->%.0f, MB %.0f->%.0f!",
-             real'(sig_meas)/64.0, hf_off, hf_s0, hf_s7, (1.0 - hf_s7/hf_off)*100.0, lo_off, lo_b5, mb_off, mb_b5);
+    $display("PASS 3 B5 f^2-Wiener+smin3: auto sig_h0=%.2f IRE, bright HF RMS %.2f->%.2f (s=0)->%.2f (s=7, -%.0f%%), hair %0d->%0d(Low)/%0d(Med), lo %.0f->%.0f, MB %.0f->%.0f!",
+             real'(sig_meas)/64.0, hf_off, hf_s0, hf_s7, (1.0 - hf_s7/hf_off)*100.0, hair_off, hair_low, hair_med, lo_off, lo_b5, mb_off, mb_b5);
    end
   end
 
