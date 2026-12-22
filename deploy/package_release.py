@@ -76,6 +76,7 @@ UI_HPS_PY = (
     "audio_web.py",
     "ethadc_control.py",
     "osd_renderer.py",
+    "rf_eq_solver.py",
     "rf_extent.py",
     "rf_snapshot.py",
     "rf_source_owner.py",

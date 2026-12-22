@@ -12,12 +12,14 @@ Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-
 
 ```text
 40 MSPS RF (Domesday Duplicator ADC or Ethernet RF Stream)
-  ├─► 65-tap Analytic Hilbert BPF ─► Conjugate-Phase FM Demod ─► 1-fsc RF Dropout Bridge
-  │     ─► 30-DSP Post-FM IIR ─► Predicted-Pilot WLS 32-tap Group-Delay TBC
-  │     ─► 240 MHz 12-Slot Full 3D Comb (5-field history + temporal DOC + Y/C-NR)
-  │     ─► 240 MHz YIQ DNR / De-Halo / CTI / Bayer Dither
-  │     ─► 2:3 IVTC Weave + Per-Row 60i / 3-Field BWDIF v7 Fallback
-  │     ─► Direct720 Q12 Lanczos-2 + Anti-Ringing ─► Unified HDMI OSD ─► 720p59.94 HDMI (ADV7513)
+  ├─► 17-tap Blind Burst RF Auto-EQ ─► 65-tap Analytic Hilbert BPF ─► Conjugate-Phase FM Demod
+  │     ─► RF Audio Sideband Canceller (A5a2) ─► ML-EWCD Adaptive 1-fsc Dropout Bridge
+  │     ─► 30-DSP 5.4 MHz Wideband Post-FM IIR ─► Predicted-Pilot WLS 32-tap Group-Delay TBC
+  │     ─► 240 MHz 12-Slot Full 3D Comb (5-field history + 2:3 dup-twin aware + temporal DOC + Y/C-NR)
+  │     ─► B4a Sub-Pixel Y/C Auto-Align ─► B4b Wide-I / Narrow-Q Chroma LPF
+  │     ─► 240 MHz B5 Blanking-Calibrated f²-Wiener DNR (smin3 detail guard) + 13-tap Rim-Guided De-Halo + B4c CfL Chroma-SR
+  │     ─► 10-bit YCbCr 4:4:4 DDR Framebuffer ─► 2:3 IVTC Weave + Per-Row 60i / 3-Field BWDIF v7 Fallback
+  │     ─► Direct720 Q12 Lanczos-2 + Anti-Ringing + Bayer Dither ─► Unified HDMI OSD ─► 720p59.94 HDMI (ADV7513)
   │
   ├─► Analog FM Stereo / EFM Digital PCM / AC-3 RF (2.0/5.1) / DTS-LD (2.0/5.1)
   │     ─► HPS ARM64 Linux (6.12.11) ─► Clock-Matched HDMI I2S (44.1 / 48 kHz muxed MCLK)
@@ -30,11 +32,12 @@ Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-
 
 ## Key Features
 
-- **Real-time 3D Comb & Group-Delay TBC:** Closed-loop predicted-pilot TBC with WLS 32-tap fractional-delay ROM (`fpga/data/coefficients.bin`, live crosshatch straightness `0.0044 px` RMS), causal 1-fsc RF dropout repair, and full 240 MHz time-folded 3D comb with chroma-guarded VLP, phasor + 1-sided serif rescue, and 5-field Y/C-NR.
-- **Broadcast-Grade Deinterlacing & Scaling:** 2:3 film IVTC weave with per-row 60i detection, 3-field BWDIF v7 fallback (live mode + fallback counter on web UI & OSD), and Direct720 Q12 Lanczos-2 + anti-ringing scaling to 720p59.94.
+- **RF Front-End & Real-time 3D Comb / TBC (`v1.1.0`):** Blind color-burst 17-tap RF dispersion Auto-EQ (`A1`, canceling per-disc differential phase), 5.4 MHz wideband post-FM IIR (`D1`), RF audio sideband canceller (`A5a2`), ML-EWCD adaptive RF dropout bridge (`A3/F1`), closed-loop predicted-pilot TBC with WLS 32-tap fractional-delay ROM (`fpga/data/coefficients.bin`, live crosshatch straightness `0.0044 px` RMS), and full 240 MHz 12-slot 3D comb with 2:3 cadence duplicate-field awareness (`B1`), chroma-guarded VLP, phasor + 1-sided serif rescue, and 5-field Y/C-NR.
+- **Chroma & Cleanup Engine (`v1.1.0`):** Sub-pixel Y/C delay auto-aligner (`B4a`), asymmetric Wide-I / Narrow-Q chroma demodulation (`B4b`), 13-tap matched-LPF Chroma-from-Luma super-resolution (`B4c`), blanking-calibrated heteroscedastic f²-subband Wiener DNR with 3-line `smin3` vertical-coherence detail guard (`B5`), and strictly additive 13-tap rim-guided dark-halo removal.
+- **10-bit Broadcast Deinterlacing & Scaling (`v1.1.0`):** Full 10-bit YCbCr 4:4:4 DDR framebuffer + scaler path (`C4`), 2:3 film IVTC weave with per-row 60i detection, 3-field BWDIF v7 fallback (live mode + fallback counter on web UI & OSD), and Direct720 Q12 Lanczos-2 + anti-ringing scaling with Bayer dither to 720p59.94.
 - **Full LaserDisc Audio Suite:** Glitch-free 44.1 kHz / 48 kHz muxed MCLK supporting analog FM stereo (with Philips VBI-driven CX noise reduction), EFM digital PCM stereo, AC-3 RF (2.0 LPCM or 5.1 IEC 61937 bitstream @ 48 kHz), and DTS-LD (2.0 LPCM or 5.1 bitstream).
 - **Standalone Appliance UX:** Cold-boots directly from onboard QSPI flash + microSD (`SW5`: `OFF / ON / ON`) with no PC attached. Unified HDMI text OSD (`fpga/rtl/video_text_osd.sv`) displays top-right **`ld-endgame`** + amber **`Booting...`** during startup, transitioning automatically to the live cyan **`<ip>:8080`** web address once ready, plus a web-toggleable live status overlay (CAV frame / CLV timecode, chapter, side, CX, IVTC/BWDIF mode & fallbacks, audio track, DNR/CTI).
-- **Browser Control Dashboard (`hps/audio_web.py`):** Audio source preference, resampler quality, AC-3/DTS output mode, CX expander, Y/C DNR, de-halo, CTI, RF MTF, 0 IRE setup, live Philips VBI readout, IVTC/BWDIF fallback counter + reset, HDMI OSD toggle, and ETHADC UDP streaming.
+- **Browser Control Dashboard (`hps/audio_web.py`):** Audio source preference, resampler quality, AC-3/DTS output mode, CX expander, RF Auto-EQ, 5.4 MHz wideband FM, Phase 2 controls (RF-SIC, Y/C align, Wide-I/Narrow-Q, CfL, B5 Wiener + live blanking noise floor readout), Y/C DNR, de-halo, CTI, RF MTF, 0 IRE setup, live Philips VBI readout, IVTC/BWDIF fallback counter + reset, HDMI OSD toggle, and ETHADC UDP streaming.
 
 ### Mobile Web Dashboard (`http://<device-ip>:8080`)
 
@@ -95,19 +98,19 @@ https://github.com/user-attachments/assets/68a0417c-e8cb-4f61-bffb-548222989d4e
 
 ---
 
-## Verified FPGA Fit & Signoff (2026-12-16)
+## Verified FPGA Fit & Signoff (`v1.1.0`, 2026-12-22)
 
-Canonical project: [`fpga/audio_video_board.qpf`](fpga/audio_video_board.qpf) (Quartus Prime Pro **26.1.1**, 100% relative paths, zero redistributed Intel/Altera generated RTL — see [`fpga/README.md`](fpga/README.md)).
+Canonical project: [`fpga/audio_video_board.qpf`](fpga/audio_video_board.qpf) (Quartus Prime Pro **26.1.1**, `SEED 13`, 100% relative paths, zero redistributed Intel/Altera generated RTL — see [`fpga/README.md`](fpga/README.md)).
 
 | Metric | Measured | Device Limit | Status |
 |---|---|---|---|
-| ALMs | 43,910 | 46,800 (94%, 2,890 free) | PASS |
-| LABs | 4,634 | 4,680 | PASS |
-| M20K RAM blocks | 335 | 358 (94%, 23 free) | PASS |
-| Physical DSP Blocks Needed | 121 | 188 (64%, 67 free) | PASS |
+| ALMs | 42,836 | 46,800 (92%, 3,964 free) | PASS |
+| LABs | 4,642 (`38` MLABs) | 4,680 (99%, 38 free) | PASS |
+| M20K RAM blocks | 314 | 358 (88%, 44 free) | PASS |
+| Physical DSP Blocks Needed | 153 | 188 (81%, 35 free) | PASS |
 | IOPLLs | 7 | 11 (5/5 HVIO) | PASS |
-| Worst setup slack (`240 / 80 / 155 / 74.17 / 100 MHz`) | `+0.023 / +0.323 / +1.071 / +2.148 / +2.194 ns` | `≥ 0.000 ns` (`0.000 ns` TNS) | PASS |
-| Post-fit timing & CDC signoff (`signoff.tcl`) | `0` STA violations, `0` unconstrained paths, `0` async CDC High DRC | PASS | PASS |
+| Worst setup slack (`240 / 80 / 155 / 74.17 / 100 MHz`) | `+0.156 / +0.469 / +1.248 / +3.801 / +1.934 ns` | `≥ 0.000 ns` (`0.000 ns` TNS) | PASS |
+| Post-fit timing & CDC signoff (`signoff.tcl`) | `0` STA violations, `0` unconstrained paths, `0` `Warning (16788)` | PASS | PASS |
 | Standalone QSPI cold boot (`MSEL=001` AS Fast) | `0xC0000089`, `fpga0=operating`, 4/4 services active | Zero errors | VERIFIED |
 
 ---
@@ -156,7 +159,7 @@ python -m host.tcp_recording --bind 127.0.0.1 --port 9900 --output-dir ./capture
 ## Quick Start & Regression Tests
 
 ### 1. Production RTL Simulation + HPS/Host Python Tests (Windows + Questa FSE)
-Runs all **35 self-checking Questa testbenches** against `fpga/rtl/` plus **162 Windows Python unit tests**:
+Runs all **50 self-checking Questa testbenches** against `fpga/rtl/` plus **168 Windows Python unit tests**:
 ```powershell
 ./scripts/run_sim.ps1 -ProductionOnly
 ```
