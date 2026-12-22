@@ -74,27 +74,27 @@ All **`ld-endgame`** frames and videos below are live 720p59.94 HDMI captures fr
 
 ### Synchronized Video Comparisons (`59.94p`)
 
-Frame-synced and spatially aligned clips comparing live **`ld-endgame` v1.0.2** (DE25-Nano FPGA via **Hama USB3 HDMI stick**, shipping defaults `Y=Low, C=Med, De-Halo=High, CTI=Med`), **`ld-decode`** (`ntsc3d` + dropout correction, deinterlaced via `bwdif` for 60i / `fieldmatch + bwdif` for 24p film), **`museld`** (`NTSC RF · NR Low`), and — where captured simultaneously — the **LaserDisc player's composite output** (**Osprey-260e**, shown in a 2×2 4-way grid), all from the same 40 MSPS RF captures with synced stereo audio.
+Frame-synced and spatially aligned clips comparing live **`ld-endgame` v1.1.0** (DE25-Nano FPGA via **Hama USB3 HDMI stick**, shipping defaults `Y=Low, C=Med, De-Halo=High, CTI=Med`, Phase 1 `RF Auto-EQ` + `5.4 MHz FM` + Phase 2 enabled), **`ld-decode`** (`ntsc3d` + dropout correction, deinterlaced via `bwdif` for 60i / `fieldmatch + bwdif` for 24p film), **`museld`** (`NTSC RF · NR Low`), and — where captured simultaneously — the **LaserDisc player's composite output** (**Osprey-260e**, shown in a 2×2 4-way grid), all from the same 40 MSPS RF captures with synced stereo audio.
 
 #### Light Years Ahead — Crimson & Gold Silk Kimono (`60i` · 3-Way)
 *Intricate gold embroidery, diagonal woven texture, and deep crimson saturation — 3D comb separation and 60i motion (archival `.ldf` RF capture; no composite).*
 
-https://github.com/user-attachments/assets/583f5794-3e09-4db3-932f-12f63cc89fc0
+https://github.com/user-attachments/assets/69457ecd-c076-4909-ac25-57c0f64ee170
 
 #### The Endless Summer II — Sunset Opening & Title (`24p IVTC` · 2×2 4-Way w/ Composite)
 *Blazing red sunset and serif title cards over breaking waves — 2:3 film weave, clean gradients, and zero title checkerboard (`ld-endgame` | `ld-decode` / `museld` | `LD Player Composite`).*
 
-https://github.com/user-attachments/assets/612b6546-6b34-4c28-b524-c2655f6eec93
+https://github.com/user-attachments/assets/7de1df92-6181-4478-b673-2a33310d31d9
 
 #### The Endless Summer II — Pipeline Surfing & Barrel Ride (`24p IVTC` · 2×2 4-Way w/ Composite)
 *Sunlit stand-up surfing down towering Pipeline wave faces and deep foaming barrel carving (`ld-endgame` | `ld-decode` / `museld` | `LD Player Composite`).*
 
-https://github.com/user-attachments/assets/0d42a0a9-2225-47de-9cd3-5cc31fdc6cf8
+https://github.com/user-attachments/assets/994cc4ac-8f2a-4ba2-911a-84f776f5491b
 
 #### Terminator 2 — Dyson Study & Laser Sight (`24p IVTC` · 3-Way)
 *Signature blue night lighting, CRT monitor glow, red laser sight, and high-contrast edges with De-Halo High (RF-only capture; no composite).*
 
-https://github.com/user-attachments/assets/68a0417c-e8cb-4f61-bffb-548222989d4e
+https://github.com/user-attachments/assets/86f39d87-70ea-44ce-b122-7c756ee33b0d
 
 ---
 
