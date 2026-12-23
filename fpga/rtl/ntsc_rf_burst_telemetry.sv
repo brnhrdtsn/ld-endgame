@@ -329,18 +329,28 @@ module ntsc_rf_burst_telemetry #(
       st <= F_IDLE;
      end else begin
       case (bstep)
-       4'd2: begin acc_p_0  <= last_batch ? 24'd0 : ua_r; if (last_batch) snap_p_0  <= ua_r; end
-       4'd3: begin acc_p_p1 <= last_batch ? 24'd0 : ua_r; if (last_batch) snap_p_p1 <= ua_r; end
-       4'd4: begin acc_p_m1 <= last_batch ? 24'd0 : ua_r; if (last_batch) snap_p_m1 <= ua_r; end
-       4'd9: begin acc_b_re <= last_batch ? 24'sd0 : sa_r; if (last_batch) snap_b_re <= sa_r; end
+       4'd2: acc_p_0  <= ua_r;
+       4'd3: acc_p_p1 <= ua_r;
+       4'd4: acc_p_m1 <= ua_r;
+       4'd9: acc_b_re <= sa_r;
        4'd10: begin
-        acc_b_im <= last_batch ? 24'sd0 : sa_r;
         if (last_batch) begin
+         // Atomic 1-cycle snapshot of all 5 words + snap_seq (0 extra staging FFs!)
+         snap_p_0  <= acc_p_0;
+         snap_p_p1 <= acc_p_p1;
+         snap_p_m1 <= acc_p_m1;
+         snap_b_re <= acc_b_re;
          snap_b_im <= sa_r;
          snap_seq  <= snap_seq + 16'd1;
+         acc_p_0   <= 24'd0;
+         acc_p_p1  <= 24'd0;
+         acc_p_m1  <= 24'd0;
+         acc_b_re  <= 24'sd0;
+         acc_b_im  <= 24'sd0;
          acc_cnt   <= 9'd0;
         end else begin
-         acc_cnt <= acc_cnt + 9'd1;
+         acc_b_im <= sa_r;
+         acc_cnt  <= acc_cnt + 9'd1;
         end
        end
        default: ;

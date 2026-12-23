@@ -129,7 +129,7 @@ module yiq_dnr_csr(
 
  // Phase 1 A1/D1 bus_clk -> core_clk CDC (100% ipm_cdc_1clk_sync -> 0 High DRC!)
  logic        rfeq_en_bus, fm_wb_bus;
- logic        rfeq_commit_tog_bus, rfeq_tap_tog_bus, rfeq_tap_pend_bus;
+ logic        rfeq_commit_tog_bus, rfeq_commit_pend_bus, rfeq_tap_tog_bus, rfeq_tap_pend_bus;
  logic [19:0] rfeq_tap_word_bus; // {idx[2:0], imag, data[15:0]}
 
  wire        rfeq_en_sync, fm_wb_sync, commit_tog_core, tap_tog_core;
@@ -169,7 +169,9 @@ module yiq_dnr_csr(
     tap_seen_core  <= tap_tog_core;
     tap_delay_core <= 2'd2; // 2-cycle extra settle lead before latching tap_word_core
    end
-   if (commit_tog_core != commit_seen_core) begin
+   // Wait for any in-flight tap write to settle and commit to ntsc_rf_eq7 before pulsing commit
+   if ((commit_tog_core != commit_seen_core) && (tap_delay_core == 2'd0) &&
+       (tap_tog_core == tap_seen_core) && !tap_wr_pulse_core) begin
     commit_seen_core      <= commit_tog_core;
     tap_commit_pulse_core <= 1'b1;
    end
@@ -192,15 +194,20 @@ module yiq_dnr_csr(
    p2_req_bus          <= {4'd4, 5'd0};
    rfeq_en_bus         <= 1'b0;
    fm_wb_bus           <= 1'b0;
-   rfeq_commit_tog_bus <= 1'b0;
-   rfeq_tap_tog_bus    <= 1'b0;
-   rfeq_tap_pend_bus   <= 1'b0;
-   rfeq_tap_word_bus   <= 20'd0;
+   rfeq_commit_tog_bus  <= 1'b0;
+   rfeq_commit_pend_bus <= 1'b0;
+   rfeq_tap_tog_bus     <= 1'b0;
+   rfeq_tap_pend_bus    <= 1'b0;
+   rfeq_tap_word_bus    <= 20'd0;
   end else begin
    if (rfeq_tap_pend_bus) begin
     // Launch tap toggle 1 bus cycle after tap_word_bus settles
     rfeq_tap_tog_bus  <= ~rfeq_tap_tog_bus;
     rfeq_tap_pend_bus <= 1'b0;
+   end else if (rfeq_commit_pend_bus) begin
+    // Launch commit toggle strictly after any pending tap toggle
+    rfeq_commit_tog_bus  <= ~rfeq_commit_tog_bus;
+    rfeq_commit_pend_bus <= 1'b0;
    end
    if (valid_write)     req_bus[7:0] <= {writedata[14], writedata[12], writedata[9:8], writedata[3:0]};
    if (valid_cti_write) req_bus[9:8] <= writedata[1:0];
@@ -208,7 +215,7 @@ module yiq_dnr_csr(
    if (valid_rfeq_ctrl) begin
     rfeq_en_bus <= writedata[0];
     fm_wb_bus   <= writedata[1];
-    if (writedata[2]) rfeq_commit_tog_bus <= ~rfeq_commit_tog_bus;
+    if (writedata[2]) rfeq_commit_pend_bus <= 1'b1;
    end
    if (valid_rfeq_tap) begin
     rfeq_tap_word_bus <= writedata[19:0];

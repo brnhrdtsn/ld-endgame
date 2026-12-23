@@ -616,7 +616,8 @@ function showCti(state){
   if(!state){updatePresetHighlight();return;}
   sel.value=String(state.requested);
   if(lastPhase2&&lastPhase2.cfl){
-    el('cti-status').textContent='CfL active (overrides CTI strength)';
+    const cflLbl=['Max (independent)','Low','Medium','High'][state.requested]||'Active';
+    el('cti-status').textContent=state.requested!==state.applied?'Switching at the next field boundary…':'CfL '+cflLbl;
   }else{
     el('cti-status').textContent=state.requested!==state.applied?'Switching at the next field boundary…':state.applied!==0?'Active':'Off';
   }

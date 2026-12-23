@@ -1088,10 +1088,16 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
  wire [18:0] b5_sh_out = ((s4_step == 4'd2) ? b5_vloc_r : b5_diff_vn_r) >> b5_vsh_r;
 
  // DSP-mapped CfL gain scaler (unconditional AX/AY -> OUT hard DSP!)
+ // cfl_en=1 uses cti_mode Low(8/6)/Med(11/8)/High(14/10) (and Max 14/10 when cti=0 standalone);
+ // cfl_en=0 uses gentler legacy CTI Low(6/4)/Med(8/6)/High(10/7) so both controls have distinct effect.
  wire        cfl_gp_is_q = (cfl_st == 4'd10);
- wire [3:0]  cfl_base_g  = (f_cfl_en || f_cti_mode == 2'd3) ? (cfl_gp_is_q ? 4'd10 : 4'd14)
-                         : (f_cti_mode == 2'd2)             ? (cfl_gp_is_q ? 4'd8  : 4'd11)
-                                                            : (cfl_gp_is_q ? 4'd6  : 4'd8);
+ wire [3:0]  cfl_base_g  = f_cfl_en
+                         ? ((f_cti_mode == 2'd1) ? (cfl_gp_is_q ? 4'd6  : 4'd8)
+                          : (f_cti_mode == 2'd2) ? (cfl_gp_is_q ? 4'd8  : 4'd11)
+                                                 : (cfl_gp_is_q ? 4'd10 : 4'd14))
+                         : ((f_cti_mode == 2'd3) ? (cfl_gp_is_q ? 4'd7  : 4'd10)
+                          : (f_cti_mode == 2'd2) ? (cfl_gp_is_q ? 4'd6  : 4'd8)
+                                                 : (cfl_gp_is_q ? 4'd4  : 4'd6));
  logic [5:0] cfl_g6;
  always_comb begin
   case (cfl_conf_r)

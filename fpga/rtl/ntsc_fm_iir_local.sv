@@ -89,6 +89,7 @@ module ntsc_fm_iir_local(
     default:begin end
    endcase
    if(fstart_fire)begin fa<=1;state[fs]<=FILL;bank_wb[fs]<=wideband;wideband_applied<=wideband;fi<=0;end
+   else if(!fa&&!ra&&!oa)wideband_applied<=wideband;
    if(fv&&fready)fv<=0;
    if(ffetch)begin fv<=1;fi<=fi+1'b1;end
    if(fdv)begin
