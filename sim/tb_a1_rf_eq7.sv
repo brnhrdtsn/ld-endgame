@@ -148,6 +148,7 @@ module tb_a1_rf_eq7;
 
  logic [63:0] cur_idx;
  real meas_rho, meas_dphi;
+ int torn_snap_errs = 0;
 
  initial begin
   // -------------------------------------------------------------------------
@@ -232,8 +233,29 @@ module tb_a1_rf_eq7;
   $display("PASS [3/3] Post-EQ dispersion collapsed -45.00 deg -> %0.2f deg!", meas_dphi);
   if (meas_dphi > 3.0 || meas_dphi < -3.0)
    $fatal(1, "FAIL T3 post-EQ residual dPhi=%.2f deg (>3.0 deg)", meas_dphi);
+  if (torn_snap_errs != 0)
+   $fatal(1, "FAIL T3 non-atomic burst telemetry snapshot (%0d torn updates)", torn_snap_errs);
 
-  $display("PASS ALL A1 RF EQ7 + BURST TELEMETRY CHECKS");
+  $display("PASS ALL A1 RF EQ7 + BURST TELEMETRY CHECKS (0 torn snapshots)");
   $finish;
+ end
+
+ // Atomic 1-cycle snapshot monitor: all 5 telemetry outputs may change ONLY when snap_seq increments!
+ logic [15:0] prev_seq = 16'd0;
+ logic [23:0] prev_p0 = 24'd0, prev_pp1 = 24'd0, prev_pm1 = 24'd0;
+ logic signed [23:0] prev_bre = 24'sd0, prev_bim = 24'sd0;
+ always @(posedge clk) begin
+  if (reset) begin
+   prev_seq <= 16'd0; prev_p0 <= 24'd0; prev_pp1 <= 24'd0; prev_pm1 <= 24'd0;
+   prev_bre <= 24'sd0; prev_bim <= 24'sd0;
+  end else begin
+   if (snap_seq === prev_seq &&
+       (snap_p_0 !== prev_p0 || snap_p_p1 !== prev_pp1 || snap_p_m1 !== prev_pm1 ||
+        snap_b_re !== prev_bre || snap_b_im !== prev_bim)) begin
+    torn_snap_errs++;
+   end
+   prev_seq <= snap_seq; prev_p0 <= snap_p_0; prev_pp1 <= snap_p_p1; prev_pm1 <= snap_p_m1;
+   prev_bre <= snap_b_re; prev_bim <= snap_b_im;
+  end
  end
 endmodule

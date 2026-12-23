@@ -46,12 +46,15 @@ module tb_a5a2_rf_audio_sic;
     real err_sq_in = 0.0, err_sq_out = 0.0;
     int  meas_cnt  = 0;
     int  bypass_mismatches = 0;
+    int  peak_wrap_errs    = 0;
+    int  porch_bleed_errs  = 0;
 
     task automatic run_stream(
         input int n_lines,
         input bit enable_sic,
         input bit inject_im,
         input bit inject_active_tone,
+        input bit inject_peak_white,
         output real rms_in_ire,
         output real rms_out_ire
     );
@@ -59,7 +62,7 @@ module tb_a5a2_rf_audio_sic;
         real ph_l, ph_r, f_l_inst, f_r_inst;
         real rf_f, aud_l, aud_r, base_ire, im_ire, tone_ire, v_ire;
         int rf_code, v_q12, p_q12;
-        int v_idx, out_k;
+        int v_idx, out_k, s0_lpos;
 
         reset = 1'b1; rfsic_en = enable_sic;
         rf_valid = 1'b0; vid_valid = 1'b0;
@@ -70,6 +73,8 @@ module tb_a5a2_rf_audio_sic;
         ph_l = 0.3; ph_r = 1.1;
         err_sq_in = 0.0; err_sq_out = 0.0; meas_cnt = 0;
         bypass_mismatches = 0;
+        peak_wrap_errs = 0;
+        porch_bleed_errs = 0;
         total_s = n_lines * LINE + 300;
 
         for (n = 0; n < total_s; n++) begin
@@ -89,15 +94,15 @@ module tb_a5a2_rf_audio_sic;
             if (rf_code < 0) rf_code = 0;
             if (rf_code > 1023) rf_code = 1023;
 
-            // Synthetic NTSC baseband video (HSYNC 0..187 = -40 IRE, burst 212..312, porch 313..376 = 0 IRE, active 380..2480 = +80 IRE)
+            // Synthetic NTSC baseband video (HSYNC 0..187 = -40 IRE, burst 212..312, porch 313..375 = 0 IRE, active 376..2479 = +80 IRE)
             if (lpos < 188) begin
                 base_ire = -40.0;
             end else if (lpos >= 212 && lpos < 312) begin
                 base_ire = 20.0 * $sin(2.0 * PI * 3_579_545.45 * real'(n) / FS);
-            end else if (lpos < 380) begin
+            end else if (lpos < 376) begin
                 base_ire = 0.0;
             end else if (lpos < 2480) begin
-                base_ire = 80.0;
+                base_ire = (inject_peak_white && lpos >= 420 && lpos < 480) ? 300.0 : 80.0;
             end else begin
                 base_ire = 0.0;
             end
@@ -141,6 +146,11 @@ module tb_a5a2_rf_audio_sic;
                 vid_valid = 1'b0;
             end
             @(posedge clk); #1;
+            if (dut.s0_v) begin
+                s0_lpos = int'(dut.s0_index) % LINE;
+                if (s0_lpos >= 376 && s0_lpos < 2480 && dut.s0_mask == 2'd2) porch_bleed_errs++;
+                if (inject_peak_white && s0_lpos >= 450 && s0_lpos < 475 && dut.s0_yl_q8 < 12'sd1000) peak_wrap_errs++;
+            end
             if (out_valid) begin
                 out_k = int'(out_index);
                 if (!enable_sic && out_sample !== vid_q[out_k & 255]) bypass_mismatches++;
@@ -158,6 +168,11 @@ module tb_a5a2_rf_audio_sic;
             @(negedge clk);
             rf_valid = 1'b0; vid_valid = 1'b0;
             @(posedge clk); #1;
+            if (dut.s0_v) begin
+                s0_lpos = int'(dut.s0_index) % LINE;
+                if (s0_lpos >= 376 && s0_lpos < 2480 && dut.s0_mask == 2'd2) porch_bleed_errs++;
+                if (inject_peak_white && s0_lpos >= 450 && s0_lpos < 475 && dut.s0_yl_q8 < 12'sd1000) peak_wrap_errs++;
+            end
             if (out_valid) begin
                 out_k = int'(out_index);
                 if (!enable_sic && out_sample !== vid_q[out_k & 255]) bypass_mismatches++;
@@ -179,7 +194,7 @@ module tb_a5a2_rf_audio_sic;
     int errors = 0;
     initial begin
         // 1. Bypass test
-        run_stream(12, 1'b0, 1'b1, 1'b0, r_in, r_out);
+        run_stream(12, 1'b0, 1'b1, 1'b0, 1'b0, r_in, r_out);
         if (bypass_mismatches != 0) begin
             $display("FAIL bypass mismatches=%0d", bypass_mismatches);
             errors++;
@@ -188,25 +203,34 @@ module tb_a5a2_rf_audio_sic;
         end
 
         // 2. Luma-adaptive FM audio-IM cancellation (110 lines -> converges in ~60 lines!)
-        run_stream(110, 1'b1, 1'b1, 1'b0, r_in, r_out);
+        run_stream(110, 1'b1, 1'b1, 1'b0, 1'b0, r_in, r_out);
         db_drop = 20.0 * $log10((r_in + 1e-9) / (r_out + 1e-9));
         $display("TEST 2 (FM audio-IM @ +80 IRE active): in_rms=%.3f IRE -> out_rms=%.3f IRE (%.2f dB reduction) status=0x%06x",
                  r_in, r_out, db_drop, rfsic_status);
-        if (db_drop < 14.0 || !rfsic_active || !rfsic_status[23]) begin
-            $display("FAIL audio-IM cancellation too weak (%.2f dB < 14.0 dB) or not locked", db_drop);
+        if (db_drop < 14.0 || !rfsic_active || !rfsic_status[23] || porch_bleed_errs != 0) begin
+            $display("FAIL audio-IM cancellation too weak (%.2f dB < 14.0 dB), not locked, or porch bleed=%0d", db_drop, porch_bleed_errs);
             errors++;
         end else begin
-            $display("PASS 2: Luma-adaptive FM audio-IM spur cancellation (%.2f dB)", db_drop);
+            $display("PASS 2: Luma-adaptive FM audio-IM spur cancellation (%.2f dB, 0 active-video porch bleed)", db_drop);
         end
 
         // 3. Active-video Multiburst immunity (2.30 & 2.81 MHz tones in active video, 0 real IM!)
-        run_stream(60, 1'b1, 1'b0, 1'b1, r_in, r_out);
+        run_stream(60, 1'b1, 1'b0, 1'b1, 1'b0, r_in, r_out);
         $display("TEST 3 (Active Multiburst immunity): residual distortion = %.4f IRE", r_out);
-        if (r_out > 0.08) begin
-            $display("FAIL Multiburst active tone corrupted (%.4f IRE > 0.08 IRE)", r_out);
+        if (r_out > 0.08 || porch_bleed_errs != 0) begin
+            $display("FAIL Multiburst active tone corrupted (%.4f IRE > 0.08 IRE) or porch bleed=%0d", r_out, porch_bleed_errs);
             errors++;
         end else begin
             $display("PASS 3: Active-video Multiburst 2.30/2.81 MHz immunity (%.4f IRE)", r_out);
+        end
+
+        // 4. Peak-white +300 IRE signed saturation & exact RS-170A back-porch boundary regression
+        run_stream(12, 1'b1, 1'b0, 1'b0, 1'b1, r_in, r_out);
+        if (peak_wrap_errs != 0 || porch_bleed_errs != 0) begin
+            $display("FAIL 4: peak_wrap_errs=%0d porch_bleed_errs=%0d", peak_wrap_errs, porch_bleed_errs);
+            errors++;
+        end else begin
+            $display("PASS 4: +300 IRE peak-white s0_yl_q8 saturation & RS-170A porch boundary verified (0 wraps, 0 bleed)");
         end
 
         if (errors == 0) begin

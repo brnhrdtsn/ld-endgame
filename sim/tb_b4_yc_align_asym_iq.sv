@@ -133,7 +133,7 @@ module tb_b4_yc_align_asym_iq;
         return e;
     endfunction
 
-    task automatic run_fields(input int n_fields, input real true_lag_px, input real chroma_amp_ire, input bit en_align);
+    task automatic run_fields(input int n_fields, input real true_lag_px, input real chroma_amp_ire, input bit en_align, input bit flat_scene = 1'b0);
         int f, sl, x;
         real yv, iv;
         a_en = en_align;
@@ -143,9 +143,9 @@ module tb_b4_yc_align_asym_iq;
             for (sl = 45; sl < 65; sl++) begin // 20 active lines/field = 14,200 active ROI px!
                 exp_px = 0;
                 for (x = 0; x < 910; x++) begin
-                    yv = 15.0 + 70.0 * smooth_bar(real'(x));
+                    yv = flat_scene ? 50.0 : (15.0 + 70.0 * smooth_bar(real'(x)));
                     // Chroma delayed RIGHT by true_lag_px -> sample pattern at (x - true_lag_px)!
-                    iv = chroma_amp_ire * (2.0 * smooth_bar(real'(x) - true_lag_px) - 1.0);
+                    iv = flat_scene ? chroma_amp_ire : (chroma_amp_ire * (2.0 * smooth_bar(real'(x) - true_lag_px) - 1.0));
                     @(negedge clk);
                     a_iv   = 1'b1;
                     a_slot = sl[8:0];
@@ -234,6 +234,15 @@ module tb_b4_yc_align_asym_iq;
             $display("FAIL B4a -1.25 px convergence"); errors++;
         end else begin
             $display("PASS 2B: B4a locked to %.3f px (true -1.250 px)!", real'(int'(a_shift_q3))/8.0);
+        end
+
+        // 2C-hold: Flat/low-contrast COLOR scene (20 IRE color, zero horizontal edges) MUST hold locked -1.250 px!
+        run_fields(2, -1.25, 20.0, 1'b1, 1'b1);
+        $display("B4a (flat color hold): locked=%0d shift_q3=%0d (%.3f px)", a_locked, int'(a_shift_q3), real'(int'(a_shift_q3))/8.0);
+        if (!a_locked || int'(a_shift_q3) < -11 || int'(a_shift_q3) > -9) begin
+            $display("FAIL B4a flat-color scene wiped locked shift!"); errors++;
+        end else begin
+            $display("PASS 2B-hold: B4a held locked %.3f px across flat color scene!", real'(int'(a_shift_q3))/8.0);
         end
 
         // 2D: Monochrome (B&W) disc bypass (0 IRE chroma -> MUST unlock & return 0.000 px!)

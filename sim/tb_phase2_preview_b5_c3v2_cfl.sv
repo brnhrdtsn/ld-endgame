@@ -65,6 +65,7 @@ module tb_phase2_preview_b5_c3v2_cfl;
  logic signed [11:0] got_s6_i [0:NROWS-1][0:799];
  logic signed [11:0] got_s6_q [0:NROWS-1][0:799];
  int got_cnt;
+ int cfl_si_cov_errs = 0;
 
  always_ff @(posedge clk) begin
   if (reset) begin
@@ -320,6 +321,31 @@ module tb_phase2_preview_b5_c3v2_cfl;
     $display("PASS 2 B4c CfL Chroma-SR: edge (R-B) jump %0d -> %0d (%.1fx sharper!), 0 overshoot, 0-LSB B&W false color!",
              step_off, step_cfl, real'(step_cfl) / real'(step_off));
    end
+
+   // TEST 2D: Regression guard for CfL+CTI distinct gain scaling
+   begin
+    int step_cfl0_cti2, step_cfl1_cti1, step_cfl1_cti2, step_cfl1_cti3;
+    run_field(64'd202, 2'd0, 2'd0, 2'd0, 2'd2, 1'b0, 1'b0, 4'd4, 1'b1, 1'b0);
+    step_cfl0_cti2 = (int'(got_rgb[4][200][23:16]) - int'(got_rgb[4][200][7:0]))
+                   - (int'(got_rgb[4][199][23:16]) - int'(got_rgb[4][199][7:0]));
+    run_field(64'd203, 2'd0, 2'd0, 2'd0, 2'd1, 1'b1, 1'b0, 4'd4, 1'b1, 1'b0);
+    step_cfl1_cti1 = (int'(got_rgb[4][200][23:16]) - int'(got_rgb[4][200][7:0]))
+                   - (int'(got_rgb[4][199][23:16]) - int'(got_rgb[4][199][7:0]));
+    run_field(64'd204, 2'd0, 2'd0, 2'd0, 2'd2, 1'b1, 1'b0, 4'd4, 1'b1, 1'b0);
+    step_cfl1_cti2 = (int'(got_rgb[4][200][23:16]) - int'(got_rgb[4][200][7:0]))
+                   - (int'(got_rgb[4][199][23:16]) - int'(got_rgb[4][199][7:0]));
+    run_field(64'd205, 2'd0, 2'd0, 2'd0, 2'd3, 1'b1, 1'b0, 4'd4, 1'b1, 1'b0);
+    step_cfl1_cti3 = (int'(got_rgb[4][200][23:16]) - int'(got_rgb[4][200][7:0]))
+                   - (int'(got_rgb[4][199][23:16]) - int'(got_rgb[4][199][7:0]));
+    if (!(step_cfl1_cti1 < step_cfl1_cti2 && step_cfl1_cti2 < step_cfl1_cti3 && step_cfl0_cti2 < step_cfl1_cti2)) begin
+     $display("FAIL 2D CfL/CTI gain scaling broken: cfl0/cti2=%0d, cfl1/cti1=%0d, cfl1/cti2=%0d, cfl1/cti3=%0d",
+              step_cfl0_cti2, step_cfl1_cti1, step_cfl1_cti2, step_cfl1_cti3);
+     errors++;
+    end else begin
+     $display("PASS 2D CfL/CTI scaling verified: cfl0/cti2=%0d < cfl1/cti1=%0d < cfl1/cti2=%0d < cfl1/cti3=%0d",
+              step_cfl0_cti2, step_cfl1_cti1, step_cfl1_cti2, step_cfl1_cti3);
+    end
+   end
   end
 
   // =========================================================================
@@ -407,8 +433,80 @@ module tb_phase2_preview_b5_c3v2_cfl;
   run_field(64'd400, 2'd2, 2'd2, 2'd2, 2'd0, 1'b1, 1'b1, 4'd5, 1'b0, 1'b1);
   $display("PASS 4 Combined C3v2 + B4c CfL + B5 Wiener + C-DNR under random out_ready backpressure (0 drops)");
 
+  // =========================================================================
+  // TEST 5: Regression guards — clean-disc noise floor (<0.50 IRE) & y_mode=3 14-bit saturation (>=3.8 IRE)
+  // =========================================================================
+  begin
+   logic [7:0] sig_clean, sig_noisy;
+   real hf_y2_hi, hf_y3_hi;
+   // 5A: Clean disc (~0.25 IRE back-porch noise) must read < 0.44 IRE (not clamped at 0.50 IRE = 32!)
+   for (int r = 0; r < NROWS; r++) begin
+    for (int x = 0; x < 797; x++) begin
+     int n_lo;
+     n_lo = ((((r * 131 + x * 97 + (r * x * 17)) ^ ((r << 5) + (x << 2))) & 15) - 8);
+     img_i[r][x] = 0; img_q[r][x] = 0;
+     img_y[r][x] = (x < 35) ? n_lo : 800;
+    end
+   end
+   run_field(64'd500, 2'd0, 2'd0, 2'd0, 2'd0, 1'b0, 1'b1, 4'd4, 1'b1, 1'b0);
+   sig_clean = b5_sig_h0;
+   if (sig_clean < 8'd8 || sig_clean >= 8'd28) begin
+    $display("FAIL 5A clean-disc noise floor clamped/wrong: b5_sig_h0=%0d (%.2f IRE, exp 0.125..0.42 IRE)",
+             sig_clean, real'(sig_clean)/64.0);
+    errors++;
+   end else begin
+    $display("PASS 5A clean-disc blanking noise floor tracked below 0.50 IRE: %.2f IRE (Q6=%0d)",
+             real'(sig_clean)/64.0, sig_clean);
+   end
+
+   // 5B: Heavy rotted-disc noise (~4.0 IRE -> sig_h0=255) at y_mode=3 MUST saturate f_b5_n2_base to 16383 (never wrap!)
+   for (int r = 0; r < NROWS; r++) begin
+    for (int x = 0; x < 797; x++) begin
+     int n_hi;
+     n_hi = (((x ^ r) & 1) ? 1 : -1) * 160;
+     img_i[r][x] = 0; img_q[r][x] = 0;
+     img_y[r][x] = (x < 35) ? n_hi : (x < 240 ? (1360 + ((((x ^ r) & 1) ? 1 : -1) * 48)) : 800);
+    end
+   end
+   run_field(64'd501, 2'd0, 2'd0, 2'd0, 2'd0, 1'b0, 1'b1, 4'd4, 1'b1, 1'b0);
+   sig_noisy = b5_sig_h0;
+   run_field(64'd502, 2'd2, 2'd0, 2'd0, 2'd0, 1'b0, 1'b1, 4'd4, 1'b0, 1'b0);
+   hf_y2_hi = measure_hf_rms(2, 5, 50, 220);
+   run_field(64'd503, 2'd3, 2'd0, 2'd0, 2'd0, 1'b0, 1'b1, 4'd4, 1'b0, 1'b0);
+   hf_y3_hi = measure_hf_rms(2, 5, 50, 220);
+   if (sig_noisy < 8'd245 || dut.f_b5_n2_base !== 14'd16383 || hf_y3_hi > hf_y2_hi + 0.05) begin
+    $display("FAIL 5B y_mode=3 wrapped/weakened on noisy disc: sig=%0d f_b5_n2_base=%0d hf_y2=%.2f hf_y3=%.2f",
+             sig_noisy, dut.f_b5_n2_base, hf_y2_hi, hf_y3_hi);
+    errors++;
+   end else begin
+    $display("PASS 5B y_mode=3 14-bit saturation verified on 3.98-IRE disc: f_b5_n2_base=%0d, hf y2=%.2f -> y3=%.2f",
+             dut.f_b5_n2_base, hf_y2_hi, hf_y3_hi);
+   end
+  end
+
+  if (cfl_si_cov_errs != 0) begin
+   $display("FAIL CfL cfl_si_s pipeline overwrite detected (%0d corrupted pixels)!", cfl_si_cov_errs);
+   errors++;
+  end else begin
+   $display("PASS 2E CfL cfl_si_s pipeline integrity monitor: 0 overwrites across all pixels!");
+  end
+
   if (errors != 0) $fatal(1, "FAILED with %0d errors", errors);
   $display("PASS ALL PHASE 2 PREVIEW (C3v2 + B4c CfL + B5 f^2-WIENER) CHECKS!");
   $finish;
+ end
+
+ // White-box regression monitor: verify cfl_m_b at cfl_st==2 receives pixel N's snapshotted cfl_si (never pixel N+1's!)
+ logic signed [12:0] mon_cfl_si_snap;
+ logic               mon_cfl_st2_d1;
+ always @(posedge fast_clk) begin
+  if (reset) begin
+   mon_cfl_si_snap <= 13'sd0;
+   mon_cfl_st2_d1  <= 1'b0;
+  end else begin
+   if (dut.cfl2_v && dut.cfl2_last) mon_cfl_si_snap <= dut.cfl_si;
+   mon_cfl_st2_d1 <= dut.cfl_active && (dut.cfl_st == 4'd2);
+   if (mon_cfl_st2_d1 && dut.cfl_m_b !== 16'(mon_cfl_si_snap)) cfl_si_cov_errs++;
+  end
  end
 endmodule

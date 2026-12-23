@@ -25,6 +25,14 @@ module tb_d1_wideband_iir_and_csr;
   .wideband, .wideband_applied(wb_applied)
  );
 
+ wire wb_idle_applied;
+ ntsc_fm_iir_local dut_iir_idle (
+  .clk, .reset, .epoch_valid(1'b0), .epoch_ready(),
+  .capture_valid(1'b0), .capture_data(24'sd0), .capture_good(1'b0),
+  .out_valid(), .out_ready(1'b1), .out_data(), .out_good(), .fault(), .history_level(),
+  .wideband, .wideband_applied(wb_idle_applied)
+ );
+
  // --- DUT 2: yiq_dnr_csr + vbi_philips_csr CDC integration ---
  logic bus_reset = 1'b1;
  logic cti_read = 1'b0, cti_write = 1'b0, vbi_read = 1'b0, vbi_write = 1'b0;
@@ -184,6 +192,45 @@ module tb_d1_wideband_iir_and_csr;
    $fatal(1, "FAIL CSR ctrl CDC: commit=%0d eq=%b wb=%b", tap_commit_seen, rf_eq_ctrl_bus[16], rf_eq_ctrl_bus[17]);
   if ((cti_rdata & 32'hfffffff0) !== 32'h43540000)
    $fatal(1, "FAIL CSR 0x4354 signature corrupted after 0x5245 write: %h", cti_rdata);
+
+  // 2B: Verify back-to-back tap write + immediate commit on consecutive bus_clk cycles preserves ordering!
+  begin
+   int wr_cyc, cm_cyc, cyc;
+   int wr_before, cm_before;
+   wr_cyc = -1; cm_cyc = -1; cyc = 0;
+   wr_before = tap_wr_seen; cm_before = tap_commit_seen;
+   @(negedge bus_clk);
+   csr_wdata = 32'h52500000 | (32'd5 << 17) | (32'd0 << 16) | (32'h0000_FFFF & 16'sd12345);
+   cti_write = 1'b1;
+   @(posedge bus_clk);
+   // Immediate next bus_clk cycle: issue commit=1!
+   @(negedge bus_clk);
+   csr_wdata = 32'h52450007;
+   cti_write = 1'b1;
+   @(posedge bus_clk);
+   @(negedge bus_clk); cti_write = 1'b0;
+   for (cyc = 0; cyc < 30; cyc++) begin
+    @(posedge clk); #1;
+    if (rf_eq_ctrl_bus[22] && wr_cyc < 0) wr_cyc = cyc;
+    if (rf_eq_ctrl_bus[23] && cm_cyc < 0) cm_cyc = cyc;
+   end
+   if (tap_wr_seen != wr_before + 1 || tap_commit_seen != cm_before + 1 ||
+       last_tap_idx != 3'd5 || last_tap_data !== 16'sd12345 ||
+       wr_cyc < 0 || cm_cyc < 0 || !(wr_cyc < cm_cyc)) begin
+    $fatal(1, "FAIL CSR back-to-back tap+commit ordering: wr_cyc=%0d cm_cyc=%0d idx=%0d data=%0d",
+           wr_cyc, cm_cyc, last_tap_idx, last_tap_data);
+   end
+   $display("PASS [2B] Back-to-back tap+commit CDC ordering verified (tap @ cyc %0d < commit @ cyc %0d)!", wr_cyc, cm_cyc);
+  end
+
+  // 2C: Verify ntsc_fm_iir_local wideband_applied updates immediately while idle (!fa && !ra && !oa)
+  @(negedge clk); wideband = 1'b0; repeat (2) @(posedge clk); #1;
+  if (wb_idle_applied !== 1'b0) $fatal(1, "FAIL idle wideband_applied=0 check: got %b", wb_idle_applied);
+  @(negedge clk); wideband = 1'b1; repeat (2) @(posedge clk); #1;
+  if (wb_idle_applied !== 1'b1) $fatal(1, "FAIL idle wideband_applied=1 check: got %b", wb_idle_applied);
+  @(negedge clk); wideband = 1'b0; repeat (2) @(posedge clk); #1;
+  if (wb_idle_applied !== 1'b0) $fatal(1, "FAIL idle wideband_applied=0 toggle-back check: got %b", wb_idle_applied);
+  $display("PASS [2C] Idle ntsc_fm_iir_local wideband_applied follows wideband immediately (0->1->0)!");
 
   // Verify VBI CSR sel=8..13 atomic telemetry snapshot
   vbi_read_sel(4'd8, 1'b1, rval);
