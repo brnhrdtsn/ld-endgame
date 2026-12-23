@@ -454,6 +454,7 @@ module ntsc_rf_audio_sic #(
             if (lms_upd_v) begin
                 logic signed [24:0] d_w0_p, d_w0, d_w1;
                 logic signed [19:0] w0_cur, w1_cur, w0_nxt, w1_nxt;
+                logic signed [20:0] w0_sum, w1_sum;
                 case (lms_upd_ch)
                     2'd0:    begin w0_cur = w0_0; w1_cur = w1_0; end
                     2'd1:    begin w0_cur = w0_1; w1_cur = w1_1; end
@@ -463,8 +464,10 @@ module ntsc_rf_audio_sic #(
                 d_w0_p = lms_upd_err * lms_upd_z;
                 d_w0   = d_w0_p >>> 7;
                 d_w1   = lms_upd_sync ? -(d_w0 >>> 1) : (d_w0 >>> 1);
-                w0_nxt = w0_cur - (w0_cur >>> 14) + 20'(d_w0);
-                w1_nxt = w1_cur - (w1_cur >>> 12) + 20'(d_w1);
+                w0_sum = 21'(w0_cur) - 21'(w0_cur >>> 14) + 21'(d_w0);
+                w1_sum = 21'(w1_cur) - 21'(w1_cur >>> 12) + 21'(d_w1);
+                w0_nxt = (w0_sum[20] != w0_sum[19]) ? {w0_sum[20], {19{~w0_sum[20]}}} : w0_sum[19:0];
+                w1_nxt = (w1_sum[20] != w1_sum[19]) ? {w1_sum[20], {19{~w1_sum[20]}}} : w1_sum[19:0];
                 case (lms_upd_ch)
                     2'd0:    begin w0_0 <= w0_nxt; w1_0 <= w1_nxt; end
                     2'd1:    begin w0_1 <= w0_nxt; w1_1 <= w1_nxt; end
@@ -487,6 +490,7 @@ module ntsc_rf_audio_sic #(
 
                     if (s1_mask != 2'd0 && s1_good && !s1_repaired && (carr_l_ok || carr_r_ok)) begin
                         logic signed [17:0] dc_ref, dc_next, y_ac_q6;
+                        logic signed [13:0] y_ac_q6_sat;
                         logic signed [15:0] y_ac_q8, err_raw;
                         logic signed [10:0] z_sel;
                         dc_ref  = (s1_mask == 2'd1) ? dc_sync_q6 : dc_porch_q6;
@@ -494,7 +498,8 @@ module ntsc_rf_audio_sic #(
                         dc_next = dc_ref + (y_ac_q6 >>> 10);
                         if (s1_mask == 2'd1) dc_sync_q6  <= dc_next;
                         else                 dc_porch_q6 <= dc_next;
-                        y_ac_q8 = {$signed(y_ac_q6[13:0]), 2'b00};
+                        y_ac_q6_sat = (&y_ac_q6[17:13] || ~|y_ac_q6[17:13]) ? y_ac_q6[13:0] : {y_ac_q6[17], {13{~y_ac_q6[17]}}};
+                        y_ac_q8 = {y_ac_q6_sat, 2'b00};
                         err_raw = y_ac_q8 - im_q8_raw;
                         case (lms_ch)
                             2'd0:    z_sel = s1_zlr;
@@ -525,6 +530,7 @@ module ntsc_rf_audio_sic #(
                     end
 
                     if (vid_accept) begin
+                        logic signed [15:0] vid_q4_full;
                         logic signed [12:0] y_ire_q4, y_lo_q4, yl_raw;
                         logic signed [16:0] y_lo_next;
                         logic signed [13:0] y_mid;
@@ -544,7 +550,8 @@ module ntsc_rf_audio_sic #(
                         s0_zlr       <= rmx_zr;
                         s0_zli       <= rmx_zi;
 
-                        y_ire_q4  = $signed(vid_sample[20:8]);
+                        vid_q4_full = $signed(vid_sample[23:8]);
+                        y_ire_q4    = (&vid_q4_full[15:12] || ~|vid_q4_full[15:12]) ? vid_q4_full[12:0] : {vid_q4_full[15], {12{~vid_q4_full[15]}}};
                         y_lo_next = vid_contig ? (y_lo_q8 + (((17'(y_ire_q4) <<< 4) - y_lo_q8) >>> 4))
                                                : (17'(y_ire_q4) <<< 4);
                         y_lo_q8  <= y_lo_next;
@@ -566,8 +573,8 @@ module ntsc_rf_audio_sic #(
                             if (sync_run >= 9'd135 && sync_run <= 9'd235) begin
                                 post_t <= 8'd1;
                             end else if (post_t != 8'd0) begin
-                                if (post_t >= 8'd140 && post_t <= 8'd185) m_cur = 2'd2;
-                                if (post_t >= 8'd190) post_t <= 8'd0;
+                                if (post_t >= 8'd130 && post_t <= 8'd174) m_cur = 2'd2;
+                                if (post_t >= 8'd180) post_t <= 8'd0;
                                 else                  post_t <= post_t + 8'd1;
                             end
                             sync_run <= 9'd0;

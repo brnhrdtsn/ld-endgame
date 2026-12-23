@@ -1061,7 +1061,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
  logic cfl_active;
  logic [3:0] cfl_st; // 0..12
  logic signed [11:0] cfl_yhi_s, cfl_imin_s, cfl_imax_s, cfl_qmin_s, cfl_qmax_s;
- logic signed [12:0] cfl_sy_s, cfl_sq_s;
+ logic signed [12:0] cfl_sy_s, cfl_si_s, cfl_sq_s;
  logic signed [19:0] cfl_syi_s, cfl_syq_s;
  logic [14:0] cfl_vy_s, cfl_vi_s, cfl_vq_s;
  logic signed [15:0] cfl_covi_s, cfl_covq_s;
@@ -2193,7 +2193,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
      cfl_yhi_s  <= cfl_yhi_c_r;
      cfl_imin_s <= cfl_imin_r;  cfl_imax_s <= cfl_imax_r;
      cfl_qmin_s <= cfl_qmin_r;  cfl_qmax_s <= cfl_qmax_r;
-     cfl_sy_s   <= cfl_sy; cfl_sq_s   <= cfl_sq;
+     cfl_sy_s   <= cfl_sy; cfl_si_s   <= cfl_si; cfl_sq_s   <= cfl_sq;
      cfl_syi_s  <= syi_n;  cfl_syq_s  <= syq_n;
      cfl_m_a    <= 16'(cfl_sy); cfl_m_b <= 16'(cfl_sy);
     end
@@ -2220,7 +2220,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
 
     case (cfl_st)
      4'd0: begin
-      cfl_m_a <= 16'(cfl_si); cfl_m_b <= 16'(cfl_si);
+      cfl_m_a <= 16'(cfl_si_s); cfl_m_b <= 16'(cfl_si_s);
      end
      4'd1: begin
       logic [23:0] dv;
@@ -2242,7 +2242,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
       else if (den_s[10]) begin cfl_dsh_r <= 3'd2; cfl_dnorm9_r <= den_s[10:2]; end
       else if (den_s[9])  begin cfl_dsh_r <= 3'd1; cfl_dnorm9_r <= den_s[9:1];  end
       else                begin cfl_dsh_r <= 3'd0; cfl_dnorm9_r <= den_s[8:0];  end
-      cfl_m_a <= 16'(cfl_sy_s); cfl_m_b <= 16'(cfl_si);
+      cfl_m_a <= 16'(cfl_sy_s); cfl_m_b <= 16'(cfl_si_s);
      end
      4'd3: begin
       logic [23:0] dv;
