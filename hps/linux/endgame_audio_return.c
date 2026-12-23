@@ -566,8 +566,7 @@ static ssize_t video_fm_wb_store(struct device *dev, struct device_attribute *at
 	if (!d->online || !ar_cti_csr_present(d) || !ar_vbi_csr_present(d)) {
 		ret = -ENODEV;
 	} else {
-		d->fm_wb_req = mode;
-		writel(VIDEO_RFEQ_CTRL_KEY | (d->fm_wb_req << 1) | d->rf_eq_req,
+		writel(VIDEO_RFEQ_CTRL_KEY | (mode << 1) | d->rf_eq_req,
 		       d->regs + VIDEO_CTI_OFFSET);
 		udelay(2);
 		err = ar_vbi_read_word(d, 0x28u, &w8);
@@ -575,6 +574,8 @@ static ssize_t video_fm_wb_store(struct device *dev, struct device_attribute *at
 			ret = err;
 		else if (((w8 >> 4) & 0xfu) != 0xeu || ((w8 >> 2) & 1u) != mode)
 			ret = -EIO;
+		else
+			d->fm_wb_req = mode;
 	}
 	mutex_unlock(&d->lock);
 	return ret;
@@ -657,6 +658,8 @@ static ssize_t video_rf_eq_store(struct device *dev, struct device_attribute *at
 	if (!d->online || !ar_cti_csr_present(d) || !ar_vbi_csr_present(d)) {
 		ret = -ENODEV;
 	} else {
+		u32 want_en = (next_en <= 1u) ? next_en : d->rf_eq_req;
+
 		if (has_taps) {
 			for (i = 0; i < 14; ++i) {
 				u32 idx = (u32)(i >> 1);
@@ -667,17 +670,17 @@ static ssize_t video_rf_eq_store(struct device *dev, struct device_attribute *at
 				udelay(1);
 			}
 		}
-		if (next_en <= 1u)
-			d->rf_eq_req = next_en;
 		writel(VIDEO_RFEQ_CTRL_KEY | (has_taps ? 4u : 0u) |
-		       (d->fm_wb_req << 1) | d->rf_eq_req,
+		       (d->fm_wb_req << 1) | want_en,
 		       d->regs + VIDEO_CTI_OFFSET);
 		udelay(2);
 		err = ar_vbi_read_word(d, 0x28u, &w8);
 		if (err)
 			ret = err;
-		else if (((w8 >> 4) & 0xfu) != 0xeu || (w8 & 1u) != d->rf_eq_req)
+		else if (((w8 >> 4) & 0xfu) != 0xeu || (w8 & 1u) != want_en)
 			ret = -EIO;
+		else
+			d->rf_eq_req = want_en;
 	}
 	mutex_unlock(&d->lock);
 	return ret;
@@ -1102,35 +1105,46 @@ static int ar_probe(struct platform_device *pdev)
 			goto remove_video_cti_group;
 		d->has_audio_mode = true;
 	}
-	if (ar_vbi_csr_present(d)) {
-		ret = sysfs_create_group(&d->dev->kobj, &vbi_group);
-		if (ret)
-			goto remove_audio_mode_group;
-		d->has_vbi = true;
-	}
-	if (ar_deint_csr_present(d)) {
-		ret = sysfs_create_group(&d->dev->kobj, &video_deint_group);
-		if (ret)
-			goto remove_vbi_group;
-		d->has_video_deint = true;
-	}
-	if (ar_optional_csr_present(d, VIDEO_OSD_OFFSET, VIDEO_OSD_KEY)) {
-		ret = sysfs_create_group(&d->dev->kobj, &video_osd_group);
-		if (ret)
-			goto remove_video_deint_group;
-		d->has_video_osd = true;
-	}
-	if (ar_rfeq_csr_present(d)) {
-		ret = sysfs_create_group(&d->dev->kobj, &rf_eq_group);
-		if (ret)
-			goto remove_video_osd_group;
-		d->has_rf_eq = true;
-	}
-	if (ar_phase2_csr_present(d)) {
-		ret = sysfs_create_group(&d->dev->kobj, &phase2_group);
-		if (ret)
-			goto remove_rf_eq_group;
-		d->has_phase2 = true;
+	/* Probe all VBI-muxed CSR capabilities under lock before publishing sysfs groups. */
+	mutex_lock(&d->lock);
+	{
+		bool probe_vbi = ar_vbi_csr_present(d);
+		bool probe_deint = ar_deint_csr_present(d);
+		bool probe_osd = ar_optional_csr_present(d, VIDEO_OSD_OFFSET, VIDEO_OSD_KEY);
+		bool probe_rfeq = ar_rfeq_csr_present(d);
+		bool probe_phase2 = ar_phase2_csr_present(d);
+
+		mutex_unlock(&d->lock);
+		if (probe_vbi) {
+			ret = sysfs_create_group(&d->dev->kobj, &vbi_group);
+			if (ret)
+				goto remove_audio_mode_group;
+			d->has_vbi = true;
+		}
+		if (probe_deint) {
+			ret = sysfs_create_group(&d->dev->kobj, &video_deint_group);
+			if (ret)
+				goto remove_vbi_group;
+			d->has_video_deint = true;
+		}
+		if (probe_osd) {
+			ret = sysfs_create_group(&d->dev->kobj, &video_osd_group);
+			if (ret)
+				goto remove_video_deint_group;
+			d->has_video_osd = true;
+		}
+		if (probe_rfeq) {
+			ret = sysfs_create_group(&d->dev->kobj, &rf_eq_group);
+			if (ret)
+				goto remove_video_osd_group;
+			d->has_rf_eq = true;
+		}
+		if (probe_phase2) {
+			ret = sysfs_create_group(&d->dev->kobj, &phase2_group);
+			if (ret)
+				goto remove_rf_eq_group;
+			d->has_phase2 = true;
+		}
 	}
 	/* Retain struct/MMIO across detach if an open FD still references d. */
 	get_device(d->dev);

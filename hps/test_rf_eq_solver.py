@@ -99,6 +99,31 @@ class TestRfEqSolver(unittest.TestCase):
         self.assertEqual(eq.rho_db_to_b5_slope(-30.0), 12)
         self.assertEqual(eq.rho_db_to_b5_slope(float("nan")), 1)
 
+    def test_exact_rtl_coherence_scaling_and_seq_wraparound(self) -> None:
+        # Exact RTL scaling: 256 bursts, |J_0|=256 -> p_0 = 256*(256^2>>4) = 1,048,576 -> p_0/2^24 = 0.0625
+        # With p_m1=100000, p_p1=10000 -> denom = 31622.78 -> b_ideal = 1976.42.
+        # At 50% true coherence (b_mag = 988.2), must report ~0.50 and stay valid!
+        tel_lo = eq.parse_video_rf_eq_sysfs("0 0 1 100000 1048576 10000 699 -699\n")
+        self.assertTrue(tel_lo.valid)
+        self.assertAlmostEqual(tel_lo.coherence, 0.50, delta=0.02)
+
+        # At |J_0|=384 -> p_0 = 2,359,296 -> p_0/2^24 = 0.140625 -> b_ideal = 4446.95
+        # At 100% coherence (b_mag = 4447), must report ~1.00 (not 0.40!).
+        tel_hi = eq.parse_video_rf_eq_sysfs("0 0 1 100000 2359296 10000 3145 -3145\n")
+        self.assertTrue(tel_hi.valid)
+        self.assertAlmostEqual(tel_hi.coherence, 1.00, delta=0.01)
+
+        # Normal 16-bit seq wraparound (65535 -> 0 -> 1) must NOT trigger spurious tap re-commit!
+        ctrl = eq.RfEqAutoController()
+        tel_pre = eq.parse_video_rf_eq_sysfs("0 0 65535 100000 2359296 10000 3145 -3145\n")
+        self.assertIsNotNone(ctrl.step(tel_pre))
+        self.assertTrue(ctrl.locked)
+        tel_wrap = eq.parse_video_rf_eq_sysfs("1 1 0 100000 2359296 10000 3145 -3145\n")
+        self.assertIsNone(ctrl.step(tel_wrap))
+        self.assertTrue(ctrl.locked)
+        tel_wrap1 = eq.parse_video_rf_eq_sysfs("1 1 1 100000 2359296 10000 3145 -3145\n")
+        self.assertIsNone(ctrl.step(tel_wrap1))
+        self.assertTrue(ctrl.locked)
 
 if __name__ == "__main__":
     unittest.main()

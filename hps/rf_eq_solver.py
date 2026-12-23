@@ -60,12 +60,14 @@ def parse_video_rf_eq_sysfs(text: str) -> RfEqTelemetry:
     if valid:
         rho_db = 10.0 * math.log10(float(p_p1) / float(p_m1))
         dphi_deg = math.degrees(math.atan2(float(b_im), float(b_re)))
-        # Coherence proxy: normalized bispectrum magnitude vs geometric sideband/carrier scale
-        # In telemetry: p_* ~ sum(|j|^2 >> 4), b ~ sum(j_p1*j_m1*j_0^2 >> 16)
-        # Since |j_0| is normalized to ~384, sqrt(p_m1 * p_p1) scales directly with |b|.
+        # Exact bispectrum coherence normalized against ntsc_rf_burst_telemetry.sv shifts:
+        #   p_0  = sum(|J_0|^2 >> 4)              -> |J_0|^2 = p_0 / 16 (over 256 bursts)
+        #   p_m1 = sum(|J_-1|^2 >> 2), p_p1 = sum(|J_+1|^2 >> 2)
+        #   B    = sum(-J_+1 * J_-1 * (J_0^*)^2 >> 22)
+        # For a 100%-coherent burst: |B| / sqrt(p_m1 * p_p1) == |J_0|^2 / 2^20 == p_0 / 2^24.
         denom = math.sqrt(float(p_m1) * float(p_p1))
-        # At ideal 100% coherence, b_mag / sqrt(p_m1*p_p1) is ~0.35..0.55 depending on |j_0|
-        coherence = min(1.0, b_mag / max(denom * 0.35, 1.0))
+        b_ideal = denom * (float(p_0) / 16_777_216.0)
+        coherence = min(1.0, b_mag / max(b_ideal, 1.0))
         if coherence < 0.08:
             valid = False
     else:
@@ -274,8 +276,12 @@ class RfEqAutoController:
 
     def step(self, tel: RfEqTelemetry) -> Optional[str]:
         """Process one telemetry sample; returns sysfs write command or None if no update needed."""
-        # Detect FPGA video pipeline reset (new stream / disc change resets snap_seq & eq7 taps to identity)
-        if (self._last_seq is not None and tel.seq < self._last_seq) or (
+        # Detect FPGA video pipeline reset (new stream / disc change resets snap_seq & eq7 taps to identity),
+        # while allowing normal 16-bit counter wraparound (65535 -> 0) without clearing EMA history.
+        wrapped_forward = (
+            self._last_seq is not None and self._last_seq >= 65000 and tel.seq < 500
+        )
+        if (self._last_seq is not None and tel.seq < self._last_seq and not wrapped_forward) or (
             self._active and tel.applied == 0 and tel.seq != self._last_seq
         ):
             self._active = False

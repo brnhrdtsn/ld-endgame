@@ -291,6 +291,17 @@ class WebTests(unittest.TestCase):
                                                     dehalo_requested=2, dehalo_applied=2,
                                                     rf_mtf_requested=1, rf_mtf_applied=1,
                                                     ire0_requested=1, ire0_applied=1))
+            # Partial POST omitting optional fields must preserve existing dehalo/rf_mtf/ire0!
+            code, body = self.request("POST", "/api/video-dnr", '{"y_mode":1,"c_mode":2}', headers)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), dict(y_requested=1, c_requested=2, y_applied=1, c_applied=2,
+                                                    dehalo_requested=2, dehalo_applied=2,
+                                                    rf_mtf_requested=1, rf_mtf_applied=1,
+                                                    ire0_requested=1, ire0_applied=1))
+            # Restore full values for persistence assertions below
+            code, body = self.request("POST", "/api/video-dnr",
+                                      '{"y_mode":2,"c_mode":3,"dehalo_mode":2,"rf_mtf_mode":1,"ire0_mode":1}', headers)
+            self.assertEqual(code, 200)
         self.assertEqual(dnr_path.read_text().strip(), "2 3 2 3 2 2 1 1 1 1")
 
         # Persistence across reload & automatic hardware restore on Server startup
@@ -960,5 +971,8 @@ class WebTests(unittest.TestCase):
             self.assertIn(marker, page)
         self.assertIn(b"/api/video-preset", js)
         self.assertIn(b"drawSparkline", js)
+        self.assertIn(b"!presetBusy&&!dnrBusy", js)
+        self.assertIn(b"Measured \xc2\xb7 Luma NR off", js)
+        self.assertIn(b"Fixed-floor Luma DNR", js)
 
 if __name__ == "__main__": unittest.main()

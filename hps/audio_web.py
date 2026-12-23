@@ -545,20 +545,26 @@ async function applyPreset(name){
   presetBusy=true;dnrRevision++;ctiRevision++;rfEqRevision++;fmWbRevision++;p2Revision++;
   updatePresetHighlight();
   el('preset-status').textContent='Applying '+PRESETS[name].label+'…';
+  let res=null;
   try{
     const r=await fetch('/api/video-preset',{method:'POST',
       headers:{'Content-Type':'application/json','X-Endgame-Token':token},
       body:JSON.stringify({preset:name})});
     if(!r.ok)throw Error();
-    const res=await r.json();
-    if(res.video_dnr)showDnr(res.video_dnr);
-    if(res.video_cti)showCti(res.video_cti);
-    if(res.video_rf_eq)showRfEq(res.video_rf_eq);
-    if(res.video_fm_wb)showFmWb(res.video_fm_wb);
-    if(res.video_phase2)showPhase2(res.video_phase2);
+    res=await r.json();
     el('preset-status').textContent=PRESETS[name].label+' preset applied.';
   }catch(e){el('preset-status').textContent='Could not apply picture preset.';}
-  finally{presetBusy=false;dnrRevision++;ctiRevision++;rfEqRevision++;fmWbRevision++;p2Revision++;updatePresetHighlight();}
+  finally{
+    presetBusy=false;dnrRevision++;ctiRevision++;rfEqRevision++;fmWbRevision++;p2Revision++;
+    if(res){
+      if(res.video_dnr)lastDnr=res.video_dnr;
+      if(res.video_cti)lastCti=res.video_cti;
+      if(res.video_rf_eq)lastRfEq=res.video_rf_eq;
+      if(res.video_fm_wb)lastFmWb=res.video_fm_wb;
+      if(res.video_phase2)lastPhase2=res.video_phase2;
+    }
+    showDnr(lastDnr);showCti(lastCti);showRfEq(lastRfEq);showFmWb(lastFmWb);showPhase2(lastPhase2);
+  }
 }
 for(const id of presetIds)el(id).addEventListener('click',()=>applyPreset(el(id).dataset.preset));
 function showDnr(state){
@@ -609,7 +615,11 @@ function showCti(state){
   sel.disabled=!state||!token||ctiBusy||presetBusy;
   if(!state){updatePresetHighlight();return;}
   sel.value=String(state.requested);
-  el('cti-status').textContent=state.requested!==state.applied?'Switching at the next field boundary…':state.applied!==0?'Active':'Off';
+  if(lastPhase2&&lastPhase2.cfl){
+    el('cti-status').textContent='CfL active (overrides CTI strength)';
+  }else{
+    el('cti-status').textContent=state.requested!==state.applied?'Switching at the next field boundary…':state.applied!==0?'Active':'Off';
+  }
   updatePresetHighlight();
 }
 el('dnr-cti').addEventListener('change',async()=>{
@@ -693,6 +703,7 @@ function showPhase2(state){
   const carr=(state.carr_l_ok?'L':'')+(state.carr_l_ok&&state.carr_r_ok?'+':'')+(state.carr_r_ok?'R':'');
   const sicStr=state.rfsic?(state.lms_locked?`RF-SIC locked (${carr||'—'})`:state.rfsic_active?`RF-SIC training (${carr||'—'})`:'RF-SIC waiting'):'RF-SIC off';
   el('phase2-status').textContent=`${ycStr} · ${b5Str} · ${sicStr}`;
+  if(lastCti)showCti(lastCti);
   updatePresetHighlight();
 }
 async function applyPhase2(){
@@ -754,9 +765,10 @@ function showSignalHealth(s){
   if(!eq&&!p2)return;
   const nVal=el('h-noise'), nSub=el('h-noise-sub');
   if(p2){
+    const yOn=Boolean(s.video_dnr&&s.video_dnr.y_requested!==0);
     nVal.textContent=`${p2.b5_noise_ire.toFixed(2)} IRE`;
-    nSub.textContent=p2.b5_wiener?`Adaptive DNR · slope ${p2.b5_slope}`:`Measured · DNR off`;
-    nSub.className='health-sub'+(p2.b5_noise_ire>2.5?' warn':p2.b5_wiener?'':' muted');
+    nSub.textContent=!yOn?'Measured · Luma NR off':p2.b5_wiener?`Adaptive DNR · slope ${p2.b5_slope}`:'Fixed-floor Luma DNR';
+    nSub.className='health-sub'+(p2.b5_noise_ire>2.5?' warn':(yOn&&p2.b5_wiener)?'':' muted');
   }else{nVal.textContent='—';nSub.textContent='Unavailable';nSub.className='health-sub muted';}
   const eVal=el('h-rfeq'), eSub=el('h-rfeq-sub');
   if(eq&&eq.valid){
@@ -964,11 +976,11 @@ showDtsOutput(s,dtsRev);
 showAnalogCx(s,cxRev);
 if(!changingRate)showVideo(s.video_rate);
 if(!correctionBusy&&revision===correctionRevision)showCorrection(s.rf_correction);
-if(!dnrBusy&&dnrRev===dnrRevision)showDnr(s.video_dnr);
-if(!ctiBusy&&ctiRev===ctiRevision)showCti(s.video_cti);
-if(!rfEqBusy&&rfEqRev===rfEqRevision)showRfEq(s.video_rf_eq);
-if(!fmWbBusy&&fmWbRev===fmWbRevision)showFmWb(s.video_fm_wb);
-if(!p2Busy&&p2Rev===p2Revision)showPhase2(s.video_phase2);
+if(!presetBusy&&!dnrBusy&&dnrRev===dnrRevision)showDnr(s.video_dnr);
+if(!presetBusy&&!ctiBusy&&ctiRev===ctiRevision)showCti(s.video_cti);
+if(!presetBusy&&!rfEqBusy&&rfEqRev===rfEqRevision)showRfEq(s.video_rf_eq);
+if(!presetBusy&&!fmWbBusy&&fmWbRev===fmWbRevision)showFmWb(s.video_fm_wb);
+if(!presetBusy&&!p2Busy&&p2Rev===p2Revision)showPhase2(s.video_phase2);
 showSignalHealth(s);
 if(!deintBusy&&deintRev===deintRevision)showDeint(s.video_deint);
 if(!osdBusy&&osdRev===osdRevision)showOsd(s.video_osd);
@@ -1656,13 +1668,14 @@ class Handler(BaseHTTPRequestHandler):
                         ('rf_mtf_mode' in data and (type(data['rf_mtf_mode']) is not int or data['rf_mtf_mode'] not in (0, 1))) or
                         ('ire0_mode' in data and (type(data['ire0_mode']) is not int or data['ire0_mode'] not in (0, 1)))):
                     return self.reply(400, {'error': 'Expected y_mode, c_mode (0..3), optional dehalo_mode (0..3), rf_mtf_mode (0..1), ire0_mode (0..1)'})
-                dh_mode = data.get('dehalo_mode', 0)
-                mtf_mode = data.get('rf_mtf_mode', 0)
-                ire0_mode = data.get('ire0_mode', 0)
                 path = self.server.video_dnr_path
                 with self.server.video_dnr_lock:
-                    if self.server.dnr_state(path) is None:
+                    cur = self.server.dnr_state(path)
+                    if cur is None:
                         return self.reply(409, {'error': 'Noise reduction control is unavailable'})
+                    dh_mode = data.get('dehalo_mode', cur['dehalo_requested'])
+                    mtf_mode = data.get('rf_mtf_mode', cur['rf_mtf_requested'])
+                    ire0_mode = data.get('ire0_mode', cur['ire0_requested'])
                     try:
                         path.write_text(f"{data['y_mode']} {data['c_mode']} {dh_mode} {mtf_mode} {ire0_mode}\n")
                     except OSError:
@@ -1788,11 +1801,11 @@ class Handler(BaseHTTPRequestHandler):
                             state['b5_wiener'] != b5_wiener or state['b5_slope'] != slope):
                         return self.reply(503, {'error': 'Phase 2 PQ readback failed'})
                     self.server._p2_last_slope = slope
-                try:
-                    self.server.settings.save(rfsic=rfsic, yc_align=yc_align, asym_iq=asym_iq,
-                                              cfl=cfl, b5_wiener=b5_wiener)
-                except OSError:
-                    return self.reply(503, {'error': 'Could not persist Phase 2 PQ settings'})
+                    try:
+                        self.server.settings.save(rfsic=rfsic, yc_align=yc_align, asym_iq=asym_iq,
+                                                  cfl=cfl, b5_wiener=b5_wiener)
+                    except OSError:
+                        return self.reply(503, {'error': 'Could not persist Phase 2 PQ settings'})
                 if b5_wiener == 1:
                     self.server.ensure_rf_eq_thread()
                 return self.reply(200, state)
@@ -1879,10 +1892,10 @@ class Handler(BaseHTTPRequestHandler):
                         self.server._p2_last_slope = slope
                         save_kwargs.update(rfsic=p['rfsic'], yc_align=p['yc_align'],
                                            asym_iq=p['asym_iq'], cfl=p['cfl'], b5_wiener=p['b5_wiener'])
-                try:
-                    self.server.settings.save(**save_kwargs)
-                except OSError:
-                    return self.reply(503, {'error': 'Could not persist picture preset'})
+                    try:
+                        self.server.settings.save(**save_kwargs)
+                    except OSError:
+                        return self.reply(503, {'error': 'Could not persist picture preset'})
                 rf_eq_st = None
                 if rf_eq_avail:
                     with self.server.video_rf_eq_lock:
