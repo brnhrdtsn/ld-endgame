@@ -61,14 +61,27 @@ module tb_letterbox_zoom_scaler;
   return {2'b11, y10, 10'd512, 10'd512};
  endfunction
 
- // Minimal DDR cache responder: grants 4 slots ahead, retires on event 2'b10, serves cache_read in 1 cycle!
+ // Realistic LPDDR4-latency scheduler strictly matching neural_memory_output.sv:
+ //  - Computes windowed [cycle_pair_start, cycle_pair_end) on launch from zoom_ctrl
+ //  - Enforces strict retired == cycle_pair_end before cycle_active clears (catches deadlocks!)
+ //  - Enforces strict sequential retired_row == retired (catches scheduler_fault!)
+ //  - Simulates 120 pixel-clock LPDDR4 fetch latency per row pair
+ //  - Sends in-band {cycle_zoom_mode, cycle_zoom_vstart} in grant command[19:11]
  logic [7:0] slot_pair_row[0:3];
- logic [3:0] slot_busy;
- logic [7:0] next_grant_pair;
+ logic [3:0] slot_busy, prepared;
+ logic [8:0] next_grant_pair, retired, cycle_pair_end;
+ logic [7:0] cycle_pair_start;
+ logic [1:0] cycle_zoom_mode;
+ logic [6:0] cycle_zoom_vstart;
  logic [7:0] cur_epoch = 8'd0;
  logic [63:0] cur_fid = 64'd1;
- logic frame_live = 1'b0;
+ logic cycle_active = 1'b0, frame_requested = 1'b0, header_sent = 1'b0, adopted = 1'b0;
+ logic fetch_busy = 1'b0;
+ logic [7:0] fetch_cnt = 8'd0;
+ logic [8:0] fetch_row_r = 9'd0;
  int pairs_retired_this_frame = 0;
+ int total_frames_completed = 0;
+ logic sched_fault = 1'b0;
 
  // 1-cycle cache read responder (both even row 2*pair and odd row 2*pair+1 packed in 64b)
  always_ff @(posedge pixel_clk) begin
@@ -80,61 +93,108 @@ module tb_letterbox_zoom_scaler;
    if (cache_read) begin
     int p;
     p = int'(slot_pair_row[cache_slot]);
-    // native_line = (make_row[0] == parity=0): even rows in low 32b, odd rows in high 32b
     cache_data <= {src_pixel_ycbcr10(2*p + 1, int'(cache_x)), src_pixel_ycbcr10(2*p, int'(cache_x))};
    end
   end
  end
 
- // Grant / retire scheduler mimicking neural_memory_output
- logic pending_hdr_send = 1'b0;
  always_ff @(posedge pixel_clk) begin
   if (reset) begin
    command_valid <= 1'b0;
    command       <= 80'd0;
    slot_busy     <= 4'd0;
-   next_grant_pair <= 8'd0;
+   prepared      <= 4'd0;
+   next_grant_pair <= 9'd0;
+   retired       <= 9'd0;
+   cycle_pair_start <= 8'd0;
+   cycle_pair_end   <= 9'd240;
+   cycle_zoom_mode  <= 2'd0;
+   cycle_zoom_vstart <= 7'd60;
    cur_epoch     <= 8'd0;
    cur_fid       <= 64'd1;
-   frame_live    <= 1'b0;
-   pending_hdr_send <= 1'b0;
+   cycle_active  <= 1'b0;
+   frame_requested <= 1'b0;
+   header_sent   <= 1'b0;
+   adopted       <= 1'b0;
+   fetch_busy    <= 1'b0;
+   fetch_cnt     <= 8'd0;
+   fetch_row_r   <= 9'd0;
    pairs_retired_this_frame <= 0;
+   total_frames_completed <= 0;
+   sched_fault   <= 1'b0;
   end else begin
    command_valid <= 1'b0;
    if (event_valid) begin
     case (event_data[17:16])
-     2'b00: begin // Frame request at v=720
-      cur_epoch        <= cur_epoch + 8'd1;
-      cur_fid          <= cur_fid + 64'd1;
-      pending_hdr_send <= 1'b1;
-     end
-     2'b01: begin // Adopted new epoch
-      slot_busy        <= 4'd0;
-      next_grant_pair  <= 8'd0;
-      frame_live       <= 1'b1;
+     2'b00: frame_requested <= 1'b1;
+     2'b01: if (cycle_active && event_data[15:8] == cur_epoch) begin
+      adopted <= 1'b1;
       pairs_retired_this_frame <= 0;
      end
-     2'b10: begin // Retired row pair
+     2'b10: if (cycle_active && event_data[15:8] == cur_epoch) begin
+      if ({1'b0, event_data[7:0]} !== retired) sched_fault <= 1'b1;
+      retired <= {1'b0, event_data[7:0]} + 9'd1;
       slot_busy[event_data[1:0]] <= 1'b0;
       pairs_retired_this_frame   <= pairs_retired_this_frame + 1;
      end
      default: ;
     endcase
-   end
-   if (pending_hdr_send) begin
-    pending_hdr_send <= 1'b0;
-    command_valid    <= 1'b1;
-    // {hdr=1, epoch[7:0], fid[63:0], parity=0, weave=1, 5'd0}
-    command          <= {1'b1, cur_epoch, cur_fid, 1'b0, 1'b1, 5'd0};
-   end else if (frame_live && next_grant_pair < 8'd240) begin
-    logic [1:0] sl;
-    sl = next_grant_pair[1:0];
-    if (!slot_busy[sl]) begin
-     slot_busy[sl]     <= 1'b1;
-     slot_pair_row[sl] <= next_grant_pair;
-     command_valid     <= 1'b1;
-     command           <= {1'b0, cur_epoch, 60'd0, next_grant_pair, sl, 1'b1};
-     next_grant_pair   <= next_grant_pair + 8'd1;
+   end else begin
+    // Launch next frame strictly only when previous cycle_active has completed!
+    if (!cycle_active && frame_requested) begin
+     logic [1:0] zm;
+     logic [6:0] vs;
+     logic [8:0] nlo, nhi;
+     logic [7:0] pstart;
+     logic [8:0] pend;
+     zm = (zoom_ctrl[8:7] <= 2'd2) ? zoom_ctrl[8:7] : 2'd0;
+     vs = (zoom_ctrl[6:0] <= 7'd120) ? zoom_ctrl[6:0] : 7'd60;
+     nlo = (vs >= 7'd2) ? (9'(vs) - 9'd2) : 9'd0;
+     nhi = (vs <= 7'd118) ? (9'(vs) + 9'd361) : 9'd479;
+     pstart = (zm == 2'd1) ? {nlo[8:3], 2'b00} : 8'd0;
+     pend   = (zm == 2'd1) ? ({1'b0, nhi[8:1]} + 9'd1) : 9'd240;
+     cycle_active      <= 1'b1;
+     frame_requested   <= 1'b0;
+     cur_epoch         <= cur_epoch + 8'd1;
+     cur_fid           <= cur_fid + 64'd1;
+     cycle_zoom_mode   <= zm;
+     cycle_zoom_vstart <= vs;
+     cycle_pair_start  <= pstart;
+     cycle_pair_end    <= pend;
+     retired           <= {1'b0, pstart};
+     next_grant_pair   <= {1'b0, pstart};
+     slot_busy         <= 4'd0;
+     prepared          <= 4'd0;
+     header_sent       <= 1'b0;
+     adopted           <= 1'b0;
+     fetch_busy        <= 1'b0;
+    end else if (cycle_active && adopted && retired == cycle_pair_end && !fetch_busy && slot_busy == 4'd0) begin
+     cycle_active <= 1'b0;
+     total_frames_completed <= total_frames_completed + 1;
+    end else if (cycle_active) begin
+     if (fetch_busy) begin
+      if (fetch_cnt == 8'd0) begin
+       logic [1:0] sl;
+       sl = fetch_row_r[1:0];
+       fetch_busy        <= 1'b0;
+       slot_busy[sl]     <= 1'b1;
+       slot_pair_row[sl] <= fetch_row_r[7:0];
+       command_valid     <= 1'b1;
+       command           <= {1'b0, cur_epoch, 51'd0, cycle_zoom_mode, cycle_zoom_vstart, fetch_row_r[7:0], sl, 1'b1};
+       if (fetch_row_r < ({1'b0, cycle_pair_start} + 9'd4)) prepared[sl] <= 1'b1;
+       next_grant_pair   <= fetch_row_r + 9'd1;
+      end else begin
+       fetch_cnt <= fetch_cnt - 8'd1;
+      end
+     end else if (next_grant_pair < cycle_pair_end && !slot_busy[next_grant_pair[1:0]]) begin
+      fetch_busy  <= 1'b1;
+      fetch_row_r <= next_grant_pair;
+      fetch_cnt   <= 8'd120; // Realistic LPDDR4 row-pair fetch latency (~1.6 us)
+     end else if (prepared == 4'b1111 && !header_sent) begin
+      header_sent   <= 1'b1;
+      command_valid <= 1'b1;
+      command       <= {1'b1, cur_epoch, cur_fid, 1'b0, 1'b1, 5'd0};
+     end
     end
    end
   end
@@ -218,14 +278,16 @@ module tb_letterbox_zoom_scaler;
  endtask
 
  task automatic wait_frame(input logic [8:0] next_zoom);
-  // Set zoom_ctrl before v=741 so it latches cleanly for the next frame
+  // Set zoom_ctrl before v=720 so neural_memory_output launches the next frame with it
   zoom_ctrl = next_zoom;
-  while (dut.v != 10'd745) @(posedge pixel_clk);
+  while (dut.v != 10'd744) @(posedge pixel_clk);
   measure_en = 1'b1;
-  // Run through entire active raster (v=0..719) until v=721
-  while (dut.v != 10'd721) @(posedge pixel_clk);
+  // Run through entire active raster (v=0..719) until v=719 ends (before next v=720 launch!)
+  while (dut.v != 10'd719) @(posedge pixel_clk);
+  while (dut.h != 12'd1600) @(posedge pixel_clk);
   #1;
   measure_en = 1'b0;
+  if (sched_fault) $fatal(1, "FAIL scheduler_fault triggered during frame!");
  endtask
 
  logic [23:0] zword;
@@ -258,9 +320,10 @@ module tb_letterbox_zoom_scaler;
   // ---------------------------------------------------------------------------
   // 2. Raster tests: release reset and let frame 0 request arrive at v=720
   // ---------------------------------------------------------------------------
+  zoom_ctrl = {2'd0, 7'd60};
   repeat (4) @(posedge pixel_clk);
   @(negedge pixel_clk); reset = 1'b0;
-  // Wait for first v=720 frame request to prime pending header
+  // Wait for first v=720 frame request to launch and prime header
   while (dut.v != 10'd725) @(posedge pixel_clk);
 
   // TEST 2: Mode 0 (4:3 Normal, 960x720 pillarboxed)
@@ -271,38 +334,53 @@ module tb_letterbox_zoom_scaler;
    $fatal(1, "FAIL Mode 0 pillarbox/center: L=%0d R=%0d C=%0d", pix_left_pillar, pix_right_pillar, pix_center_bright);
   if (pix_top_marker < 110 || good_de_pixels != 1280 * 720)
    $fatal(1, "FAIL Mode 0 top_marker=%0d good_de=%0d", pix_top_marker, good_de_pixels);
-  $display("PASS [2/5] Mode 0 (4:3 Normal): pillarboxed 960x720, top_marker=%0d, underflows=0, pairs=%0d",
+  $display("PASS [2/6] Mode 0 (4:3 Normal): pillarboxed 960x720, top_marker=%0d, underflows=0, pairs=%0d",
            pix_top_marker, pairs_retired_this_frame);
 
-  // TEST 3: Mode 1 (16:9 Letterbox Zoom, vstart=60 centered -> crops bars 0..59 & 420..479!)
+  // TEST 3: Mode 1 (16:9 Letterbox Zoom, vstart=60 centered -> 2 consecutive frames verify zero deadlock!)
+  wait_frame({2'd1, 7'd60});
   wait_frame({2'd1, 7'd60});
   if (zoom_applied !== {2'd1, 7'd60} || row_underflows != 0 || event_overflow)
    $fatal(1, "FAIL Mode 1 centered status: app=%h underflows=%0d ovf=%b", zoom_applied, row_underflows, event_overflow);
   if (pix_left_pillar != 100 || pix_right_pillar != 100 || pix_center_bright != 280)
    $fatal(1, "FAIL Mode 1 full-1280 check: L=%0d R=%0d C=%0d", pix_left_pillar, pix_right_pillar, pix_center_bright);
-  if (pix_top_dark != 0 || pix_bot_dark != 0 || pix_bot_subtitle > 200)
-   $fatal(1, "FAIL Mode 1 letterbox crop check: top_dark=%0d bot_dark=%0d sub=%0d", pix_top_dark, pix_bot_dark, pix_bot_subtitle);
-  $display("PASS [3/5] Mode 1 (16:9 Letterbox centered): full 1280x720, bars cropped, underflows=0, pairs=%0d",
+  if (pix_top_dark != 0 || pix_bot_dark != 0 || pix_bot_subtitle > 200 || good_de_pixels != 1280 * 720)
+   $fatal(1, "FAIL Mode 1 letterbox crop check: top_dark=%0d bot_dark=%0d sub=%0d good=%0d", pix_top_dark, pix_bot_dark, pix_bot_subtitle, good_de_pixels);
+  $display("PASS [3/6] Mode 1 (16:9 Letterbox centered x2): full 1280x720, bars cropped, underflows=0, pairs=%0d",
            pairs_retired_this_frame);
 
-  // TEST 4: Mode 1 + Vertical Subtitle Pan (vstart=100 -> +40 lines down brings rows 430..445 subtitle into y=660..690!)
+  // TEST 4: Mode 1 + Vertical Subtitle Pan (vstart=100, +40 lines) + odd/extreme vstart (61, 0, 120)
   wait_frame({2'd1, 7'd100});
-  if (zoom_applied !== {2'd1, 7'd100} || row_underflows != 0 || event_overflow)
-   $fatal(1, "FAIL Mode 1 vshift status: app=%h underflows=%0d ovf=%b", zoom_applied, row_underflows, event_overflow);
-  if (pix_bot_subtitle < 195)
-   $fatal(1, "FAIL Mode 1 vshift=+40 subtitle not visible at y=676: got %0d (exp >=195)", pix_bot_subtitle);
-  $display("PASS [4/5] Mode 1 + Vertical Shift (+40 lines): subtitle stripe visible (RGB=%0d), underflows=0",
-           pix_bot_subtitle);
+  if (zoom_applied !== {2'd1, 7'd100} || row_underflows != 0 || event_overflow || pix_bot_subtitle < 195 || good_de_pixels != 1280 * 720)
+   $fatal(1, "FAIL Mode 1 vshift=+40: app=%h uf=%0d sub=%0d good=%0d", zoom_applied, row_underflows, pix_bot_subtitle, good_de_pixels);
+  wait_frame({2'd1, 7'd61});
+  if (zoom_applied !== {2'd1, 7'd61} || row_underflows != 0 || event_overflow || good_de_pixels != 1280 * 720)
+   $fatal(1, "FAIL Mode 1 odd vstart=61: app=%h uf=%0d good=%0d", zoom_applied, row_underflows, good_de_pixels);
+  wait_frame({2'd1, 7'd0});
+  if (zoom_applied !== {2'd1, 7'd0} || row_underflows != 0 || event_overflow || good_de_pixels != 1280 * 720)
+   $fatal(1, "FAIL Mode 1 vstart=0: app=%h uf=%0d good=%0d", zoom_applied, row_underflows, good_de_pixels);
+  wait_frame({2'd1, 7'd120});
+  if (zoom_applied !== {2'd1, 7'd120} || row_underflows != 0 || event_overflow || good_de_pixels != 1280 * 720)
+   $fatal(1, "FAIL Mode 1 vstart=120: app=%h uf=%0d good=%0d", zoom_applied, row_underflows, good_de_pixels);
+  $display("PASS [4/6] Mode 1 Pan stress (vstart=100,61,0,120): subtitle OK, 0 deadlocks, 0 underflows!");
 
-  // TEST 5: Mode 2 (16:9 Squeeze LD / Anamorphic -> full 1280x720 AND full 480-row vertical height!)
+  // TEST 5: Mode 2 (16:9 Squeeze LD / Anamorphic -> 2 consecutive frames)
+  wait_frame({2'd2, 7'd60});
   wait_frame({2'd2, 7'd60});
   if (zoom_applied !== {2'd2, 7'd60} || row_underflows != 0 || event_overflow)
    $fatal(1, "FAIL Mode 2 Squeeze status: app=%h underflows=%0d ovf=%b", zoom_applied, row_underflows, event_overflow);
   if (pix_left_pillar != 100 || pix_right_pillar != 100 || pix_top_marker < 110 || good_de_pixels != 1280 * 720)
    $fatal(1, "FAIL Mode 2 Squeeze geometry: L=%0d R=%0d top_marker=%0d good_de=%0d",
           pix_left_pillar, pix_right_pillar, pix_top_marker, good_de_pixels);
-  $display("PASS [5/5] Mode 2 (16:9 Squeeze LD): full 1280x720 + full 480-line height (top_marker=%0d), underflows=0!",
+  $display("PASS [5/6] Mode 2 (16:9 Squeeze LD x2): full 1280x720 + full 480-line height (top_marker=%0d), underflows=0!",
            pix_top_marker);
+
+  // TEST 6: Clean return to Mode 0 (4:3 Normal) after all Mode 1 & Mode 2 transitions
+  wait_frame({2'd0, 7'd60});
+  if (zoom_applied !== {2'd0, 7'd60} || row_underflows != 0 || event_overflow || pix_left_pillar != 0 || good_de_pixels != 1280 * 720)
+   $fatal(1, "FAIL Return to Mode 0: app=%h uf=%0d L=%0d good=%0d", zoom_applied, row_underflows, pix_left_pillar, good_de_pixels);
+  $display("PASS [6/6] Clean return to Mode 0 (10 consecutive frames completed=%0d, sched_fault=0, underflows=0)!",
+           total_frames_completed);
 
   $display("PASS ALL 3-MODE SCALER (4:3 + 16:9 LETTERBOX + 16:9 SQUEEZE LD) + ZOOM CSR CHECKS!");
   $finish;

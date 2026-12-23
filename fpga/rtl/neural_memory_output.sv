@@ -292,39 +292,17 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
   .data(event_data),.valid(event_valid),.ready(event_ready),.q(event_q),.available(event_available),.take(!cr));
 
  wire [2:0] video_pixel_flags,video_flags_sync;
- // Clean ipm_cdc_1clk_sync + 4-cycle stability filter for zoom_ctrl (clk->pixel_clk) and zoom_applied (pixel_clk->clk)
- localparam logic [8:0] ZOOM_INIT_C = 9'd60;
- wire [8:0] zoom_ctrl_px_raw, zoom_app_core_raw, zoom_applied_px;
- logic [8:0] zoom_ctrl_px_prev, zoom_ctrl_px, zoom_app_core_prev;
- logic [1:0] zoom_px_stb, zoom_core_stb;
- for (genvar zi = 0; zi < 9; zi++) begin: zoom_px_cdc
-  ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(ZOOM_INIT_C[zi])) u_z2p (
-   .clk(pixel_clk), .async_in(zoom_ctrl[zi]), .sync_out(zoom_ctrl_px_raw[zi])
-  );
-  ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(ZOOM_INIT_C[zi])) u_p2c (
-   .clk(clk), .async_in(zoom_applied_px[zi]), .sync_out(zoom_app_core_raw[zi])
-  );
- end
- always_ff @(posedge pixel_clk) begin
-  if (pr) begin
-   zoom_ctrl_px_prev <= ZOOM_INIT_C; zoom_px_stb <= 2'd0; zoom_ctrl_px <= ZOOM_INIT_C;
-  end else begin
-   zoom_ctrl_px_prev <= zoom_ctrl_px_raw;
-   if (zoom_ctrl_px_raw != zoom_ctrl_px_prev) zoom_px_stb <= 2'd0;
-   else if (zoom_px_stb != 2'd3) zoom_px_stb <= zoom_px_stb + 2'd1;
-   else zoom_ctrl_px <= zoom_ctrl_px_prev;
-  end
- end
- always_ff @(posedge clk) begin
-  if (cr) begin
-   zoom_app_core_prev <= ZOOM_INIT_C; zoom_core_stb <= 2'd0; zoom_applied <= ZOOM_INIT_C;
-  end else begin
-   zoom_app_core_prev <= zoom_app_core_raw;
-   if (zoom_app_core_raw != zoom_app_core_prev) zoom_core_stb <= 2'd0;
-   else if (zoom_core_stb != 2'd3) zoom_core_stb <= zoom_core_stb + 2'd1;
-   else zoom_applied <= zoom_app_core_prev;
-  end
- end
+ // Synchronous clk-domain zoom control & windowed row-pair bounds for 3-mode Direct720 scaler.
+ wire [1:0] z_req_mode   = (zoom_ctrl[8:7] <= 2'd2) ? zoom_ctrl[8:7] : 2'd0;
+ wire [6:0] z_req_vstart = (zoom_ctrl[6:0] <= 7'd120) ? zoom_ctrl[6:0] : 7'd60;
+ wire [8:0] z_need_lo    = (z_req_vstart >= 7'd2) ? (9'(z_req_vstart) - 9'd2) : 9'd0;
+ wire [8:0] z_need_hi    = (z_req_vstart <= 7'd118) ? (9'(z_req_vstart) + 9'd361) : 9'd479;
+ wire [7:0] z_pair_start = (z_req_mode == 2'd1) ? {z_need_lo[8:3], 2'b00} : 8'd0;
+ wire [8:0] z_pair_end   = (z_req_mode == 2'd1) ? ({1'b0, z_need_hi[8:1]} + 9'd1) : 9'(ROWS);
+ logic [1:0] cycle_zoom_mode;
+ logic [6:0] cycle_zoom_vstart;
+ logic [7:0] cycle_pair_start;
+ logic [8:0] cycle_pair_end;
 
  logic cache_read,cache_valid;logic [1:0] cache_slot;logic [9:0] cache_x;logic [2*PIX_W-1:0] cache_data;
 
@@ -343,7 +321,7 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
   .out_frame_start(out_frame_start),.out_parity(out_parity),.out_field(out_field),.out_x(out_x),.out_y(out_y),
 
   .row_underflows(row_underflows),.frames_repeated(frames_repeated),.signal_lost(signal_lost),.event_overflow(event_overflow),
-  .zoom_ctrl(zoom_ctrl_px),.zoom_applied(zoom_applied_px));
+  .zoom_applied());
 
  logic fetch_valid,fetch_ready,fetch_done,fetch_good,fetch_ack,release_valid,memory_idle;
 
@@ -497,7 +475,7 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
   for(integer s=0;s<4;s++)
 
-   if(slot_state[s]==NEED&&slot_row[s]<ROWS&&!cache_owned[s]&&slot_row[s]<selected_row) begin
+   if(slot_state[s]==NEED&&slot_row[s]<cycle_pair_end&&!cache_owned[s]&&slot_row[s]<selected_row) begin
 
     select_valid=1;selected_slot=2'(s);selected_row=slot_row[s];
 
@@ -527,6 +505,8 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
    epoch<=0;retired<=0;prepared<=0;active_slot<=0;active_row<=0;
 
    fetch_ack<=0;release_valid<=0;release_slot<=0;scheduler_fault<=0;
+   cycle_zoom_mode<=2'd0;cycle_zoom_vstart<=7'd60;cycle_pair_start<=8'd0;cycle_pair_end<=9'(ROWS);
+   zoom_applied<=9'd60;
 
    for(integer s=0;s<4;s++) begin slot_state[s]<=EMPTY;slot_row[s]<=0;end
 
@@ -553,6 +533,7 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
      front_opposite<=cycle_opposite;front_neural<=cycle_neural;
 
      adopted<=1;front_valid<=1;front_bank<=candidate_bank;front_field<=cycle_field;front_parity<=cycle_parity;
+     zoom_applied<={cycle_zoom_mode,cycle_zoom_vstart};
 
      candidate_valid<=0;
 
@@ -568,7 +549,7 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
       if(cache_owned[retired_slot]) begin release_valid<=1;release_slot<=retired_slot;end
 
-      slot_state[retired_slot]<=int'(retired_row)+4<ROWS?NEED:EMPTY;
+      slot_state[retired_slot]<=({1'b0,retired_row}+9'd4<cycle_pair_end)?NEED:EMPTY;
 
      end
 
@@ -576,9 +557,13 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
    end else if(!fault) begin
 
+    if(!cycle_active&&!front_valid) zoom_applied<={z_req_mode,z_req_vstart};
+
     if(launch) begin
 
-     cycle_active<=1;frame_requested<=0;epoch<=epoch+8'd1;retired<=0;prepared<=0;header_sent<=0;adopted<=0;
+     cycle_active<=1;frame_requested<=0;epoch<=epoch+8'd1;retired<={1'b0,z_pair_start};prepared<=0;header_sent<=0;adopted<=0;
+     cycle_zoom_mode<=z_req_mode;cycle_zoom_vstart<=z_req_vstart;
+     cycle_pair_start<=z_pair_start;cycle_pair_end<=z_pair_end;
 
      cycle_opposite<=take_pending?pending_opposite:front_opposite;cycle_neural<=take_pending?pending_neural:front_neural;
 
@@ -591,11 +576,11 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
      if(take_pending)pending_valid<=0;
 
-     for(integer s=0;s<4;s++) begin slot_state[s]<=NEED;slot_row[s]<=9'(s);end
+     for(integer s=0;s<4;s++) begin slot_state[s]<=NEED;slot_row[s]<={1'b0,z_pair_start}+9'(s);end
 
     end
 
-    if(cycle_active&&adopted&&retired==ROWS&&slots_empty&&!fetch_active&&!tx_valid&&cache_owned==0) cycle_active<=0;
+    if(cycle_active&&adopted&&retired==cycle_pair_end&&slots_empty&&!fetch_active&&!tx_valid&&cache_owned==0) cycle_active<=0;
 
     if(fetch_valid&&fetch_ready) begin
 
@@ -615,21 +600,21 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
        release_valid<=1;release_slot<=active_slot;
 
-       slot_state[active_slot]<=slot_row[active_slot]<ROWS?NEED:EMPTY;
+       slot_state[active_slot]<=slot_row[active_slot]<cycle_pair_end?NEED:EMPTY;
 
       end else begin
 
-       tx_valid<=1;tx_data<={1'b0,epoch,60'd0,active_row,active_slot,fetch_good};
+       tx_valid<=1;tx_data<={1'b0,epoch,51'd0,cycle_zoom_mode,cycle_zoom_vstart,active_row,active_slot,fetch_good};
 
-       slot_state[active_slot]<=SENT;if(active_row<4) prepared[active_slot]<=1;
+       slot_state[active_slot]<=SENT;if({1'b0,active_row}<{1'b0,cycle_pair_start}+9'd4) prepared[active_slot]<=1;
 
       end
 
      end else if(cycle_active&&select_valid&&!cycle_rows[selected_row]) begin
 
-      tx_valid<=1;tx_data<={1'b0,epoch,60'd0,selected_row[7:0],selected_slot,1'b0};
+      tx_valid<=1;tx_data<={1'b0,epoch,51'd0,cycle_zoom_mode,cycle_zoom_vstart,selected_row[7:0],selected_slot,1'b0};
 
-      slot_state[selected_slot]<=SENT;if(selected_row<4) prepared[selected_slot]<=1;
+      slot_state[selected_slot]<=SENT;if(selected_row<{1'b0,cycle_pair_start}+9'd4) prepared[selected_slot]<=1;
 
      end else if(cycle_active&&prepared==4'b1111&&!header_sent) begin
 

@@ -37,16 +37,16 @@ module neural_cached_raster #(
  logic [63:0] pending_field,field_id;
  logic pending_parity,pending_weave;
  logic [7:0] grant_row[0:3];logic [3:0] grant_present,grant_good;
- // Frame-atomic aspect/zoom state latched in VBLANK (v=741) before earliest adopt (v=742).
+ // Frame-atomic aspect/zoom state carried in-band on grant commands (command[19:11]) and latched on adopt (v=745).
  // zoom_mode_f: 0=4:3 normal (960x720, 480->720), 1=16:9 letterbox zoom (1280x720, 360->720),
  //              2=16:9 Squeeze LD anamorphic (1280x720, 480->720 full vertical res).
- logic [1:0] zoom_mode_f;
- logic [6:0] zoom_vstart_f;
+ logic [1:0] pending_zoom_mode, zoom_mode_f;
+ logic [6:0] pending_zoom_vstart, zoom_vstart_f;
  wire wide_h = (zoom_mode_f != 2'd0);
  wire crop_v = (zoom_mode_f == 2'd1);
- wire [9:0] adopt_v = crop_v ? 10'd742 : (wide_h ? 10'd746 : 10'd747);
- // Adopt blank lines before active video to prime four filtered rows (3 in 4:3, 4 in Squeeze, 8 in Letterbox).
- wire adopt=h==0&&v==adopt_v&&pending&&!event_overflow;
+ localparam logic [9:0] ADOPT_V = 10'd745;
+ // Adopt 5 blank lines before active video to prime four filtered rows in all 3 modes.
+ wire adopt=h==0&&v==ADOPT_V&&pending&&!event_overflow;
  logic [8:0] make_row;logic [9:0] load_x,loaded_x;logic load_active,load_done;logic [10:0] hx;
  localparam IDLE=0,FILTER=1,FINISH=2;
  logic [1:0] state;logic source_good;
@@ -57,6 +57,11 @@ module neural_cached_raster #(
  wire signed [10:0] oldest_needed=(pic_end?11'(next_ybase):11'(ybase))-11'sd1;
  wire [8:0] need_lo = crop_v ? ((zoom_vstart_f >= 7'd2) ? (9'(zoom_vstart_f) - 9'd2) : 9'd0) : 9'd0;
  wire [8:0] need_hi = crop_v ? ((zoom_vstart_f <= 7'd118) ? (9'(zoom_vstart_f) + 9'd361) : 9'd479) : 9'd479;
+ wire [8:0] make_row_end = crop_v ? {need_hi[8:1] + 8'd1, 1'b0} : 9'd480;
+ wire [8:0] pend_need_lo = (pending_zoom_mode == 2'd1)
+                           ? ((pending_zoom_vstart >= 7'd2) ? (9'(pending_zoom_vstart) - 9'd2) : 9'd0)
+                           : 9'd0;
+ wire [8:0] pend_row_start = (pending_zoom_mode == 2'd1) ? {pend_need_lo[8:3], 3'b000} : 9'd0;
  wire skip_row = crop_v && ((make_row < need_lo) || (make_row > need_hi));
  wire [9:0] prime_end = {1'b0, need_lo} + 10'd5;
  wire space=({1'b0,make_row}<prime_end)||(v<720&&$signed({2'b0,make_row})-11'sd5<oldest_needed);
@@ -249,6 +254,7 @@ module neural_cached_raster #(
  always_ff @(posedge pixel_clk)begin
   if(reset)begin
    h<=0;v<=0;ybase<=-1;yphase<=0;pending<=0;have_field<=0;active<=0;visible<=0;
+   pending_zoom_mode<=2'd0;pending_zoom_vstart<=7'd60;
    zoom_mode_f<=2'd0;zoom_vstart_f<=7'd60;zoom_applied<=9'd60;
    parity<=0;weave<=0;epoch<=0;field_id<=0;age<=STALE_FRAMES;
    pending_epoch<=0;pending_field<=0;pending_parity<=0;pending_weave<=0;
@@ -261,16 +267,11 @@ module neural_cached_raster #(
    if(event_valid&&!event_ready)event_overflow<=1;
    if(command_valid)begin
     if(command[79])begin pending<=1;pending_epoch<=command[78:71];pending_field<=command[70:7];pending_parity<=command[6];pending_weave<=command[5];end
-    else begin grant_present[command[2:1]]<=1;grant_good[command[2:1]]<=command[0];grant_epoch[command[2:1]]<=command[78:71];grant_row[command[2:1]]<=command[10:3];end
-   end
-   if(h==0&&v==10'd741)begin
-    logic [1:0] zm_clamped;
-    logic [6:0] vs_clamped;
-    zm_clamped = (zoom_ctrl[8:7] <= 2'd2) ? zoom_ctrl[8:7] : 2'd0;
-    vs_clamped = (zoom_ctrl[6:0] <= 7'd120) ? zoom_ctrl[6:0] : 7'd60;
-    zoom_mode_f   <= zm_clamped;
-    zoom_vstart_f <= vs_clamped;
-    zoom_applied  <= {zm_clamped, vs_clamped};
+    else begin
+     grant_present[command[2:1]]<=1;grant_good[command[2:1]]<=command[0];grant_epoch[command[2:1]]<=command[78:71];grant_row[command[2:1]]<=command[10:3];
+     pending_zoom_mode<=(command[19:18]<=2'd2)?command[19:18]:2'd0;
+     pending_zoom_vstart<=(command[17:11]<=7'd120)?command[17:11]:7'd60;
+    end
    end
    if(h==HT-1)begin
     h<=0;v<=v==VT-1?10'd0:v+1'b1;
@@ -297,20 +298,29 @@ module neural_cached_raster #(
     loaded_x <= pre_x + 10'd1;
     if(pre_x == 10'd799) load_done <= 1'b1;
    end
-   if(h==0&&v==adopt_v)begin
-    active<=adopt;visible<=adopt&&(!have_field||pending_field!=field_id||age+1<STALE_FRAMES);
-    signal_lost<=!(adopt&&(!have_field||pending_field!=field_id||age+1<STALE_FRAMES));
-    row_valid<=0;make_row<=480;state<=IDLE;load_active<=1'b0;load_done<=1'b0;loaded_x<=10'd0;
+   if(h==0&&v==ADOPT_V)begin
     if(adopt)begin
+     active<=1'b1;
+     visible<=(!have_field||pending_field!=field_id||age+1<STALE_FRAMES);
+     signal_lost<=!(!have_field||pending_field!=field_id||age+1<STALE_FRAMES);
+     row_valid<=0;state<=IDLE;load_active<=1'b0;load_done<=1'b0;loaded_x<=10'd0;
+     zoom_mode_f<=pending_zoom_mode;zoom_vstart_f<=pending_zoom_vstart;
+     zoom_applied<={pending_zoom_mode,pending_zoom_vstart};
      pending<=0;epoch<=pending_epoch;field_id<=pending_field;parity<=pending_parity;weave<=pending_weave;have_field<=1;
      if(!have_field||pending_field!=field_id)age<=0;
      else begin if(age<STALE_FRAMES)age<=age+1'b1;if(frames_repeated!=32'hffffffff)frames_repeated<=frames_repeated+1'b1;end
-     make_row<=0;event_valid<=1;event_data<={2'b01,pending_epoch,8'd0};
+     make_row<=pend_row_start;event_valid<=1;event_data<={2'b01,pending_epoch,8'd0};
+    end else if(!active||make_row>=make_row_end)begin
+     active<=1'b0;visible<=1'b0;signal_lost<=1'b1;
+     row_valid<=0;make_row<=make_row_end;state<=IDLE;load_active<=1'b0;load_done<=1'b0;loaded_x<=10'd0;
+    end else begin
+     // Keep active=1 while tail rows finish retiring so neural_memory_output never deadlocks.
+     visible<=1'b0;
     end
    end else case(state)
-    IDLE:if(active&&make_row<480&&row_match&&!event_overflow)begin
+    IDLE:if(active&&make_row<make_row_end&&row_match&&!event_overflow)begin
      if(skip_row)begin
-      if(!(h==12'd0&&v==10'd720))begin
+      if(!(h==12'd0&&v==10'd720)&&event_ready)begin
        if(make_row[0])begin event_valid<=1;event_data<={2'b10,epoch,make_row[8:1]};end
        make_row<=make_row+1'b1;
       end
