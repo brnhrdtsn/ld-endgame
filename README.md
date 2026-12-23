@@ -13,11 +13,11 @@ Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-
 ```text
 40 MSPS RF (Domesday Duplicator ADC or Ethernet RF Stream)
   ├─► 17-tap Blind Burst RF Auto-EQ ─► 65-tap Analytic Hilbert BPF ─► Conjugate-Phase FM Demod
-  │     ─► RF Audio Sideband Canceller (A5a2) ─► ML-EWCD Adaptive 1-fsc Dropout Bridge
+  │     ─► RF Audio Sideband Canceller ─► Adaptive 1-fsc RF Dropout Bridge
   │     ─► 30-DSP 5.4 MHz Wideband Post-FM IIR ─► Predicted-Pilot WLS 32-tap Group-Delay TBC
   │     ─► 240 MHz 12-Slot Full 3D Comb (5-field history + 2:3 dup-twin aware + temporal DOC + Y/C-NR)
-  │     ─► B4a Sub-Pixel Y/C Auto-Align ─► B4b Wide-I / Narrow-Q Chroma LPF
-  │     ─► 240 MHz B5 Blanking-Calibrated f²-Wiener DNR (smin3 detail guard) + 13-tap Rim-Guided De-Halo + B4c CfL Chroma-SR
+  │     ─► Sub-Pixel Y/C Auto-Align ─► Wide-I / Narrow-Q Chroma LPF
+  │     ─► 240 MHz Adaptive FM Luma DNR (3-line detail guard) + 13-tap Rim-Guided De-Halo + CfL Chroma-SR
   │     ─► 10-bit YCbCr 4:4:4 DDR Framebuffer ─► 2:3 IVTC Weave + Per-Row 60i / 3-Field BWDIF v7 Fallback
   │     ─► Direct720 Q12 Lanczos-2 + Anti-Ringing + Bayer Dither ─► Unified HDMI OSD ─► 720p59.94 HDMI (ADV7513)
   │
@@ -32,12 +32,12 @@ Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-
 
 ## Key Features
 
-- **RF Front-End & Real-time 3D Comb / TBC (`v1.1.0`):** Blind color-burst 17-tap RF dispersion Auto-EQ (`A1`, canceling per-disc differential phase), 5.4 MHz wideband post-FM IIR (`D1`), RF audio sideband canceller (`A5a2`), ML-EWCD adaptive RF dropout bridge (`A3/F1`), closed-loop predicted-pilot TBC with WLS 32-tap fractional-delay ROM (`fpga/data/coefficients.bin`, live crosshatch straightness `0.0044 px` RMS), and full 240 MHz 12-slot 3D comb with 2:3 cadence duplicate-field awareness (`B1`), chroma-guarded VLP, phasor + 1-sided serif rescue, and 5-field Y/C-NR.
-- **Chroma & Cleanup Engine (`v1.1.0`):** Sub-pixel Y/C delay auto-aligner (`B4a`), asymmetric Wide-I / Narrow-Q chroma demodulation (`B4b`), 13-tap matched-LPF Chroma-from-Luma super-resolution (`B4c`), blanking-calibrated heteroscedastic f²-subband Wiener DNR with 3-line `smin3` vertical-coherence detail guard (`B5`), and strictly additive 13-tap rim-guided dark-halo removal.
-- **10-bit Broadcast Deinterlacing & Scaling (`v1.1.0`):** Full 10-bit YCbCr 4:4:4 DDR framebuffer + scaler path (`C4`), 2:3 film IVTC weave with per-row 60i detection, 3-field BWDIF v7 fallback (live mode + fallback counter on web UI & OSD), and Direct720 Q12 Lanczos-2 + anti-ringing scaling with Bayer dither to 720p59.94.
+- **RF Front-End & Real-time 3D Comb / TBC (`v1.1.0`):** Blind color-burst 17-tap RF dispersion Auto-EQ (canceling per-disc differential phase), 5.4 MHz wideband post-FM IIR, RF audio sideband canceller, adaptive RF dropout bridge, closed-loop predicted-pilot TBC with WLS 32-tap fractional-delay ROM (`fpga/data/coefficients.bin`, live crosshatch straightness `0.0044 px` RMS), and full 240 MHz 12-slot 3D comb with 2:3 cadence duplicate-field awareness, chroma-guarded VLP, phasor + 1-sided serif rescue, and 5-field Y/C-NR.
+- **Chroma & Cleanup Engine (`v1.1.0`):** Sub-pixel Y/C delay auto-aligner, asymmetric Wide-I / Narrow-Q chroma demodulation, 13-tap matched-LPF Chroma-from-Luma edge sharpening, **Adaptive FM Luma DNR** (auto-calibrated to each disc's blanking noise floor with a 3-line vertical detail guard), and strictly additive 13-tap rim-guided dark-halo removal.
+- **10-bit Broadcast Deinterlacing & Scaling (`v1.1.0`):** Full 10-bit YCbCr 4:4:4 DDR framebuffer + scaler path, 2:3 film IVTC weave with per-row 60i detection, 3-field BWDIF v7 fallback (live mode + fallback counter on web UI & OSD), and Direct720 Q12 Lanczos-2 + anti-ringing scaling with Bayer dither to 720p59.94.
 - **Full LaserDisc Audio Suite:** Glitch-free 44.1 kHz / 48 kHz muxed MCLK supporting analog FM stereo (with Philips VBI-driven CX noise reduction), EFM digital PCM stereo, AC-3 RF (2.0 LPCM or 5.1 IEC 61937 bitstream @ 48 kHz), and DTS-LD (2.0 LPCM or 5.1 bitstream).
 - **Standalone Appliance UX:** Cold-boots directly from onboard QSPI flash + microSD (`SW5`: `OFF / ON / ON`) with no PC attached. Unified HDMI text OSD (`fpga/rtl/video_text_osd.sv`) displays top-right **`ld-endgame`** + amber **`Booting...`** during startup, transitioning automatically to the live cyan **`<ip>:8080`** web address once ready, plus a web-toggleable live status overlay (CAV frame / CLV timecode, chapter, side, CX, IVTC/BWDIF mode & fallbacks, audio track, DNR/CTI).
-- **Browser Control Dashboard (`hps/audio_web.py`):** Audio source preference, resampler quality, AC-3/DTS output mode, CX expander, RF Auto-EQ, 5.4 MHz wideband FM, Phase 2 controls (RF-SIC, Y/C align, Wide-I/Narrow-Q, CfL, B5 Wiener + live blanking noise floor readout), Y/C DNR, de-halo, CTI, RF MTF, 0 IRE setup, live Philips VBI readout, IVTC/BWDIF fallback counter + reset, HDMI OSD toggle, and ETHADC UDP streaming.
+- **Browser Control Dashboard (`hps/audio_web.py`):** Audio source preference, resampler quality, AC-3/DTS output mode, CX expander, RF Auto-EQ, 5.4 MHz wideband FM, advanced PQ controls (RF audio sideband canceller, Y/C align, Wide-I/Narrow-Q, Chroma-from-Luma, Adaptive FM Luma DNR + live blanking noise floor readout), Y/C DNR, de-halo, CTI, RF MTF, 0 IRE setup, live Philips VBI readout, IVTC/BWDIF fallback counter + reset, HDMI OSD toggle, and ETHADC UDP streaming.
 
 ### Mobile Web Dashboard (`http://<device-ip>:8080`)
 

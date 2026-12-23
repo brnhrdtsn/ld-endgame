@@ -342,12 +342,12 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <div class="setting" id="fm-wb-setting" hidden><label for="dnr-fm-wb">Post-FM luma bandwidth</label>
 <select id="dnr-fm-wb" disabled><option value="0">Standard (4.6 MHz)</option><option value="1">Wideband (5.4 MHz · 430 TVL)</option></select>
 <p id="fm-wb-status" class="feedback" role="status"></p></div>
-<div class="setting" id="phase2-setting" hidden><label>Advanced PQ (v2.0)</label>
-<label class="check"><input type="checkbox" id="p2-rfsic" disabled>RF audio-IM canceller (A5a2)</label>
-<label class="check"><input type="checkbox" id="p2-yc-align" disabled>Auto Y/C sub-pixel align (B4a)</label>
-<label class="check"><input type="checkbox" id="p2-asym-iq" disabled>Wide-I / Narrow-Q chroma (B4b)</label>
-<label class="check"><input type="checkbox" id="p2-cfl" disabled>Chroma-from-Luma edge SR (B4c)</label>
-<label class="check"><input type="checkbox" id="p2-b5-wiener" disabled>f²-Wiener luma NR (B5)</label>
+<div class="setting" id="phase2-setting" hidden><label>Advanced PQ (v1.1)</label>
+<label class="check"><input type="checkbox" id="p2-rfsic" disabled>RF audio sideband canceller</label>
+<label class="check"><input type="checkbox" id="p2-yc-align" disabled>Auto Y/C sub-pixel align</label>
+<label class="check"><input type="checkbox" id="p2-asym-iq" disabled>Wide-I / Narrow-Q chroma</label>
+<label class="check"><input type="checkbox" id="p2-cfl" disabled>Chroma-from-Luma edge sharpen</label>
+<label class="check"><input type="checkbox" id="p2-b5-wiener" disabled>Adaptive FM Luma DNR</label>
 <p id="phase2-status" class="feedback" role="status"></p></div>
 <div class="setting"><label for="dnr-ire0">Black level (NTSC setup)</label>
 <select id="dnr-ire0" disabled><option value="0">7.5 IRE (US NTSC, Default)</option><option value="1">0 IRE (Japan NTSC-J)</option></select></div>
@@ -565,7 +565,7 @@ function showPhase2(state){
   el('p2-b5-wiener').checked=Boolean(state.b5_wiener);
   const ycSign=state.yc_shift_px>=0?'+':'';
   const ycStr=`Y/C ${ycSign}${state.yc_shift_px.toFixed(2)} px${state.yc_locked?' (locked)':''}`;
-  const b5Str=`B5 floor ${state.b5_noise_ire.toFixed(2)} IRE (s=${state.b5_slope})`;
+  const b5Str=`Noise floor ${state.b5_noise_ire.toFixed(2)} IRE (s=${state.b5_slope})`;
   const carr=(state.carr_l_ok?'L':'')+(state.carr_l_ok&&state.carr_r_ok?'+':'')+(state.carr_r_ok?'R':'');
   const sicStr=state.rfsic?(state.lms_locked?`RF-SIC locked (${carr||'—'})`:state.rfsic_active?`RF-SIC training (${carr||'—'})`:'RF-SIC waiting'):'RF-SIC off';
   el('phase2-status').textContent=`${ycStr} · ${b5Str} · ${sicStr}`;
