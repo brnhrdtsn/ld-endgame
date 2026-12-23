@@ -35,6 +35,28 @@ IRE0_MODES = (0, 1)
 RF_EQ_MODES = ("off", "auto")
 FM_WB_MODES = (0, 1)
 PHASE2_MODES = (0, 1)
+PICTURE_PRESETS = {
+    "default": dict(
+        dnr_y=1, dnr_c=2, dehalo=3, cti=2, rf_mtf=0,
+        rf_eq="auto", fm_wb=1,
+        rfsic=1, yc_align=1, asym_iq=1, cfl=1, b5_wiener=1,
+    ),
+    "noisy_clv": dict(
+        dnr_y=2, dnr_c=3, dehalo=3, cti=2, rf_mtf=1,
+        rf_eq="auto", fm_wb=0,
+        rfsic=1, yc_align=1, asym_iq=1, cfl=1, b5_wiener=1,
+    ),
+    "animation": dict(
+        dnr_y=1, dnr_c=2, dehalo=2, cti=3, rf_mtf=0,
+        rf_eq="auto", fm_wb=1,
+        rfsic=1, yc_align=1, asym_iq=1, cfl=1, b5_wiener=1,
+    ),
+    "raw": dict(
+        dnr_y=0, dnr_c=0, dehalo=0, cti=0, rf_mtf=0,
+        rf_eq="off", fm_wb=1,
+        rfsic=0, yc_align=0, asym_iq=0, cfl=0, b5_wiener=0,
+    ),
+}
 ETHADC_SETTINGS = Path("/var/lib/ld-endgame/ethadc.env")
 
 
@@ -302,6 +324,24 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 .feedback{color:var(--accent)}.feedback:empty{display:none}
 #cpu-grid{display:grid;gap:.6rem}.cpu-row{display:grid;grid-template-columns:3.4rem minmax(0,1fr) 3rem;align-items:center;gap:.6rem}
 .cpu-row meter{width:100%;height:1rem}.cpu-row output{text-align:right;font-variant-numeric:tabular-nums}
+.preset-head{display:flex;align-items:center;justify-content:space-between;gap:.5rem;margin-bottom:.5rem}
+.preset-head label{margin:0}
+.preset-tag{font-size:.8rem;font-weight:600;padding:.15rem .55rem;border-radius:999px;background:#243444;color:var(--accent);border:1px solid #3d5569}
+.preset-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem}
+.preset-btn{min-height:40px;padding:.4rem .6rem;font-size:.9rem;font-weight:600;background:#101a24;color:var(--text);border:1px solid #52687a;border-radius:8px;transition:background .15s,border-color .15s}
+.preset-btn.active{background:rgba(152,226,210,.18);color:var(--accent);border-color:var(--accent)}
+.health-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.55rem}
+.health-card{padding:.55rem .65rem;background:#131d27;border:1px solid #2b3c4b;border-radius:8px;min-width:0}
+.health-lbl{font-size:.76rem;color:var(--muted);line-height:1.2}
+.health-val{font-size:.96rem;font-weight:650;font-variant-numeric:tabular-nums;margin-top:.15rem;overflow-wrap:anywhere}
+.health-sub{font-size:.75rem;color:var(--accent);margin-top:.1rem;overflow-wrap:anywhere}
+.health-sub.warn{color:#f2b866}.health-sub.muted{color:var(--muted)}
+.spark-wrap{margin-top:.75rem;padding-top:.7rem;border-top:1px solid var(--line)}
+.spark-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.4rem;font-size:.78rem;color:var(--muted);margin-bottom:.35rem}
+.spark-legend{display:flex;align-items:center;gap:.7rem}
+.dot{display:inline-block;width:.5rem;height:.5rem;border-radius:50%;margin-right:.3rem;vertical-align:middle}
+.dot-noise{background:#98e2d2}.dot-rho{background:#f2b866}
+#health-spark{display:block;width:100%;height:56px;background:#101a24;border:1px solid #2b3c4b;border-radius:6px}
 @media(min-width:48rem){.layout{grid-template-columns:minmax(0,1.25fr) minmax(0,1fr)}}
 @media(max-width:30rem){.control select,.control input[type=text]{flex:1 1 10rem}.setting select{width:100%}}
 </style><main><h1>ld-endgame</h1><div class="layout">
@@ -316,12 +356,37 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <dt>Analog audio</dt><dd id="analog">Unknown</dd>
 <dt>AC-3 audio</dt><dd id="ac3">Unknown</dd>
 <dt>DTS audio</dt><dd id="dts">Unknown</dd></dl></details></section>
-<section><h2>HPS CPU usage</h2><div id="cpu-grid">Waiting for a reading</div></section>
+<div class="side"><section id="health-section" hidden><h2>Signal health</h2>
+<div class="health-grid">
+<div class="health-card"><div class="health-lbl">Blanking noise</div><div id="h-noise" class="health-val">—</div><div id="h-noise-sub" class="health-sub muted">Waiting</div></div>
+<div class="health-card"><div class="health-lbl">RF dispersion</div><div id="h-rfeq" class="health-val">—</div><div id="h-rfeq-sub" class="health-sub muted">Waiting</div></div>
+<div class="health-card"><div class="health-lbl">Y/C alignment</div><div id="h-yc" class="health-val">—</div><div id="h-yc-sub" class="health-sub muted">Waiting</div></div>
+<div class="health-card"><div class="health-lbl">RF audio cancel</div><div id="h-rfsic" class="health-val">—</div><div id="h-rfsic-sub" class="health-sub muted">Waiting</div></div>
+</div>
+<div class="spark-wrap"><div class="spark-head"><span class="spark-legend"><span><i class="dot dot-noise"></i>Noise (IRE)</span><span><i class="dot dot-rho"></i>|RF tilt| (dB)</span></span><span id="h-range">60s window</span></div>
+<svg id="health-spark" viewBox="0 0 240 52" preserveAspectRatio="none" role="img" aria-label="60-second signal health history">
+<line x1="0" y1="10" x2="240" y2="10" stroke="#243444" stroke-width="1"/>
+<line x1="0" y1="26" x2="240" y2="26" stroke="#243444" stroke-width="1"/>
+<line x1="0" y1="42" x2="240" y2="42" stroke="#243444" stroke-width="1"/>
+<polygon id="spark-noise-area" points="" fill="rgba(152,226,210,0.14)"/>
+<polyline id="spark-rho" points="" fill="none" stroke="#f2b866" stroke-width="1.5" stroke-dasharray="3 2"/>
+<polyline id="spark-noise" points="" fill="none" stroke="#98e2d2" stroke-width="1.8"/>
+<circle id="spark-rho-dot" cx="-10" cy="-10" r="2.2" fill="#f2b866"/>
+<circle id="spark-noise-dot" cx="-10" cy="-10" r="2.5" fill="#98e2d2"/>
+</svg></div></section>
+<section><h2>HPS CPU usage</h2><div id="cpu-grid">Waiting for a reading</div></section></div>
 <div class="side"><section id="osd-section" hidden><h2>On-screen display</h2>
 <label class="check"><input type="checkbox" id="video-osd" disabled>Show HDMI status overlay</label>
 <p id="osd-status" class="feedback" role="status"></p></section>
 <section id="dnr-section" hidden><h2>Picture cleanup</h2>
-<div class="setting"><label for="dnr-y">Shadow bilateral (Y)</label>
+<div id="preset-wrap"><div class="preset-head"><label>Quick preset</label><span id="preset-active" class="preset-tag">Custom</span></div>
+<div class="preset-grid" role="group" aria-label="Picture presets">
+<button type="button" id="preset-default" class="preset-btn" data-preset="default" aria-pressed="false" disabled>Default</button>
+<button type="button" id="preset-noisy_clv" class="preset-btn" data-preset="noisy_clv" aria-pressed="false" disabled>Noisy CLV</button>
+<button type="button" id="preset-animation" class="preset-btn" data-preset="animation" aria-pressed="false" disabled>Animation</button>
+<button type="button" id="preset-raw" class="preset-btn" data-preset="raw" aria-pressed="false" disabled>Pure Raw</button>
+</div><p id="preset-status" class="feedback" role="status"></p></div>
+<div class="setting"><label for="dnr-y">Luma NR (Y)</label>
 <select id="dnr-y" disabled><option value="0">Off</option><option value="1">Low</option>
 <option value="2">Medium</option><option value="3">High</option></select></div>
 <div class="setting"><label for="dnr-c">Chroma NR (C-NR)</label>
@@ -446,15 +511,66 @@ el('rf-correction').addEventListener('change',async()=>{
   finally{correctionRevision++;correctionBusy=false;box.disabled=!token;}
 });
 let dnrBusy=false, dnrRevision=0;
+let lastDnr=null, lastCti=null, lastRfEq=null, lastFmWb=null, lastPhase2=null;
+let presetBusy=false;
+const PRESETS={
+  default:{label:'Default',dnr_y:1,dnr_c:2,dehalo:3,cti:2,rf_mtf:0,rf_eq:'auto',fm_wb:1,rfsic:1,yc_align:1,asym_iq:1,cfl:1,b5_wiener:1},
+  noisy_clv:{label:'Noisy CLV',dnr_y:2,dnr_c:3,dehalo:3,cti:2,rf_mtf:1,rf_eq:'auto',fm_wb:0,rfsic:1,yc_align:1,asym_iq:1,cfl:1,b5_wiener:1},
+  animation:{label:'Animation',dnr_y:1,dnr_c:2,dehalo:2,cti:3,rf_mtf:0,rf_eq:'auto',fm_wb:1,rfsic:1,yc_align:1,asym_iq:1,cfl:1,b5_wiener:1},
+  raw:{label:'Pure Raw',dnr_y:0,dnr_c:0,dehalo:0,cti:0,rf_mtf:0,rf_eq:'off',fm_wb:1,rfsic:0,yc_align:0,asym_iq:0,cfl:0,b5_wiener:0}
+};
+const presetIds=['preset-default','preset-noisy_clv','preset-animation','preset-raw'];
+function updatePresetHighlight(){
+  const enabled=Boolean(lastDnr)&&Boolean(token)&&!presetBusy&&!dnrBusy&&!ctiBusy&&!rfEqBusy&&!fmWbBusy&&!p2Busy;
+  let matched=null;
+  if(lastDnr){
+    for(const [k,p] of Object.entries(PRESETS)){
+      if(lastDnr.y_requested!==p.dnr_y||lastDnr.c_requested!==p.dnr_c||(lastDnr.dehalo_requested||0)!==p.dehalo||(lastDnr.rf_mtf_requested||0)!==p.rf_mtf)continue;
+      if(lastCti&&lastCti.requested!==p.cti)continue;
+      if(lastRfEq&&(lastRfEq.mode||'off')!==p.rf_eq)continue;
+      if(lastFmWb&&lastFmWb.requested!==p.fm_wb)continue;
+      if(lastPhase2&&(lastPhase2.rfsic!==p.rfsic||lastPhase2.yc_align!==p.yc_align||lastPhase2.asym_iq!==p.asym_iq||lastPhase2.cfl!==p.cfl||lastPhase2.b5_wiener!==p.b5_wiener))continue;
+      matched=k;break;
+    }
+  }
+  for(const id of presetIds){
+    const btn=el(id), key=btn.dataset.preset, on=key===matched;
+    btn.disabled=!enabled;
+    btn.classList.toggle('active',on);
+    btn.setAttribute('aria-pressed',on?'true':'false');
+  }
+  el('preset-active').textContent=matched?PRESETS[matched].label:'Custom';
+}
+async function applyPreset(name){
+  presetBusy=true;dnrRevision++;ctiRevision++;rfEqRevision++;fmWbRevision++;p2Revision++;
+  updatePresetHighlight();
+  el('preset-status').textContent='Applying '+PRESETS[name].label+'…';
+  try{
+    const r=await fetch('/api/video-preset',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({preset:name})});
+    if(!r.ok)throw Error();
+    const res=await r.json();
+    if(res.video_dnr)showDnr(res.video_dnr);
+    if(res.video_cti)showCti(res.video_cti);
+    if(res.video_rf_eq)showRfEq(res.video_rf_eq);
+    if(res.video_fm_wb)showFmWb(res.video_fm_wb);
+    if(res.video_phase2)showPhase2(res.video_phase2);
+    el('preset-status').textContent=PRESETS[name].label+' preset applied.';
+  }catch(e){el('preset-status').textContent='Could not apply picture preset.';}
+  finally{presetBusy=false;dnrRevision++;ctiRevision++;rfEqRevision++;fmWbRevision++;p2Revision++;updatePresetHighlight();}
+}
+for(const id of presetIds)el(id).addEventListener('click',()=>applyPreset(el(id).dataset.preset));
 function showDnr(state){
+  lastDnr=state;
   el('dnr-section').hidden=!state;
   const sy=el('dnr-y'), sc=el('dnr-c'), sd=el('dnr-dehalo'), sm=el('dnr-rf-mtf'), si=el('dnr-ire0');
-  sy.disabled=!state||!token||dnrBusy;
-  sc.disabled=!state||!token||dnrBusy;
-  sd.disabled=!state||!token||dnrBusy;
-  sm.disabled=!state||!token||dnrBusy;
-  si.disabled=!state||!token||dnrBusy;
-  if(!state)return;
+  sy.disabled=!state||!token||dnrBusy||presetBusy;
+  sc.disabled=!state||!token||dnrBusy||presetBusy;
+  sd.disabled=!state||!token||dnrBusy||presetBusy;
+  sm.disabled=!state||!token||dnrBusy||presetBusy;
+  si.disabled=!state||!token||dnrBusy||presetBusy;
+  if(!state){updatePresetHighlight();return;}
   sy.value=String(state.y_requested);
   sc.value=String(state.c_requested);
   sd.value=String(state.dehalo_requested||0);
@@ -466,10 +582,11 @@ function showDnr(state){
   const pending=state.y_requested!==state.y_applied||state.c_requested!==state.c_applied||dhReq!==dhApp||mtfReq!==mtfApp||ireReq!==ireApp;
   const active=state.y_applied!==0||state.c_applied!==0||dhApp!==0||mtfApp!==0||ireApp!==0;
   el('dnr-status').textContent=pending?'Switching at the next field boundary…':active?'Active':'Off';
+  updatePresetHighlight();
 }
 async function applyDnr(){
   const sy=el('dnr-y'), sc=el('dnr-c'), sd=el('dnr-dehalo'), sm=el('dnr-rf-mtf'), si=el('dnr-ire0');
-  dnrRevision++;dnrBusy=true;sy.disabled=true;sc.disabled=true;sd.disabled=true;sm.disabled=true;si.disabled=true;
+  dnrRevision++;dnrBusy=true;el('preset-status').textContent='';sy.disabled=true;sc.disabled=true;sd.disabled=true;sm.disabled=true;si.disabled=true;
   try{
     const r=await fetch('/api/video-dnr',{method:'POST',
       headers:{'Content-Type':'application/json','X-Endgame-Token':token},
@@ -477,7 +594,7 @@ async function applyDnr(){
     if(!r.ok)throw Error();
     showDnr(await r.json());
   }catch(e){el('dnr-status').textContent='Could not apply picture cleanup.';}
-  finally{dnrRevision++;dnrBusy=false;sy.disabled=!token;sc.disabled=!token;sd.disabled=!token;sm.disabled=!token;si.disabled=!token;}
+  finally{dnrRevision++;dnrBusy=false;sy.disabled=!token;sc.disabled=!token;sd.disabled=!token;sm.disabled=!token;si.disabled=!token;updatePresetHighlight();}
 }
 el('dnr-y').addEventListener('change',applyDnr);
 el('dnr-c').addEventListener('change',applyDnr);
@@ -486,16 +603,18 @@ el('dnr-rf-mtf').addEventListener('change',applyDnr);
 el('dnr-ire0').addEventListener('change',applyDnr);
 let ctiBusy=false, ctiRevision=0;
 function showCti(state){
+  lastCti=state;
   el('cti-setting').hidden=!state;
   const sel=el('dnr-cti');
-  sel.disabled=!state||!token||ctiBusy;
-  if(!state)return;
+  sel.disabled=!state||!token||ctiBusy||presetBusy;
+  if(!state){updatePresetHighlight();return;}
   sel.value=String(state.requested);
   el('cti-status').textContent=state.requested!==state.applied?'Switching at the next field boundary…':state.applied!==0?'Active':'Off';
+  updatePresetHighlight();
 }
 el('dnr-cti').addEventListener('change',async()=>{
   const sel=el('dnr-cti');
-  ctiRevision++;ctiBusy=true;sel.disabled=true;
+  ctiRevision++;ctiBusy=true;el('preset-status').textContent='';sel.disabled=true;
   try{
     const r=await fetch('/api/video-cti',{method:'POST',
       headers:{'Content-Type':'application/json','X-Endgame-Token':token},
@@ -503,14 +622,15 @@ el('dnr-cti').addEventListener('change',async()=>{
     if(!r.ok)throw Error();
     showCti(await r.json());
   }catch(e){el('cti-status').textContent='Could not apply chroma edge setting.';}
-  finally{ctiRevision++;ctiBusy=false;sel.disabled=!token;}
+  finally{ctiRevision++;ctiBusy=false;sel.disabled=!token;updatePresetHighlight();}
 });
 let rfEqBusy=false, rfEqRevision=0;
 function showRfEq(state){
+  lastRfEq=state;
   el('rf-eq-setting').hidden=!state;
   const sel=el('dnr-rf-eq');
-  sel.disabled=!state||!token||rfEqBusy;
-  if(!state)return;
+  sel.disabled=!state||!token||rfEqBusy||presetBusy;
+  if(!state){updatePresetHighlight();return;}
   sel.value=state.mode||'off';
   const tel=state.valid?` · ${state.rho_db.toFixed(1)} dB / ${state.dphi_deg.toFixed(1)}°`:' · Waiting for color burst';
   if(state.mode==='auto'){
@@ -518,10 +638,11 @@ function showRfEq(state){
   }else{
     el('rf-eq-status').textContent='Bypass'+tel;
   }
+  updatePresetHighlight();
 }
 el('dnr-rf-eq').addEventListener('change',async()=>{
   const sel=el('dnr-rf-eq');
-  rfEqRevision++;rfEqBusy=true;sel.disabled=true;
+  rfEqRevision++;rfEqBusy=true;el('preset-status').textContent='';sel.disabled=true;
   try{
     const r=await fetch('/api/video-rf-eq',{method:'POST',
       headers:{'Content-Type':'application/json','X-Endgame-Token':token},
@@ -529,20 +650,22 @@ el('dnr-rf-eq').addEventListener('change',async()=>{
     if(!r.ok)throw Error();
     showRfEq(await r.json());
   }catch(e){el('rf-eq-status').textContent='Could not apply RF dispersion EQ.';}
-  finally{rfEqRevision++;rfEqBusy=false;sel.disabled=!token;}
+  finally{rfEqRevision++;rfEqBusy=false;sel.disabled=!token;updatePresetHighlight();}
 });
 let fmWbBusy=false, fmWbRevision=0;
 function showFmWb(state){
+  lastFmWb=state;
   el('fm-wb-setting').hidden=!state;
   const sel=el('dnr-fm-wb');
-  sel.disabled=!state||!token||fmWbBusy;
-  if(!state)return;
+  sel.disabled=!state||!token||fmWbBusy||presetBusy;
+  if(!state){updatePresetHighlight();return;}
   sel.value=String(state.requested);
   el('fm-wb-status').textContent=state.requested!==state.applied?'Switching…':state.applied?'5.4 MHz Wideband active':'4.6 MHz Standard';
+  updatePresetHighlight();
 }
 el('dnr-fm-wb').addEventListener('change',async()=>{
   const sel=el('dnr-fm-wb');
-  fmWbRevision++;fmWbBusy=true;sel.disabled=true;
+  fmWbRevision++;fmWbBusy=true;el('preset-status').textContent='';sel.disabled=true;
   try{
     const r=await fetch('/api/video-fm-wb',{method:'POST',
       headers:{'Content-Type':'application/json','X-Endgame-Token':token},
@@ -550,14 +673,15 @@ el('dnr-fm-wb').addEventListener('change',async()=>{
     if(!r.ok)throw Error();
     showFmWb(await r.json());
   }catch(e){el('fm-wb-status').textContent='Could not apply FM bandwidth setting.';}
-  finally{fmWbRevision++;fmWbBusy=false;sel.disabled=!token;}
+  finally{fmWbRevision++;fmWbBusy=false;sel.disabled=!token;updatePresetHighlight();}
 });
 let p2Busy=false, p2Revision=0;
 const p2Ids=['p2-rfsic','p2-yc-align','p2-asym-iq','p2-cfl','p2-b5-wiener'];
 function showPhase2(state){
+  lastPhase2=state;
   el('phase2-setting').hidden=!state;
-  for(const id of p2Ids)el(id).disabled=!state||!token||p2Busy;
-  if(!state)return;
+  for(const id of p2Ids)el(id).disabled=!state||!token||p2Busy||presetBusy;
+  if(!state){updatePresetHighlight();return;}
   el('p2-rfsic').checked=Boolean(state.rfsic);
   el('p2-yc-align').checked=Boolean(state.yc_align);
   el('p2-asym-iq').checked=Boolean(state.asym_iq);
@@ -569,9 +693,10 @@ function showPhase2(state){
   const carr=(state.carr_l_ok?'L':'')+(state.carr_l_ok&&state.carr_r_ok?'+':'')+(state.carr_r_ok?'R':'');
   const sicStr=state.rfsic?(state.lms_locked?`RF-SIC locked (${carr||'—'})`:state.rfsic_active?`RF-SIC training (${carr||'—'})`:'RF-SIC waiting'):'RF-SIC off';
   el('phase2-status').textContent=`${ycStr} · ${b5Str} · ${sicStr}`;
+  updatePresetHighlight();
 }
 async function applyPhase2(){
-  p2Revision++;p2Busy=true;for(const id of p2Ids)el(id).disabled=true;
+  p2Revision++;p2Busy=true;el('preset-status').textContent='';for(const id of p2Ids)el(id).disabled=true;
   try{
     const r=await fetch('/api/video-phase2',{method:'POST',
       headers:{'Content-Type':'application/json','X-Endgame-Token':token},
@@ -584,10 +709,84 @@ async function applyPhase2(){
       })});
     if(!r.ok)throw Error();
     showPhase2(await r.json());
-  }catch(e){el('phase2-status').textContent='Could not apply v2.0 PQ settings.';}
-  finally{p2Revision++;p2Busy=false;for(const id of p2Ids)el(id).disabled=!token;}
+  }catch(e){el('phase2-status').textContent='Could not apply Advanced PQ settings.';}
+  finally{p2Revision++;p2Busy=false;for(const id of p2Ids)el(id).disabled=!token;updatePresetHighlight();}
 }
 for(const id of p2Ids)el(id).addEventListener('change',applyPhase2);
+const healthHist=[];
+function drawSparkline(){
+  const W=240, H=52, pad=5, n=healthHist.length;
+  const peakNoise=Math.max(0,...healthHist.map(h=>h.noise??0));
+  const peakRho=Math.max(0,...healthHist.map(h=>h.rho??0));
+  const maxNoise=Math.max(2.0,Math.ceil(peakNoise*1.3*2)/2);
+  const maxRho=Math.max(18.0,Math.ceil(peakRho*1.2/2)*2);
+  const xAt=i=>n<=1?W-pad:pad+(i/(n-1))*(W-2*pad);
+  const yAt=(v,mx)=>H-pad-(Math.min(Math.max(v,0),mx)/mx)*(H-2*pad);
+  const nPts=[], rPts=[];
+  for(let i=0;i<n;i++){
+    const x=xAt(i);
+    if(healthHist[i].noise!==null)nPts.push([x,yAt(healthHist[i].noise,maxNoise)]);
+    if(healthHist[i].rho!==null)rPts.push([x,yAt(healthHist[i].rho,maxRho)]);
+  }
+  const fmt=pts=>pts.map(p=>p[0].toFixed(1)+','+p[1].toFixed(1)).join(' ');
+  const nPoly=el('spark-noise'), nArea=el('spark-noise-area'), nDot=el('spark-noise-dot');
+  const rPoly=el('spark-rho'), rDot=el('spark-rho-dot');
+  if(nPts.length>=2){
+    nPoly.setAttribute('points',fmt(nPts));
+    nArea.setAttribute('points',`${nPts[0][0].toFixed(1)},${(H-pad).toFixed(1)} ${fmt(nPts)} ${nPts[nPts.length-1][0].toFixed(1)},${(H-pad).toFixed(1)}`);
+  }else if(nPts.length===1){
+    const y=nPts[0][1].toFixed(1);
+    nPoly.setAttribute('points',`${pad},${y} ${W-pad},${y}`);
+    nArea.setAttribute('points',`${pad},${H-pad} ${pad},${y} ${W-pad},${y} ${W-pad},${H-pad}`);
+  }else{nPoly.setAttribute('points','');nArea.setAttribute('points','');}
+  if(nPts.length){const last=nPts[nPts.length-1];nDot.setAttribute('cx',last[0].toFixed(1));nDot.setAttribute('cy',last[1].toFixed(1));}
+  else{nDot.setAttribute('cx','-10');nDot.setAttribute('cy','-10');}
+  if(rPts.length>=2){rPoly.setAttribute('points',fmt(rPts));}
+  else if(rPts.length===1){const y=rPts[0][1].toFixed(1);rPoly.setAttribute('points',`${pad},${y} ${W-pad},${y}`);}
+  else{rPoly.setAttribute('points','');}
+  if(rPts.length){const last=rPts[rPts.length-1];rDot.setAttribute('cx',last[0].toFixed(1));rDot.setAttribute('cy',last[1].toFixed(1));}
+  else{rDot.setAttribute('cx','-10');rDot.setAttribute('cy','-10');}
+  el('h-range').textContent=`0–${maxNoise.toFixed(1)} IRE · 0–${maxRho.toFixed(0)} dB`;
+}
+function showSignalHealth(s){
+  const eq=s.video_rf_eq, p2=s.video_phase2;
+  el('health-section').hidden=!eq&&!p2;
+  if(!eq&&!p2)return;
+  const nVal=el('h-noise'), nSub=el('h-noise-sub');
+  if(p2){
+    nVal.textContent=`${p2.b5_noise_ire.toFixed(2)} IRE`;
+    nSub.textContent=p2.b5_wiener?`Adaptive DNR · slope ${p2.b5_slope}`:`Measured · DNR off`;
+    nSub.className='health-sub'+(p2.b5_noise_ire>2.5?' warn':p2.b5_wiener?'':' muted');
+  }else{nVal.textContent='—';nSub.textContent='Unavailable';nSub.className='health-sub muted';}
+  const eVal=el('h-rfeq'), eSub=el('h-rfeq-sub');
+  if(eq&&eq.valid){
+    eVal.textContent=`${eq.rho_db.toFixed(1)} dB · ${eq.dphi_deg.toFixed(1)}°`;
+    eSub.textContent=eq.mode==='auto'?(eq.applied?`Auto locked (${Math.round(eq.coherence*100)}% coh)`:'Auto tracking'):'Bypass';
+    eSub.className='health-sub'+(eq.mode==='auto'?(eq.applied?'':' warn'):' muted');
+  }else if(eq){
+    eVal.textContent='No burst';
+    eSub.textContent=eq.mode==='auto'?'Waiting for color burst':'Bypass';
+    eSub.className='health-sub muted';
+  }else{eVal.textContent='—';eSub.textContent='Unavailable';eSub.className='health-sub muted';}
+  const yVal=el('h-yc'), ySub=el('h-yc-sub');
+  if(p2){
+    const sg=p2.yc_shift_px>=0?'+':'';
+    yVal.textContent=`${sg}${p2.yc_shift_px.toFixed(2)} px`;
+    ySub.textContent=!p2.yc_align?'Bypass':p2.yc_locked?'Locked':'Tracking';
+    ySub.className='health-sub'+(!p2.yc_align?' muted':p2.yc_locked?'':' warn');
+  }else{yVal.textContent='—';ySub.textContent='Unavailable';ySub.className='health-sub muted';}
+  const rVal=el('h-rfsic'), rSub=el('h-rfsic-sub');
+  if(p2){
+    const carr=(p2.carr_l_ok?'L':'')+(p2.carr_l_ok&&p2.carr_r_ok?'+':'')+(p2.carr_r_ok?'R':'');
+    if(!p2.rfsic){rVal.textContent='Off';rSub.textContent='Bypass';rSub.className='health-sub muted';}
+    else if(p2.lms_locked){rVal.textContent=`Locked (${carr||'—'})`;rSub.textContent=`L ${p2.wl_mag_ire.toFixed(1)} · R ${p2.wr_mag_ire.toFixed(1)} IRE`;rSub.className='health-sub';}
+    else if(p2.rfsic_active){rVal.textContent=`Training (${carr||'—'})`;rSub.textContent='Converging';rSub.className='health-sub warn';}
+    else{rVal.textContent='Waiting';rSub.textContent='No FM carriers';rSub.className='health-sub muted';}
+  }else{rVal.textContent='—';rSub.textContent='Unavailable';rSub.className='health-sub muted';}
+  healthHist.push({noise:p2?p2.b5_noise_ire:null,rho:(eq&&eq.valid)?Math.abs(eq.rho_db):null});
+  if(healthHist.length>30)healthHist.shift();
+  drawSparkline();
+}
 let changingRate=false;
 function showVideo(rate){el('video-section').hidden=!rate;if(!rate)return;el('video-rate').disabled=changingRate||!token;
 el('video-rate').value=String(rate.requested);
@@ -770,6 +969,7 @@ if(!ctiBusy&&ctiRev===ctiRevision)showCti(s.video_cti);
 if(!rfEqBusy&&rfEqRev===rfEqRevision)showRfEq(s.video_rf_eq);
 if(!fmWbBusy&&fmWbRev===fmWbRevision)showFmWb(s.video_fm_wb);
 if(!p2Busy&&p2Rev===p2Revision)showPhase2(s.video_phase2);
+showSignalHealth(s);
 if(!deintBusy&&deintRev===deintRevision)showDeint(s.video_deint);
 if(!osdBusy&&osdRev===osdRevision)showOsd(s.video_osd);
 if(!sourceDirty)el('preference').value=s.preference;
@@ -779,8 +979,8 @@ el('selected').textContent=s.selected?(s.selected==='digital'?'Digital':s.select
 el('vbi').textContent=s.vbi?s.vbi.summary:'Unavailable';
 el('state').textContent=s.state;for(const k of ['analog','digital','ac3','dts'])el(k).textContent=(s.sources[k]&&s.sources[k].reason)||'Unknown';
 el('notice').textContent=s.switching_available?s.message:'Playback status is unavailable. Audio preferences can still be saved.';}catch(e){if(request!==refreshVersion)return;token=null;showCpu({});
-for(const id of ['preference','save','ac3-output','dts-output','analog-cx','resampler','analog-resampler','ethadc-save','video-rate','rf-correction','dnr-y','dnr-c','dnr-cti','dnr-dehalo','dnr-rf-mtf','dnr-rf-eq','dnr-fm-wb','p2-rfsic','p2-yc-align','p2-asym-iq','p2-cfl','p2-b5-wiener','dnr-ire0','reset-bwdif','video-osd'])el(id).disabled=true;
-for(const id of ['ac3-output-status','dts-output-status','analog-cx-status','resampler-status','analog-resampler-status','video-status','ethadc-status','correction-status','dnr-status','cti-status','rf-eq-status','fm-wb-status','phase2-status','osd-status'])el(id).textContent='Status unavailable.';
+for(const id of ['preference','save','ac3-output','dts-output','analog-cx','resampler','analog-resampler','ethadc-save','video-rate','rf-correction','preset-default','preset-noisy_clv','preset-animation','preset-raw','dnr-y','dnr-c','dnr-cti','dnr-dehalo','dnr-rf-mtf','dnr-rf-eq','dnr-fm-wb','p2-rfsic','p2-yc-align','p2-asym-iq','p2-cfl','p2-b5-wiener','dnr-ire0','reset-bwdif','video-osd'])el(id).disabled=true;
+for(const id of ['ac3-output-status','dts-output-status','analog-cx-status','resampler-status','analog-resampler-status','video-status','ethadc-status','correction-status','preset-status','dnr-status','cti-status','rf-eq-status','fm-wb-status','phase2-status','osd-status'])el(id).textContent='Status unavailable.';
 el('state').textContent='Disconnected';el('rf-source').textContent='Unknown';el('selected').textContent='Unknown';el('vbi').textContent='Unknown';el('deint').textContent='Unknown';el('bwdif-fallbacks').textContent='—';for(const k of ['analog','digital','ac3','dts'])el(k).textContent='Unknown';
 el('notice').textContent='Cannot reach the device. Status is unavailable.';}}
 el('preference').addEventListener('change',()=>{sourceDirty=true;el('save').disabled=!token;el('source-feedback').textContent='Unsaved change.';});
@@ -1395,7 +1595,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.valid_host():
             return self.reply(403, {"error": "Use the device address"})
-        if self.path not in ("/api/preference", "/api/resampler", "/api/ac3-output", "/api/dts-output", "/api/analog-cx", '/api/rf/capture', '/api/rf/discard', '/api/video-rate', '/api/rf-correction', '/api/video-dnr', '/api/video-cti', '/api/video-rf-eq', '/api/video-fm-wb', '/api/video-phase2', '/api/video-deint/reset', '/api/video-osd', '/api/ethadc'):
+        if self.path not in ("/api/preference", "/api/resampler", "/api/ac3-output", "/api/dts-output", "/api/analog-cx", '/api/rf/capture', '/api/rf/discard', '/api/video-rate', '/api/rf-correction', '/api/video-dnr', '/api/video-cti', '/api/video-rf-eq', '/api/video-fm-wb', '/api/video-phase2', '/api/video-preset', '/api/video-deint/reset', '/api/video-osd', '/api/ethadc'):
             return self.reply(404, {"error": "Not found"})
         if not secrets.compare_digest(self.headers.get("X-Endgame-Token", ""), self.server.token):
             return self.reply(403, {"error": "Reload this device page"})
@@ -1596,6 +1796,116 @@ class Handler(BaseHTTPRequestHandler):
                 if b5_wiener == 1:
                     self.server.ensure_rf_eq_thread()
                 return self.reply(200, state)
+            if self.path == '/api/video-preset':
+                if (not isinstance(data, dict) or set(data) != {'preset'} or
+                        type(data['preset']) is not str or data['preset'] not in PICTURE_PRESETS):
+                    return self.reply(400, {'error': 'Expected preset default, noisy_clv, animation, or raw'})
+                name = data['preset']
+                p = PICTURE_PRESETS[name]
+                save_kwargs = {}
+                with self.server.video_dnr_lock:
+                    cur_dnr = self.server.dnr_state(self.server.video_dnr_path)
+                    if cur_dnr is None:
+                        return self.reply(409, {'error': 'Picture preset controls are unavailable'})
+                    ire0_mode = cur_dnr['ire0_requested']
+                    try:
+                        self.server.video_dnr_path.write_text(
+                            f"{p['dnr_y']} {p['dnr_c']} {p['dehalo']} {p['rf_mtf']} {ire0_mode}\n"
+                        )
+                    except OSError:
+                        return self.reply(503, {'error': 'Preset DNR write failed'})
+                    dnr_st = self.server.dnr_state(self.server.video_dnr_path)
+                if (dnr_st is None or dnr_st['y_requested'] != p['dnr_y'] or
+                        dnr_st['c_requested'] != p['dnr_c'] or
+                        dnr_st['dehalo_requested'] != p['dehalo'] or
+                        dnr_st['rf_mtf_requested'] != p['rf_mtf'] or
+                        dnr_st['ire0_requested'] != ire0_mode):
+                    return self.reply(503, {'error': 'Preset DNR readback failed'})
+                save_kwargs.update(dnr_y=p['dnr_y'], dnr_c=p['dnr_c'], dehalo=p['dehalo'],
+                                   rf_mtf=p['rf_mtf'], ire0=ire0_mode)
+                cti_st = None
+                with self.server.video_cti_lock:
+                    if self.server.cti_state(self.server.video_cti_path) is not None:
+                        try:
+                            self.server.video_cti_path.write_text(f"{p['cti']}\n")
+                        except OSError:
+                            return self.reply(503, {'error': 'Preset CTI write failed'})
+                        cti_st = self.server.cti_state(self.server.video_cti_path)
+                        if cti_st is None or cti_st['requested'] != p['cti']:
+                            return self.reply(503, {'error': 'Preset CTI readback failed'})
+                        save_kwargs['cti'] = p['cti']
+                fm_wb_st = None
+                with self.server.video_fm_wb_lock:
+                    if self.server.switch_state(self.server.video_fm_wb_path) is not None:
+                        try:
+                            self.server.video_fm_wb_path.write_text(f"{p['fm_wb']}\n")
+                        except OSError:
+                            return self.reply(503, {'error': 'Preset FM bandwidth write failed'})
+                        fm_wb_st = self.server.switch_state(self.server.video_fm_wb_path)
+                        if fm_wb_st is None or fm_wb_st['requested'] != p['fm_wb']:
+                            return self.reply(503, {'error': 'Preset FM bandwidth readback failed'})
+                        save_kwargs['fm_wb'] = p['fm_wb']
+                rf_eq_avail = False
+                with self.server.video_rf_eq_lock:
+                    try:
+                        parse_video_rf_eq_sysfs(self.server.video_rf_eq_path.read_text())
+                        rf_eq_avail = True
+                    except (OSError, ValueError):
+                        rf_eq_avail = False
+                    if rf_eq_avail:
+                        save_kwargs['rf_eq'] = p['rf_eq']
+                p2_st = None
+                with self.server.video_phase2_lock:
+                    if self.server.phase2_state(self.server.video_phase2_path) is not None:
+                        slope = self.server._p2_last_slope
+                        if p['b5_wiener'] == 1:
+                            try:
+                                tel = parse_video_rf_eq_sysfs(self.server.video_rf_eq_path.read_text())
+                                if tel.valid:
+                                    slope = rho_db_to_b5_slope(tel.rho_db)
+                            except (OSError, ValueError):
+                                pass
+                        try:
+                            self.server.video_phase2_path.write_text(
+                                f"{p['rfsic']} {p['yc_align']} {p['asym_iq']} {p['cfl']} {p['b5_wiener']} {slope}\n"
+                            )
+                        except OSError:
+                            return self.reply(503, {'error': 'Preset Advanced PQ write failed'})
+                        p2_st = self.server.phase2_state(self.server.video_phase2_path)
+                        if (p2_st is None or p2_st['rfsic'] != p['rfsic'] or
+                                p2_st['yc_align'] != p['yc_align'] or p2_st['asym_iq'] != p['asym_iq'] or
+                                p2_st['cfl'] != p['cfl'] or p2_st['b5_wiener'] != p['b5_wiener']):
+                            return self.reply(503, {'error': 'Preset Advanced PQ readback failed'})
+                        self.server._p2_last_slope = slope
+                        save_kwargs.update(rfsic=p['rfsic'], yc_align=p['yc_align'],
+                                           asym_iq=p['asym_iq'], cfl=p['cfl'], b5_wiener=p['b5_wiener'])
+                try:
+                    self.server.settings.save(**save_kwargs)
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist picture preset'})
+                rf_eq_st = None
+                if rf_eq_avail:
+                    with self.server.video_rf_eq_lock:
+                        self.server.rf_eq_ctrl.reset()
+                        if p['rf_eq'] == 'off':
+                            try:
+                                self.server.video_rf_eq_path.write_text('0\n')
+                            except OSError:
+                                return self.reply(503, {'error': 'Preset RF dispersion EQ write failed'})
+                        else:
+                            self.server._rf_eq_step_locked()
+                            self.server.ensure_rf_eq_thread()
+                    rf_eq_st = self.server.video_rf_eq()
+                if p2_st is not None and p['b5_wiener'] == 1:
+                    self.server.ensure_rf_eq_thread()
+                return self.reply(200, dict(
+                    preset=name,
+                    video_dnr=dnr_st,
+                    video_cti=cti_st,
+                    video_rf_eq=rf_eq_st,
+                    video_fm_wb=fm_wb_st,
+                    video_phase2=p2_st,
+                ))
             if self.path == '/api/rf-correction':
                 if not isinstance(data, dict) or set(data) != {'enabled'} or type(data['enabled']) is not bool:
                     return self.reply(400, {'error': 'Expected a boolean enabled value'})

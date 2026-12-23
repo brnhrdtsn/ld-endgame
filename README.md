@@ -37,12 +37,12 @@ Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-
 - **10-bit Broadcast Deinterlacing & Scaling (`v1.1.0`):** Full 10-bit YCbCr 4:4:4 DDR framebuffer + scaler path, 2:3 film IVTC weave with per-row 60i detection, 3-field BWDIF v7 fallback (live mode + fallback counter on web UI & OSD), and Direct720 Q12 Lanczos-2 + anti-ringing scaling with Bayer dither to 720p59.94.
 - **Full LaserDisc Audio Suite:** Glitch-free 44.1 kHz / 48 kHz muxed MCLK supporting analog FM stereo (with Philips VBI-driven CX noise reduction), EFM digital PCM stereo, AC-3 RF (2.0 LPCM or 5.1 IEC 61937 bitstream @ 48 kHz), and DTS-LD (2.0 LPCM or 5.1 bitstream).
 - **Standalone Appliance UX:** Cold-boots directly from onboard QSPI flash + microSD (`SW5`: `OFF / ON / ON`) with no PC attached. Unified HDMI text OSD (`fpga/rtl/video_text_osd.sv`) displays top-right **`ld-endgame`** + amber **`Booting...`** during startup, transitioning automatically to the live cyan **`<ip>:8080`** web address once ready, plus a web-toggleable live status overlay (CAV frame / CLV timecode, chapter, side, CX, IVTC/BWDIF mode & fallbacks, audio track, DNR/CTI).
-- **Browser Control Dashboard (`hps/audio_web.py`):** Audio source preference, resampler quality, AC-3/DTS output mode, CX expander, RF Auto-EQ, 5.4 MHz wideband FM, advanced PQ controls (RF audio sideband canceller, Y/C align, Wide-I/Narrow-Q, Chroma-from-Luma, Adaptive FM Luma DNR + live blanking noise floor readout), Y/C DNR, de-halo, CTI, RF MTF, 0 IRE setup, live Philips VBI readout, IVTC/BWDIF fallback counter + reset, HDMI OSD toggle, and ETHADC UDP streaming.
+- **Browser Control Dashboard (`hps/audio_web.py`):** One-tap picture presets (**Default**, **Noisy CLV**, **Animation**, **Pure Raw**, preserving NTSC black-level setup), live **Signal health** panel with a 60-second rolling SVG sparkline (blanking noise floor, RF dispersion sideband balance/phase, Y/C alignment, and RF audio sideband canceller lock), audio source preference, resampler quality, AC-3/DTS output mode, CX expander, RF Auto-EQ, 5.4 MHz wideband FM, advanced PQ controls (RF audio sideband canceller, Y/C align, Wide-I/Narrow-Q, Chroma-from-Luma, Adaptive FM Luma DNR), Y/C DNR, de-halo, CTI, RF MTF, 0 IRE setup, live Philips VBI readout, IVTC/BWDIF fallback counter + reset, HDMI OSD toggle, and ETHADC UDP streaming.
 
 ### Mobile Web Dashboard (`http://<device-ip>:8080`)
 
 <p align="center">
-  <img src="docs/images/web-dashboard-mobile.png" alt="ld-endgame mobile web dashboard showing Playback Status, HPS CPU usage, HDMI OSD toggle, Picture Cleanup, Audio Settings, and ETHADC streaming" width="840">
+  <img src="docs/images/web-dashboard-mobile.png" alt="ld-endgame mobile web dashboard showing Playback Status, live Signal Health with 60s sparkline, HPS CPU usage, HDMI OSD toggle, Picture Cleanup with Quick Presets and v1.1 Advanced PQ controls, Audio Settings, and ETHADC streaming" width="840">
 </p>
 
 ---

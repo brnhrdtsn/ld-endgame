@@ -852,4 +852,113 @@ class WebTests(unittest.TestCase):
         self.assertIn(b"p2-b5-wiener", page)
         self.assertIn(b"/api/video-phase2", js)
 
+    def test_video_presets_and_signal_health_ui(self):
+        status = json.loads(self.request("GET", "/api/status")[1])
+        headers = {"X-Endgame-Token": status["token"], "Content-Type": "application/json"}
+        # Unavailable when video_dnr sysfs is absent
+        self.assertEqual(self.request("POST", "/api/video-preset", '{"preset":"default"}', headers)[0], 409)
+
+        dnr_path = self.path.parent / "video_dnr"
+        cti_path = self.path.parent / "video_cti"
+        rf_eq_path = self.path.parent / "video_rf_eq"
+        fm_wb_path = self.path.parent / "video_fm_wb"
+        p2_path = self.path.parent / "video_phase2"
+        # Start with NTSC-J 0 IRE (ire0=1) to verify presets preserve black-level setup!
+        dnr_path.write_text("0 0 0 0 0 0 0 0 1 1\n")
+        cti_path.write_text("0 0\n")
+        rf_eq_path.write_text("0 0 1 100000 500000 10000 14142 -14142\n")
+        fm_wb_path.write_text("0 0\n")
+        p2_path.write_text("0 0 0 0 0 4 1 -2 70 0 0 3 0 0\n")
+        self.server.video_dnr_path = dnr_path
+        self.server.video_cti_path = cti_path
+        self.server.video_rf_eq_path = rf_eq_path
+        self.server.video_fm_wb_path = fm_wb_path
+        self.server.video_phase2_path = p2_path
+
+        # Validation & CSRF checks
+        for bad in ('{}', '{"preset":"unknown"}', '{"preset":1}', '{"preset":"default","extra":1}'):
+            self.assertEqual(self.request("POST", "/api/video-preset", bad, headers)[0], 400)
+        self.assertEqual(self.request("POST", "/api/video-preset", '{"preset":"default"}',
+                                      headers | {"X-Endgame-Token": "wrong"})[0], 403)
+        self.assertEqual(self.request("POST", "/api/video-preset", '{"preset":"default"}',
+                                      headers | {"Origin": "http://other.invalid"})[0], 403)
+
+        orig_write = Path.write_text
+        def fake_write(p, text, *a, **kw):
+            t = text.strip()
+            if p == dnr_path:
+                y, c, dh, mtf, ire0 = map(int, t.split())
+                return orig_write(p, f"{y} {c} {y} {c} {dh} {dh} {mtf} {mtf} {ire0} {ire0}\n", *a, **kw)
+            if p == cti_path:
+                v = int(t)
+                return orig_write(p, f"{v} {v}\n", *a, **kw)
+            if p == fm_wb_path:
+                v = int(t)
+                return orig_write(p, f"{v} {v}\n", *a, **kw)
+            if p == rf_eq_path:
+                if t.startswith("apply "):
+                    return orig_write(p, "1 1 1 100000 500000 10000 14142 -14142\n", *a, **kw)
+                return orig_write(p, "0 0 1 100000 500000 10000 14142 -14142\n", *a, **kw)
+            if p == p2_path:
+                r, y, a_iq, cfl, b5, sl = t.split()
+                return orig_write(p, f"{r} {y} {a_iq} {cfl} {b5} {sl} 1 2 70 {r} {r} 3 64 32\n", *a, **kw)
+            return orig_write(p, text, *a, **kw)
+
+        with patch.object(Path, "write_text", fake_write):
+            # 1. Apply Default preset -> preserves ire0=1
+            code, body = self.request("POST", "/api/video-preset", '{"preset":"default"}', headers)
+            self.assertEqual(code, 200)
+            res = json.loads(body)
+            self.assertEqual(res["preset"], "default")
+            self.assertEqual((res["video_dnr"]["y_requested"], res["video_dnr"]["c_requested"],
+                              res["video_dnr"]["dehalo_requested"], res["video_dnr"]["rf_mtf_requested"],
+                              res["video_dnr"]["ire0_requested"]), (1, 2, 3, 0, 1))
+            self.assertEqual(res["video_cti"]["requested"], 2)
+            self.assertEqual(res["video_rf_eq"]["mode"], "auto")
+            self.assertEqual(res["video_fm_wb"]["requested"], 1)
+            self.assertEqual((res["video_phase2"]["rfsic"], res["video_phase2"]["yc_align"],
+                              res["video_phase2"]["asym_iq"], res["video_phase2"]["cfl"],
+                              res["video_phase2"]["b5_wiener"]), (1, 1, 1, 1, 1))
+
+            # 2. Apply Noisy CLV preset -> outer CLV MTF + 4.6 MHz standard FM + stronger NR, still preserves ire0=1
+            code, body = self.request("POST", "/api/video-preset", '{"preset":"noisy_clv"}', headers)
+            self.assertEqual(code, 200)
+            res = json.loads(body)
+            self.assertEqual((res["video_dnr"]["y_requested"], res["video_dnr"]["c_requested"],
+                              res["video_dnr"]["dehalo_requested"], res["video_dnr"]["rf_mtf_requested"],
+                              res["video_dnr"]["ire0_requested"]), (2, 3, 3, 1, 1))
+            self.assertEqual(res["video_fm_wb"]["requested"], 0)
+
+            # 3. Apply Animation preset -> CTI High (3), De-Halo Med (2)
+            code, body = self.request("POST", "/api/video-preset", '{"preset":"animation"}', headers)
+            self.assertEqual(code, 200)
+            res = json.loads(body)
+            self.assertEqual((res["video_dnr"]["dehalo_requested"], res["video_cti"]["requested"]), (2, 3))
+
+            # 4. Apply Pure Raw preset -> all NR & Advanced PQ off, 5.4 MHz wideband kept, ire0=1 preserved
+            code, body = self.request("POST", "/api/video-preset", '{"preset":"raw"}', headers)
+            self.assertEqual(code, 200)
+            res = json.loads(body)
+            self.assertEqual((res["video_dnr"]["y_requested"], res["video_dnr"]["c_requested"],
+                              res["video_dnr"]["dehalo_requested"], res["video_dnr"]["ire0_requested"]), (0, 0, 0, 1))
+            self.assertEqual(res["video_cti"]["requested"], 0)
+            self.assertEqual(res["video_rf_eq"]["mode"], "off")
+            self.assertEqual(res["video_fm_wb"]["requested"], 1)
+            self.assertEqual((res["video_phase2"]["rfsic"], res["video_phase2"]["b5_wiener"]), (0, 0))
+
+        # Verify settings persistence matches last applied preset (raw + preserved ire0=1)
+        reloaded = Settings(self.path)
+        self.assertEqual((reloaded.dnr_y, reloaded.dnr_c, reloaded.dehalo, reloaded.cti,
+                          reloaded.rf_eq, reloaded.fm_wb, reloaded.rfsic, reloaded.b5_wiener, reloaded.ire0),
+                         (0, 0, 0, 0, "off", 1, 0, 0, 1))
+
+        # Verify UI contains preset buttons and Signal health sparkline markup/JS
+        page = self.request("GET", "/")[1]
+        js = self.request("GET", "/app.js")[1]
+        for marker in (b"preset-default", b"preset-noisy_clv", b"preset-animation", b"preset-raw",
+                       b"Signal health", b"health-spark", b"spark-noise", b"spark-rho"):
+            self.assertIn(marker, page)
+        self.assertIn(b"/api/video-preset", js)
+        self.assertIn(b"drawSparkline", js)
+
 if __name__ == "__main__": unittest.main()
