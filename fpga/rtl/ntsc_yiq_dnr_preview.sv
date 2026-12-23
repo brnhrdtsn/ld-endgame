@@ -490,7 +490,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
       default: ;
      endcase
     end
-    if (p2_raw < 17'd32)       p2_cl = 8'd32;
+    if (p2_raw < 17'd8)        p2_cl = 8'd8;
     else if (p2_raw > 17'd255) p2_cl = 8'd255;
     else                       p2_cl = p2_raw[7:0];
     if (p2_hit) bp_meas_p2 <= p2_cl;
@@ -519,10 +519,11 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
      next_q6 = bp_s2_meas;
      bp_ever_locked <= 1'b1;
     end else begin
-     logic signed [9:0] d_ema;
-     d_ema = (10'($signed({2'd0, bp_s2_meas})) - 10'($signed({2'd0, sig_h0_q6}))) >>> 2;
-     next_q6 = 8'($signed({2'd0, sig_h0_q6}) + d_ema);
-     if (next_q6 < 8'd32) next_q6 = 8'd32;
+     logic signed [9:0] diff_q6, d_ema, sum_q6;
+     diff_q6 = 10'($signed({2'd0, bp_s2_meas})) - 10'($signed({2'd0, sig_h0_q6}));
+     d_ema   = (diff_q6 + (diff_q6[9] ? 10'sd1 : 10'sd2)) >>> 2;
+     sum_q6  = 10'($signed({2'd0, sig_h0_q6})) + d_ema;
+     next_q6 = (sum_q6 < 10'sd8) ? 8'd8 : (sum_q6 > 10'sd255) ? 8'd255 : sum_q6[7:0];
     end
     sig_h0_q6  <= next_q6;
     bp_updated <= 1'b1;
@@ -1295,7 +1296,11 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
        case (y_mode_active)
         2'd1:    f_b5_n2_base <= {3'd0, sig2_h0_q8[11:1]};
         2'd2:    f_b5_n2_base <= {1'd0, sig2_h0_q8, 1'b0};
-        2'd3:    f_b5_n2_base <= {sig2_h0_q8, 2'b00} + {3'd0, sig2_h0_q8[11:1]};
+        2'd3: begin
+         logic [14:0] n2_hi;
+         n2_hi = {1'b0, sig2_h0_q8, 2'b00} + {4'd0, sig2_h0_q8[11:1]};
+         f_b5_n2_base <= n2_hi[14] ? 14'd16383 : n2_hi[13:0];
+        end
         default: f_b5_n2_base <= 14'd0;
        endcase
        f_luma_gain <= e_luma_gain; f_chroma_gain <= e_chroma_gain;

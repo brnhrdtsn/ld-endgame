@@ -105,7 +105,8 @@ module yc_auto_align #(
     logic signed [8:0]  shift_ema_q5;
     logic signed [5:0]  tracked_shift_q3;
     logic               tracked_locked;
-    logic signed [5:0]  line_shift_q3; // latched once per line at in_pixel==0
+    logic [1:0]         mono_cnt;      // consecutive monochrome fields (unlocks after 2 B&W fields)
+    logic signed [5:0]  line_shift_q3; // latched once per line at in_pixel==0 (includes yc_align_en)
 
     assign yc_shift_q3 = tracked_shift_q3;
     assign yc_locked   = tracked_locked;
@@ -122,7 +123,7 @@ module yc_auto_align #(
     wire emit_now   = cr_ph && advance && ((accept_in && line_active && (in_pixel >= 10'd6)) || flushing);
 
     // Shared 1-channel Catmull-Rom integer tap select (cr_ph=0 -> I, cr_ph=1 -> Q -> HALF the logic & DSPs!)
-    wire signed [5:0] eff_shift_q3 = yc_align_en ? line_shift_q3 : 6'sd0;
+    wire signed [5:0] eff_shift_q3 = line_shift_q3;
     wire signed [2:0] d_int_s      = eff_shift_q3[5:3]; // -3..+3
     wire [2:0]        frac_q3      = eff_shift_q3[2:0];
     wire [2:0]        frac_mir     = (frac_q3 == 3'd0) ? 3'd0 : (3'd0 - frac_q3); // 8 - frac_q3
@@ -179,22 +180,22 @@ module yc_auto_align #(
 
     wire signed [12:0] dy_raw_s = 13'(ylp_cur) - 13'(ylp_d2);
     wire [11:0]        dy_abs   = dy_raw_s[12] ? 12'(-dy_raw_s) : 12'(dy_raw_s);
-    // Noise gate 2.0 IRE (= 20 in ylp_cur scale) -> shift >> 1 -> 6-bit clamped edge (0..63)
+    // Noise gate 2.0 IRE (= 20 in ylp_cur scale) -> shift >> 2 -> 6-bit clamped edge (0..63, linear to ~18 IRE)
     wire [11:0]        dy_sub   = (dy_abs > 12'd20) ? (dy_abs - 12'd20) : 12'd0;
-    wire [5:0]         ey6_now  = (|dy_sub[11:7]) ? 6'd63 : dy_sub[6:1];
+    wire [5:0]         ey6_now  = (|dy_sub[11:8]) ? 6'd63 : dy_sub[7:2];
 
     wire signed [12:0] dc_raw_s = $signed({1'b0, cm_cur}) - $signed({1'b0, cm_d2});
     wire [11:0]        dc_abs   = dc_raw_s[12] ? 12'(-dc_raw_s) : 12'(dc_raw_s);
-    // Noise gate 1.5 IRE (= 12 in cm_cur scale) -> shift >> 1 -> 6-bit clamped edge (0..63)
+    // Noise gate 1.5 IRE (= 12 in cm_cur scale) -> shift >> 2 -> 6-bit clamped edge (0..63, linear to ~33 IRE)
     wire [11:0]        dc_sub   = (dc_abs > 12'd12) ? (dc_abs - 12'd12) : 12'd0;
-    wire [5:0]         ec6_now  = (|dc_sub[11:7]) ? 6'd63 : dc_sub[6:1];
+    wire [5:0]         ec6_now  = (|dc_sub[11:8]) ? 6'd63 : dc_sub[7:2];
 
     // 7-stage circular shift ring correlator bank (0 M20Ks, 0 MLABs, 0 7:1 read muxes / write decoders!):
-    // Invariant during ROI: corr_ring[j] == lag_acc[(corr_k + j) % 7] (prod12 >> 5 -> 7-bit saturating sum up to 262k).
+    // Invariant during ROI: corr_ring[j] == lag_acc[(corr_k + j) % 7] (prod12 >> 7 -> 5-bit sum never saturates 18 bits!).
     logic [17:0]        corr_ring [0:6];
     logic               corr_upd_v;
-    logic [6:0]         corr_prod_r;
-    logic [21:0]        cm_sum; // sum of IRE/2 chroma mag (cm_cur >> 4)
+    logic [4:0]         corr_prod_r;
+    logic [22:0]        cm_sum; // sum of 1.0-IRE chroma mag (cm_cur >> 3)
     logic [15:0]        cm_cnt;
 
     wire in_meas_roi = emit_now && l_field_known && lg_sr[5] && cg_sr[5]
@@ -239,17 +240,18 @@ module yc_auto_align #(
             l_field_known <= 1'b0; have_slot <= 1'b0;
             lg_sr <= 6'd0; cg_sr <= 6'd0;
             shift_ema_q5 <= 9'sd0; tracked_shift_q3 <= 6'sd0; tracked_locked <= 1'b0;
+            mono_cnt <= 2'd0;
             line_shift_q3 <= 6'sd0;
             edge_warm <= 3'd0; corr_k <= 3'd0; corr_upd_v <= 1'b0;
             for (int j = 0; j < 7; j++) corr_ring[j] <= 18'd0;
-            cm_sum <= 22'd0; cm_cnt <= 16'd0;
+            cm_sum <= 23'd0; cm_cnt <= 16'd0;
             sol_st <= 4'd0; sol_k <= 3'd0; sol_bk <= 3'd3; sol_frac <= 3'd0;
             out_valid <= 1'b0;
         end else begin
             // Circular ring accumulator update (1 cycle after ROI MAC; never collides with next ROI pixel)
             if (corr_upd_v) begin
                 logic [18:0] corr_sum19;
-                corr_sum19 = {1'b0, corr_ring[0]} + {12'd0, corr_prod_r};
+                corr_sum19 = {1'b0, corr_ring[0]} + {14'd0, corr_prod_r};
                 for (int j = 0; j < 6; j++) corr_ring[j] <= corr_ring[j + 1];
                 corr_ring[6] <= corr_sum19[18] ? 18'h3ffff : corr_sum19[17:0];
                 corr_k       <= (corr_k == 3'd6) ? 3'd0 : (corr_k + 3'd1);
@@ -331,7 +333,7 @@ module yc_auto_align #(
                 4'd8: begin
                     logic signed [6:0] raw_q3;
                     logic signed [5:0] lag_q3;
-                    logic valid_lock;
+                    logic has_samples, has_chroma, valid_peak;
 
                     raw_q3 = (7'($signed({1'b0, sol_bk})) - 7'sd3) <<< 3;
                     if (sol_num_s[19]) raw_q3 = raw_q3 - 7'($signed({1'b0, sol_frac}));
@@ -341,28 +343,38 @@ module yc_auto_align #(
                     else if (raw_q3 < -7'sd24) lag_q3 = -6'sd24;
                     else                       lag_q3 = raw_q3[5:0];
 
-                    valid_lock = (cm_cnt >= MIN_SAMPLES[15:0])
-                              && (cm_sum >= ({6'd0, cm_cnt} + {7'd0, cm_cnt[15:1]}))
-                              && (sol_bc > 18'd8)
-                              && ({3'd0, sol_bc, 3'd0} >= ({3'd0, sol_mc, 3'd0} + {6'd0, sol_mc}));
-                    if (valid_lock) begin
-                        logic signed [8:0] target_q5, next_ema, rnd_q3;
+                    // cm_sum accumulates cm_cur[11:3] (1.0 IRE/unit) -> 3 * cm_cnt == 3.0 IRE mean chroma!
+                    has_samples = (cm_cnt >= MIN_SAMPLES[15:0]);
+                    has_chroma  = (cm_sum >= ({6'd0, cm_cnt, 1'd0} + {7'd0, cm_cnt}));
+                    valid_peak  = (sol_bc > 18'd8)
+                               && ({3'd0, sol_bc, 3'd0} >= ({3'd0, sol_mc, 3'd0} + {6'd0, sol_mc}));
+                    if (has_samples && has_chroma && valid_peak) begin
+                        logic signed [8:0] target_q5, diff_q5, step_q5, next_ema, rnd_q3;
                         target_q5 = {lag_q3, 2'b00};
-                        next_ema  = tracked_locked
-                                    ? (shift_ema_q5 + ((target_q5 - shift_ema_q5) >>> 2))
-                                    : target_q5;
+                        diff_q5   = target_q5 - shift_ema_q5;
+                        step_q5   = (diff_q5 + (diff_q5[8] ? 9'sd1 : 9'sd2)) >>> 2;
+                        next_ema  = tracked_locked ? (shift_ema_q5 + step_q5) : target_q5;
                         rnd_q3    = (next_ema + 9'sd2) >>> 2;
                         shift_ema_q5     <= next_ema;
                         tracked_shift_q3 <= rnd_q3[5:0];
                         tracked_locked   <= 1'b1;
-                    end else begin
-                        shift_ema_q5     <= 9'sd0;
-                        tracked_shift_q3 <= 6'sd0;
-                        tracked_locked   <= 1'b0;
+                        mono_cnt         <= 2'd0;
+                    end else if (has_samples && !has_chroma) begin
+                        // Monochrome / B&W disc: unlock cleanly after 2 consecutive B&W fields
+                        if (mono_cnt >= 2'd1) begin
+                            shift_ema_q5     <= 9'sd0;
+                            tracked_shift_q3 <= 6'sd0;
+                            tracked_locked   <= 1'b0;
+                        end else begin
+                            mono_cnt <= mono_cnt + 2'd1;
+                        end
+                    end else if (has_samples && has_chroma) begin
+                        // Color scene with soft/low-contrast edges (e.g. sky/ocean): HOLD locked disc Y/C shift!
+                        mono_cnt <= 2'd0;
                     end
                     for (int j = 0; j < 7; j++) corr_ring[j] <= 18'd0;
                     corr_k <= 3'd0;
-                    cm_sum <= 22'd0;
+                    cm_sum <= 23'd0;
                     cm_cnt <= 16'd0;
                     sol_st <= 4'd0;
                 end
@@ -393,7 +405,7 @@ module yc_auto_align #(
                 ylp_d1 <= ylp_cur; ylp_d2 <= ylp_d1;
                 cm_d1  <= cm_cur;  cm_d2  <= cm_d1;
                 if (cm_cnt < 16'hffff) begin
-                    cm_sum <= cm_sum + {14'd0, cm_cur[11:4]};
+                    cm_sum <= cm_sum + {14'd0, cm_cur[11:3]};
                     cm_cnt <= cm_cnt + 16'd1;
                 end
                 if (edge_warm < 3'd7) edge_warm <= edge_warm + 3'd1;
@@ -402,7 +414,7 @@ module yc_auto_align #(
                 ec_sr[0] <= ec6_now;
                 for (int k = 1; k < 7; k++) ec_sr[k] <= ec_sr[k - 1];
                 if (edge_warm >= 3'd7) begin
-                    corr_prod_r <= corr_prod12_w[11:5];
+                    corr_prod_r <= corr_prod12_w[11:7];
                     corr_upd_v  <= 1'b1;
                 end
             end else if (accept_in && in_pixel == 10'd0) begin
@@ -465,7 +477,7 @@ module yc_auto_align #(
                     l_field_start <= in_field_start;
                     l_line_index  <= in_line_index;
                     l_slot        <= in_slot;
-                    line_shift_q3 <= tracked_shift_q3;
+                    line_shift_q3 <= yc_align_en ? tracked_shift_q3 : 6'sd0;
                     line_active   <= 1'b1;
                     init_rem      <= 3'd6;
                     emit_x        <= 10'd0;
