@@ -57,7 +57,9 @@ output wire comb_rlast,
 output wire comb_rvalid,
 input wire comb_rready,
 input wire deint_clear = 1'b0,
-output wire [23:0] deint_status
+output wire [23:0] deint_status,
+input wire [8:0] zoom_ctrl = 9'd60,
+output wire [8:0] zoom_applied
 );
 wire d_video;
 

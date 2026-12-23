@@ -24,7 +24,7 @@ module tb_pq_pack8;
   .clk, .reset(sc_rst), .valid(sc_v), .samples(sc_s), .coefficients(sc_c),
   .dither_xy(4'd0), .out_valid(sc_ov), .result(sc_res)
  );
- logic [51:0] hc_rom[0:63], vc_rom[0:3];
+ logic [51:0] hc_rom[0:255], vc_rom[0:3];
 
  // ---------------------------------------------------------------------------
  // 2) yiq_dnr_csr word-26 cti_mode CDC & readback
@@ -174,6 +174,11 @@ module tb_pq_pack8;
    s_sum = 0;
    for (t = 0; t < 4; t++) s_sum += $signed(hc_rom[p][t*13 +: 13]);
    if (s_sum !== 4096) $fatal(1, "Scaler #1 FAIL: scale_h[%0d] sum=%0d != 4096", p, s_sum);
+  end
+  for (p = 64; p < 240; p++) begin
+   s_sum = 0;
+   for (t = 0; t < 4; t++) s_sum += $signed(hc_rom[p][t*13 +: 13]);
+   if (s_sum !== 4096) $fatal(1, "Scaler #1 FAIL: scale_h_16x9[%0d] sum=%0d != 4096", p, s_sum);
   end
   for (p = 0; p < 3; p++) begin
    s_sum = 0;

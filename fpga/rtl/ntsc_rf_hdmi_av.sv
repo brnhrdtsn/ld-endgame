@@ -65,6 +65,8 @@ module ntsc_rf_hdmi_av #(
  input wire rf_eof,output wire audio_pixel_clk,audio_video_done,audio_display_idle,audio_display_start,
  input wire deint_clear = 1'b0,
  output wire [23:0] deint_status,
+ input wire [8:0] zoom_ctrl = 9'd60,
+ output wire [8:0] zoom_applied,
  input wire osd_bus_reset = 1'b0,
  input wire osd_csr_read = 1'b0, osd_csr_write = 1'b0,
  input wire [31:0] osd_csr_writedata = 32'd0,

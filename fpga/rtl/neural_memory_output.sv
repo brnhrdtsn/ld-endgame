@@ -51,7 +51,9 @@ module neural_memory_output #(
 
 , output wire drain_idle,
  input wire deint_clear = 1'b0,
- output wire [23:0] deint_status
+ output wire [23:0] deint_status,
+ input wire [8:0] zoom_ctrl = 9'd60,
+ output logic [8:0] zoom_applied
 
 );
 
@@ -290,6 +292,39 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
   .data(event_data),.valid(event_valid),.ready(event_ready),.q(event_q),.available(event_available),.take(!cr));
 
  wire [2:0] video_pixel_flags,video_flags_sync;
+ // Clean ipm_cdc_1clk_sync + 4-cycle stability filter for zoom_ctrl (clk->pixel_clk) and zoom_applied (pixel_clk->clk)
+ localparam logic [8:0] ZOOM_INIT_C = 9'd60;
+ wire [8:0] zoom_ctrl_px_raw, zoom_app_core_raw, zoom_applied_px;
+ logic [8:0] zoom_ctrl_px_prev, zoom_ctrl_px, zoom_app_core_prev;
+ logic [1:0] zoom_px_stb, zoom_core_stb;
+ for (genvar zi = 0; zi < 9; zi++) begin: zoom_px_cdc
+  ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(ZOOM_INIT_C[zi])) u_z2p (
+   .clk(pixel_clk), .async_in(zoom_ctrl[zi]), .sync_out(zoom_ctrl_px_raw[zi])
+  );
+  ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(ZOOM_INIT_C[zi])) u_p2c (
+   .clk(clk), .async_in(zoom_applied_px[zi]), .sync_out(zoom_app_core_raw[zi])
+  );
+ end
+ always_ff @(posedge pixel_clk) begin
+  if (pr) begin
+   zoom_ctrl_px_prev <= ZOOM_INIT_C; zoom_px_stb <= 2'd0; zoom_ctrl_px <= ZOOM_INIT_C;
+  end else begin
+   zoom_ctrl_px_prev <= zoom_ctrl_px_raw;
+   if (zoom_ctrl_px_raw != zoom_ctrl_px_prev) zoom_px_stb <= 2'd0;
+   else if (zoom_px_stb != 2'd3) zoom_px_stb <= zoom_px_stb + 2'd1;
+   else zoom_ctrl_px <= zoom_ctrl_px_prev;
+  end
+ end
+ always_ff @(posedge clk) begin
+  if (cr) begin
+   zoom_app_core_prev <= ZOOM_INIT_C; zoom_core_stb <= 2'd0; zoom_applied <= ZOOM_INIT_C;
+  end else begin
+   zoom_app_core_prev <= zoom_app_core_raw;
+   if (zoom_app_core_raw != zoom_app_core_prev) zoom_core_stb <= 2'd0;
+   else if (zoom_core_stb != 2'd3) zoom_core_stb <= zoom_core_stb + 2'd1;
+   else zoom_applied <= zoom_app_core_prev;
+  end
+ end
 
  logic cache_read,cache_valid;logic [1:0] cache_slot;logic [9:0] cache_x;logic [2*PIX_W-1:0] cache_data;
 
@@ -307,7 +342,8 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
   .out_frame_start(out_frame_start),.out_parity(out_parity),.out_field(out_field),.out_x(out_x),.out_y(out_y),
 
-  .row_underflows(row_underflows),.frames_repeated(frames_repeated),.signal_lost(signal_lost),.event_overflow(event_overflow));
+  .row_underflows(row_underflows),.frames_repeated(frames_repeated),.signal_lost(signal_lost),.event_overflow(event_overflow),
+  .zoom_ctrl(zoom_ctrl_px),.zoom_applied(zoom_applied_px));
 
  logic fetch_valid,fetch_ready,fetch_done,fetch_good,fetch_ack,release_valid,memory_idle;
 

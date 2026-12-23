@@ -23,6 +23,7 @@ try {
     New-Item -ItemType Directory -Force -Path $prodDir | Out-Null
     Copy-Item (Join-Path $projectRoot 'fpga/data/osd_font_8x16.hex') $prodDir
     Copy-Item (Join-Path $projectRoot 'fpga/data/burst_dft67.hex') $prodDir
+    Copy-Item (Join-Path $projectRoot 'fpga/data/scale_h.hex') $prodDir
     Push-Location $prodDir
     try {
         $prodSuites = @(
@@ -554,6 +555,23 @@ try {
                 Top    = 'tb_phase2_preview_b5_c3v2_cfl'
                 Args   = @()
                 Marker = 'PASS ALL PHASE 2 PREVIEW (C3v2 + B4c CfL + B5 f^2-WIENER) CHECKS!'
+            },
+            @{
+                Name   = 'letterbox_zoom_scaler'
+                Files  = @(
+                    $ipmSync,
+                    '../../../fpga/rtl/rf_native_mac.v',
+                    '../../../fpga/rtl/reconstructed_pixel.sv',
+                    '../../../fpga/rtl/scale_rgb4_pairs.sv',
+                    '../../../fpga/rtl/ycbcr10_to_rgb8_dither.sv',
+                    '../../../fpga/rtl/neural_cached_raster.sv',
+                    '../../../fpga/rtl/yiq_dnr_csr.sv',
+                    '../../../fpga/rtl/vbi_philips_csr.sv',
+                    '../../../sim/tb_letterbox_zoom_scaler.sv'
+                )
+                Top    = 'tb_letterbox_zoom_scaler'
+                Args   = @('-L', 'tennm_ver')
+                Marker = 'PASS ALL 3-MODE SCALER (4:3 + 16:9 LETTERBOX + 16:9 SQUEEZE LD) + ZOOM CSR CHECKS!'
             }
         )
         foreach ($suite in $prodSuites) {

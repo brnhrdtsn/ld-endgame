@@ -36,7 +36,8 @@ if command -v g++ >/dev/null 2>&1; then
     test_efm_audio_first.cpp \
     test_efm_playback_budget.cpp \
     test_analog_dma_buffer.cpp \
-    test_cx_expander.cpp
+    test_cx_expander.cpp \
+    test_audio_live_telemetry.cpp
   do
     exe="$build/${src%.cpp}"
     g++ -std=c++20 -Wall -Wextra -Werror -fsanitize=undefined -g -pthread \

@@ -8,8 +8,10 @@
 //   Writes 0x52450000 | (commit<<2) | (fm_wb<<1) | rf_eq_en -> A1 RF-EQ & D1 5.4 MHz FM-IIR control
 //   Writes 0x52500000 | (idx[2:0]<<17) | (imag<<16) | coeff_q14[15:0] -> A1 shadow tap write
 //   Writes 0x50320000 | (b5_slope[3:0]<<8) | (b5_en<<4) | (cfl_en<<3) | (asym_iq<<2) | (yc_align<<1) | rfsic_en -> Phase 2 control
+//   Writes 0x5A4D0000 | (zoom_mode[1:0]<<7) | zoom_vstart[6:0] -> Aspect/Zoom (0=4:3, 1=16:9 Letterbox, 2=16:9 Squeeze LD) + vshift (0..120, default 60)
 //   Readback of RF-EQ/FM-WB status & 256-burst telemetry is exposed via vbi_philips_csr sel=8..13;
-//   Phase 2 status & telemetry (Y/C lag, B5 noise floor, RF-SIC lock/weights) via sel=14..15.
+//   Phase 2 status & telemetry (Y/C lag, B5 noise floor, RF-SIC lock/weights) via sel=14..15;
+//   Zoom requested/applied status via sel=16.
 // Uses independent ipm_cdc_1clk_sync chains plus a 4-cycle stability filter in
 // core_clk so multi-bit updates cross cleanly with zero CDC bus-skew glitches.
 module yiq_dnr_csr(
@@ -30,7 +32,8 @@ module yiq_dnr_csr(
  output logic [1:0] cti_requested,
  input wire [1:0] cti_applied = 2'd0,
  output wire [23:0] rf_eq_ctrl_bus,
- output logic [8:0] p2_ctrl_bus
+ output logic [8:0] p2_ctrl_bus,
+ output logic [8:0] zoom_ctrl_bus
 );
  logic [9:0] req_bus;
  wire [9:0] req_sync, app_sync;
@@ -98,6 +101,38 @@ module yiq_dnr_csr(
  wire valid_p2_write  = cti_write && !cti_read && byteenable == 4'hF &&
                         writedata[31:16] == 16'h5032 &&
                         writedata[15:12] == 4'd0 && writedata[7:5] == 3'd0;
+ wire valid_zoom_write = cti_write && !cti_read && byteenable == 4'hF &&
+                         writedata[31:16] == 16'h5A4D &&
+                         writedata[15:9] == 7'd0 && writedata[8:7] <= 2'd2 && writedata[6:0] <= 7'd120;
+
+ // Zoom control bus_clk -> core_clk CDC (9x ipm_cdc_1clk_sync + 4-cycle stability filter)
+ // {zoom_mode[1:0], zoom_vstart[6:0]}, reset {2'd0, 7'd60} (4:3, centered)
+ logic [8:0] zoom_req_bus;
+ wire  [8:0] zoom_req_sync;
+ localparam logic [8:0] ZOOM_INIT = 9'd60;
+ for (genvar z = 0; z < 9; z++) begin: zoom_cdc
+  ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(ZOOM_INIT[z])) u_zm (
+   .clk(core_clk), .async_in(zoom_req_bus[z]), .sync_out(zoom_req_sync[z])
+  );
+ end
+ logic [8:0] zoom_req_prev;
+ logic [1:0] zoom_stable_cnt;
+ always_ff @(posedge core_clk) begin
+  if (core_reset) begin
+   zoom_req_prev   <= ZOOM_INIT;
+   zoom_stable_cnt <= 2'd0;
+   zoom_ctrl_bus   <= ZOOM_INIT;
+  end else begin
+   zoom_req_prev <= zoom_req_sync;
+   if (zoom_req_sync != zoom_req_prev) begin
+    zoom_stable_cnt <= 2'd0;
+   end else if (zoom_stable_cnt != 2'd3) begin
+    zoom_stable_cnt <= zoom_stable_cnt + 2'd1;
+   end else begin
+    zoom_ctrl_bus <= zoom_req_prev;
+   end
+  end
+ end
 
  // Phase 2 control bus_clk -> core_clk CDC (9x ipm_cdc_1clk_sync + 4-cycle stability filter)
  // {b5_slope[3:0], b5_wiener_en, cfl_en, asym_iq_en, yc_align_en, rfsic_en}, reset slope=4, enables=0
@@ -192,6 +227,7 @@ module yiq_dnr_csr(
   if (bus_reset) begin
    req_bus             <= 10'd0;
    p2_req_bus          <= {4'd4, 5'd0};
+   zoom_req_bus        <= ZOOM_INIT;
    rfeq_en_bus         <= 1'b0;
    fm_wb_bus           <= 1'b0;
    rfeq_commit_tog_bus  <= 1'b0;
@@ -211,7 +247,8 @@ module yiq_dnr_csr(
    end
    if (valid_write)     req_bus[7:0] <= {writedata[14], writedata[12], writedata[9:8], writedata[3:0]};
    if (valid_cti_write) req_bus[9:8] <= writedata[1:0];
-   if (valid_p2_write)  p2_req_bus   <= {writedata[11:8], writedata[4:0]};
+   if (valid_p2_write)   p2_req_bus   <= {writedata[11:8], writedata[4:0]};
+   if (valid_zoom_write) zoom_req_bus <= writedata[8:0];
    if (valid_rfeq_ctrl) begin
     rfeq_en_bus <= writedata[0];
     fm_wb_bus   <= writedata[1];

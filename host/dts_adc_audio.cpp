@@ -3,6 +3,7 @@
 //   - 5.1 IEC 61937-5 Type 11/12/13 bitstream passthrough @ 44.1 kHz (ENDGAME_DTS_OUTPUT=bitstream).
 #include "../hps/dts_iec61937.hpp"
 #include "../hps/dts_pcm_decoder.hpp"
+#include "../hps/audio_live_telemetry.hpp"
 #include "../hps/analog_timed_block.hpp"
 #include "../hps/linux/analog_dma_uapi.h"
 #include "../experiments/adc-live/rf_source_guard.hpp"
@@ -200,6 +201,8 @@ class DtsStereoOutput {
 
     Stream stream_;
     CubicStereo cubic_;
+    audio_live::StereoDelayLine delay_;
+    audio_live::TelemetryPublisher* telemetry_ = nullptr;
     std::array<audio_return::Sample, 256> packet_{};
     unsigned count_ = 0;
 
@@ -219,7 +222,9 @@ class DtsStereoOutput {
     }
 
     void emit_sample(int16_t l, int16_t r, uint8_t good) {
-        packet_[count_++] = {l, r, good};
+        auto out_s = delay_.process({l, r, good});
+        if (telemetry_) telemetry_->observe_pcm(out_s.left, out_s.right);
+        packet_[count_++] = out_s;
         if (count_ == packet_.size()) {
             stream_.push_packet(packet_.data(), count_);
             count_ = 0;
@@ -230,8 +235,11 @@ public:
     uint64_t decoded_samples = 0;
     uint64_t muted_samples = 0;
 
-    DtsStereoOutput(audio_return::Writer<AudioReturnDevice>& sink, uint64_t epoch)
-        : stream_(sink, epoch, format(), 12) {}
+    DtsStereoOutput(audio_return::Writer<AudioReturnDevice>& sink, uint64_t epoch,
+                    int lip_sync_ms = 0, audio_live::TelemetryPublisher* tel = nullptr)
+        : stream_(sink, epoch, format(), 5), delay_(44100, lip_sync_ms, 40), telemetry_(tel) {}
+
+    void set_lip_sync_ms(int ms) { delay_.set_delay_ms(ms); }
 
     void push_pcm(const int16_t* interleaved_lr, size_t n_frames, bool valid) {
         // Process in <=128-frame slices so CubicStereo's 512-frame ring never overflows.
@@ -301,8 +309,10 @@ public:
     uint64_t trimmed_bursts = 0;
 
     DtsBitstreamOutput(audio_return::Writer<AudioReturnDevice>& sink, uint64_t epoch,
-                       std::ofstream* iec_dump = nullptr)
-        : stream_(sink, epoch, format(), 8), iec_dump_(iec_dump) {}
+                       std::ofstream* iec_dump = nullptr, int lip_sync_ms = 0)
+        : stream_(sink, epoch, format(),
+                  unsigned(std::clamp<long>(8L + std::lround(double(lip_sync_ms) * 44.1 / 256.0), 4L, 34L))),
+          iec_dump_(iec_dump) {}
 
     void push_burst(const dts_ld::Iec61937DtsBurst& b, bool allow_trim = true) {
         if (iec_dump_ && *iec_dump_) {
@@ -357,16 +367,17 @@ struct DtsPipeline {
 
     DtsPipeline(audio_return::Writer<AudioReturnDevice>& sink, uint64_t epoch,
                 bool bitstream, bool trim_enabled,
-                std::ofstream* core_dump_file, std::ofstream* iec_dump_file)
+                std::ofstream* core_dump_file, std::ofstream* iec_dump_file,
+                int lip_sync_ms = 0, audio_live::TelemetryPublisher* tel = nullptr)
         : bitstream_mode(bitstream),
           allow_trim(trim_enabled),
           decoder(/*dolby_downmix=*/false, /*enable_drc=*/false),
           core_dump(core_dump_file),
           extractor([this](const dts_ld::DtsCoreFrame& fr) { on_dts_frame(fr); }) {
         if (bitstream_mode) {
-            bs_out = std::make_unique<DtsBitstreamOutput>(sink, epoch, iec_dump_file);
+            bs_out = std::make_unique<DtsBitstreamOutput>(sink, epoch, iec_dump_file, lip_sync_ms);
         } else {
-            stereo_out = std::make_unique<DtsStereoOutput>(sink, epoch);
+            stereo_out = std::make_unique<DtsStereoOutput>(sink, epoch, lip_sync_ms, tel);
         }
     }
 
@@ -538,10 +549,13 @@ int main(int argc, char** argv) {
             throw std::runtime_error("ADC source image required");
         source_guard.off();
 
+        audio_live::LiveControl live_ctrl(-40, 150);
+        audio_live::TelemetryPublisher telemetry;
         audio_return::Writer<AudioReturnDevice> writer(io);
         DtsPipeline pipe(writer, start.epoch, bitstream_mode, /*trim_enabled=*/true,
                          core_dump.is_open() ? &core_dump : nullptr,
-                         iec_dump.is_open() ? &iec_dump : nullptr);
+                         iec_dump.is_open() ? &iec_dump : nullptr,
+                         live_ctrl.lip_sync_ms, &telemetry);
         std::cerr << "DTS-LD decoder ("
                   << (bitstream_mode ? "5.1 IEC 61937-5 bitstream @ 44.1 kHz" : "2.0 stereo PCM @ 44.1 kHz")
                   << "), rf_mode: " << (live_adc ? "adc" : "stream") << '\n';
@@ -579,6 +593,24 @@ int main(int argc, char** argv) {
         std::array<unsigned char, 16384> data{};
         while (!reader.ended && !stopping) {
             evidence.update(pipe.qualified_blocks);
+            if (live_ctrl.poll() && !bitstream_mode && pipe.stereo_out) {
+                pipe.stereo_out->set_lip_sync_ms(live_ctrl.lip_sync_ms);
+            }
+            if (telemetry.enabled()) {
+                const auto& st = pipe.extractor.stats();
+                audio_live::TelemetryPublisher::Snapshot ts{};
+                ts.source = "dts";
+                ts.mode = bitstream_mode ? "bitstream" : "pcm";
+                ts.rate = 44100;
+                ts.lip_sync_ms = live_ctrl.lip_sync_ms;
+                ts.codec = bitstream_mode ? "DTS-LD 5.1 Bitstream" : "DTS-LD 2.0 Stereo";
+                ts.locked = st.locked;
+                ts.frames_ok = st.frames_ok;
+                ts.errors = st.bad_quality_frames;
+                ts.extra_errors = st.sync_losses;
+                ts.extra_label = "sync loss";
+                telemetry.maybe_publish(ts);
+            }
             auto s = dma_status(fd);
             if ((s.status & 264) || s.session != start.session || s.produced < s.consumed ||
                 s.produced - s.consumed > 64)

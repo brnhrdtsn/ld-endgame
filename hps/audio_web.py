@@ -29,6 +29,13 @@ RESAMPLERS = ("best", "medium", "cubic")
 AC3_OUTPUTS = ("stereo", "bitstream")
 DTS_OUTPUTS = ("stereo", "bitstream")
 ANALOG_CX_MODES = ("auto", "on", "off")
+ANALOG_CHANNELS = ("stereo", "left", "right")
+LIP_SYNC_MIN_MS = -40
+LIP_SYNC_MAX_MS = 150
+ZOOM_MODES = (0, 1, 2)
+ZOOM_VSTART_MIN = 0
+ZOOM_VSTART_MAX = 120
+ZOOM_VSTART_DEFAULT = 60
 DNR_MODES = (0, 1, 2, 3)
 RF_MTF_MODES = (0, 1)
 IRE0_MODES = (0, 1)
@@ -95,6 +102,10 @@ class Settings:
         self.ac3_output = "stereo"
         self.dts_output = "stereo"
         self.analog_cx = "auto"
+        self.analog_channel = "stereo"
+        self.lip_sync_ms = 0
+        self.zoom_mode = 0
+        self.zoom_vstart = ZOOM_VSTART_DEFAULT
         self.dnr_y = 0
         self.dnr_c = 0
         self.dehalo = 0
@@ -119,6 +130,10 @@ class Settings:
             self.ac3_output = data.get("ac3_output", "stereo")
             self.dts_output = data.get("dts_output", "stereo")
             self.analog_cx = data.get("analog_cx", "auto")
+            self.analog_channel = data.get("analog_channel", "stereo")
+            self.lip_sync_ms = data.get("lip_sync_ms", 0)
+            self.zoom_mode = data.get("zoom_mode", 0)
+            self.zoom_vstart = data.get("zoom_vstart", ZOOM_VSTART_DEFAULT)
             self.dnr_y = data.get("dnr_y", 0)
             self.dnr_c = data.get("dnr_c", 0)
             self.dehalo = data.get("dehalo", 0)
@@ -143,6 +158,14 @@ class Settings:
                 raise ValueError("Invalid saved DTS output mode")
             if self.analog_cx not in ANALOG_CX_MODES:
                 raise ValueError("Invalid saved analog CX mode")
+            if self.analog_channel not in ANALOG_CHANNELS:
+                raise ValueError("Invalid saved analog channel mode")
+            if type(self.lip_sync_ms) is not int or not (LIP_SYNC_MIN_MS <= self.lip_sync_ms <= LIP_SYNC_MAX_MS):
+                raise ValueError("Invalid saved lip-sync delay")
+            if type(self.zoom_mode) is not int or self.zoom_mode not in ZOOM_MODES:
+                raise ValueError("Invalid saved zoom mode")
+            if type(self.zoom_vstart) is not int or not (ZOOM_VSTART_MIN <= self.zoom_vstart <= ZOOM_VSTART_MAX):
+                raise ValueError("Invalid saved zoom vertical offset")
             if type(self.dnr_y) is not int or self.dnr_y not in DNR_MODES:
                 raise ValueError("Invalid saved luma DNR mode")
             if type(self.dnr_c) is not int or self.dnr_c not in DNR_MODES:
@@ -167,7 +190,7 @@ class Settings:
             if type(self.osd) is not bool:
                 raise ValueError("Invalid saved OSD mode")
 
-    def save(self, preference=None, *, resampler=None, analog_resampler=None, ac3_output=None, dts_output=None, analog_cx=None, dnr_y=None, dnr_c=None, dehalo=None, cti=None, rf_mtf=None, ire0=None, rf_eq=None, fm_wb=None, rfsic=None, yc_align=None, asym_iq=None, cfl=None, b5_wiener=None, osd=None):
+    def save(self, preference=None, *, resampler=None, analog_resampler=None, ac3_output=None, dts_output=None, analog_cx=None, analog_channel=None, lip_sync_ms=None, zoom_mode=None, zoom_vstart=None, dnr_y=None, dnr_c=None, dehalo=None, cti=None, rf_mtf=None, ire0=None, rf_eq=None, fm_wb=None, rfsic=None, yc_align=None, asym_iq=None, cfl=None, b5_wiener=None, osd=None):
         if analog_resampler is not None and analog_resampler not in RESAMPLERS:
             raise ValueError("Unknown analog resampler")
         if resampler is not None and resampler not in RESAMPLERS:
@@ -178,6 +201,14 @@ class Settings:
             raise ValueError("Unknown DTS output mode")
         if analog_cx is not None and analog_cx not in ANALOG_CX_MODES:
             raise ValueError("Unknown analog CX mode")
+        if analog_channel is not None and analog_channel not in ANALOG_CHANNELS:
+            raise ValueError("Unknown analog channel mode")
+        if lip_sync_ms is not None and (type(lip_sync_ms) is not int or not (LIP_SYNC_MIN_MS <= lip_sync_ms <= LIP_SYNC_MAX_MS)):
+            raise ValueError("Unknown lip-sync delay")
+        if zoom_mode is not None and (type(zoom_mode) is not int or zoom_mode not in ZOOM_MODES):
+            raise ValueError("Unknown zoom mode")
+        if zoom_vstart is not None and (type(zoom_vstart) is not int or not (ZOOM_VSTART_MIN <= zoom_vstart <= ZOOM_VSTART_MAX)):
+            raise ValueError("Unknown zoom vertical offset")
         if preference is not None and preference not in PREFERENCES:
             raise ValueError("Unknown preference")
         if dnr_y is not None and (type(dnr_y) is not int or dnr_y not in DNR_MODES):
@@ -209,6 +240,10 @@ class Settings:
             ac3_output = self.ac3_output if ac3_output is None else ac3_output
             dts_output = self.dts_output if dts_output is None else dts_output
             analog_cx = self.analog_cx if analog_cx is None else analog_cx
+            analog_channel = self.analog_channel if analog_channel is None else analog_channel
+            lip_sync_ms = self.lip_sync_ms if lip_sync_ms is None else lip_sync_ms
+            zoom_mode = self.zoom_mode if zoom_mode is None else zoom_mode
+            zoom_vstart = self.zoom_vstart if zoom_vstart is None else zoom_vstart
             dnr_y = self.dnr_y if dnr_y is None else dnr_y
             dnr_c = self.dnr_c if dnr_c is None else dnr_c
             dehalo = self.dehalo if dehalo is None else dehalo
@@ -230,6 +265,8 @@ class Settings:
                     json.dump(dict(version=1, preference=preference, resampler=resampler,
                                    analog_resampler=analog_resampler, ac3_output=ac3_output,
                                    dts_output=dts_output, analog_cx=analog_cx,
+                                   analog_channel=analog_channel, lip_sync_ms=lip_sync_ms,
+                                   zoom_mode=zoom_mode, zoom_vstart=zoom_vstart,
                                    dnr_y=dnr_y, dnr_c=dnr_c, dehalo=dehalo, cti=cti,
                                    rf_mtf=rf_mtf, ire0=ire0, rf_eq=rf_eq, fm_wb=fm_wb,
                                    rfsic=rfsic, yc_align=yc_align, asym_iq=asym_iq,
@@ -246,6 +283,10 @@ class Settings:
             self.ac3_output = ac3_output
             self.dts_output = dts_output
             self.analog_cx = analog_cx
+            self.analog_channel = analog_channel
+            self.lip_sync_ms = lip_sync_ms
+            self.zoom_mode = zoom_mode
+            self.zoom_vstart = zoom_vstart
             self.dnr_y = dnr_y
             self.dnr_c = dnr_c
             self.dehalo = dehalo
@@ -275,6 +316,8 @@ class Settings:
                     active = state["phase"] in ("starting", "running")
                     return dict(preference=self.preference, resampler=self.resampler, analog_resampler=self.analog_resampler,
                                 ac3_output=self.ac3_output, dts_output=self.dts_output, analog_cx=self.analog_cx,
+                                analog_channel=self.analog_channel, lip_sync_ms=self.lip_sync_ms,
+                                zoom_mode=self.zoom_mode, zoom_vstart=self.zoom_vstart,
                                 active_analog_resampler=state.get("analog_resampler") if active and source in ("analog", "ac3") else None,
                                 active_resampler=state.get("resampler") if active and source == "digital" else None,
                                 selected=source if active else None,
@@ -287,7 +330,7 @@ class Settings:
                                 sources={s:dict(available=None, reason=("Selected decoder; track availability not independently qualified" if active and s==source else "Not monitored")) for s in SOURCES})
                 except (OSError, ValueError, KeyError, TypeError):
                     pass
-            return dict(preference=self.preference, resampler=self.resampler, analog_resampler=self.analog_resampler, ac3_output=self.ac3_output, dts_output=self.dts_output, analog_cx=self.analog_cx, active_resampler=None, active_analog_resampler=None, selected=None, switching_available=False,
+            return dict(preference=self.preference, resampler=self.resampler, analog_resampler=self.analog_resampler, ac3_output=self.ac3_output, dts_output=self.dts_output, analog_cx=self.analog_cx, analog_channel=self.analog_channel, lip_sync_ms=self.lip_sync_ms, zoom_mode=self.zoom_mode, zoom_vstart=self.zoom_vstart, active_resampler=None, active_analog_resampler=None, selected=None, switching_available=False,
                         state="Hardware control not connected",
                         message="Preference saved for future audio switching. Current playback is unchanged.",
                         sources={s: dict(available=None, reason="Not monitored") for s in SOURCES})
@@ -342,6 +385,20 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 .dot{display:inline-block;width:.5rem;height:.5rem;border-radius:50%;margin-right:.3rem;vertical-align:middle}
 .dot-noise{background:#98e2d2}.dot-rho{background:#f2b866}
 #health-spark{display:block;width:100%;height:56px;background:#101a24;border:1px solid #2b3c4b;border-radius:6px}
+.vu-grid{display:grid;gap:.55rem}
+.vu-row{display:grid;grid-template-columns:2.4rem minmax(0,1fr) 3.8rem;align-items:center;gap:.55rem;font-size:.86rem}
+.vu-track{position:relative;height:12px;background:#101a24;border:1px solid #2b3c4b;border-radius:999px;overflow:hidden}
+.vu-bar{position:absolute;top:0;left:0;bottom:0;width:0%;background:linear-gradient(90deg,#3bb79a 0%,#98e2d2 68%,#f2b866 86%,#ef6c6c 100%);transition:width .16s linear}
+.vu-peak{position:absolute;top:0;bottom:0;width:2px;background:#edf3f6;left:0%;transition:left .16s linear}
+.vu-cx{position:absolute;top:0;right:0;bottom:0;width:0%;background:#f2b866;transition:width .16s linear}
+.vu-val{text-align:right;font-variant-numeric:tabular-nums;color:var(--muted);font-size:.82rem}
+.range-row{display:flex;align-items:center;gap:.6rem;margin-top:.35rem}
+.range-row input[type=range]{flex:1 1 auto;accent-color:var(--accent);min-height:36px}
+.range-row output{min-width:4.4rem;text-align:right;font-variant-numeric:tabular-nums;font-weight:600;font-size:.9rem}
+.audio-meta{display:flex;flex-wrap:wrap;gap:.45rem;margin-top:.65rem;font-size:.8rem;color:var(--muted)}
+.audio-pill{padding:.12rem .5rem;border-radius:999px;background:#131d27;border:1px solid #2b3c4b;color:var(--text)}
+.audio-pill.ok{border-color:#3b7a6c;color:var(--accent)}
+.audio-pill.warn{border-color:#8a6630;color:#f2b866}
 @media(min-width:48rem){.layout{grid-template-columns:minmax(0,1.25fr) minmax(0,1fr)}}
 @media(max-width:30rem){.control select,.control input[type=text]{flex:1 1 10rem}.setting select{width:100%}}
 </style><main><h1>ld-endgame</h1><div class="layout">
@@ -374,6 +431,13 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <circle id="spark-rho-dot" cx="-10" cy="-10" r="2.2" fill="#f2b866"/>
 <circle id="spark-noise-dot" cx="-10" cy="-10" r="2.5" fill="#98e2d2"/>
 </svg></div></section>
+<section id="audio-health-section" hidden><h2>Audio health &amp; levels</h2>
+<div class="vu-grid" id="vu-meters">
+<div class="vu-row"><span>L</span><div class="vu-track"><div id="vu-l-bar" class="vu-bar"></div><div id="vu-l-pk" class="vu-peak"></div></div><span id="vu-l-val" class="vu-val">—</span></div>
+<div class="vu-row"><span>R</span><div class="vu-track"><div id="vu-r-bar" class="vu-bar"></div><div id="vu-r-pk" class="vu-peak"></div></div><span id="vu-r-val" class="vu-val">—</span></div>
+<div class="vu-row" id="vu-cx-row" hidden><span>CX</span><div class="vu-track"><div id="vu-cx-bar" class="vu-cx"></div></div><span id="vu-cx-val" class="vu-val">0.0 dB</span></div>
+</div>
+<div class="audio-meta"><span id="ah-codec" class="audio-pill">Waiting</span><span id="ah-lock" class="audio-pill">—</span><span id="ah-err" class="audio-pill">0 err</span></div></section>
 <section><h2>HPS CPU usage</h2><div id="cpu-grid">Waiting for a reading</div></section></div>
 <div class="side"><section id="osd-section" hidden><h2>On-screen display</h2>
 <label class="check"><input type="checkbox" id="video-osd" disabled>Show HDMI status overlay</label>
@@ -423,7 +487,15 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <section id="video-section" hidden><h2>HDMI output</h2>
 <label for="video-rate">Frame rate</label><select id="video-rate">
 <option value="0">23.976p · Film IVTC</option><option value="1">59.94p · Field rate</option></select>
-<p id="video-status" class="feedback" role="status"></p></section></div>
+<p id="video-status" class="feedback" role="status"></p>
+<div class="setting" id="zoom-setting" hidden><label for="video-zoom">Aspect / Zoom (10-bit Lanczos-2)</label>
+<select id="video-zoom" disabled><option value="0">4:3 Normal (Pillarboxed)</option>
+<option value="1">16:9 Letterbox Zoom (Widescreen)</option>
+<option value="2">16:9 Squeeze LD (Anamorphic)</option></select>
+<div id="zoom-pan-wrap" hidden><label for="zoom-vshift" style="margin-top:.65rem">Vertical subtitle pan</label>
+<div class="range-row"><input type="range" id="zoom-vshift" min="-60" max="60" step="2" value="0" disabled>
+<output id="zoom-vshift-val">0 ln</output><button type="button" id="zoom-vshift-reset" class="btn-compact" disabled>Center</button></div></div>
+<p id="zoom-status" class="feedback" role="status"></p></div></section></div>
 <div class="side"><section><h2>Audio settings</h2><form id="form"><label for="preference">Preferred audio source</label>
 <div class="control"><select id="preference" disabled><option value="auto">Auto (AC-3 / DTS / Digital / Analog)</option><option value="digital">Digital (auto DTS/Analog)</option><option value="analog">Analog</option><option value="ac3">AC-3 (Dolby Digital)</option><option value="dts">DTS (5.1 Digital)</option></select>
 <button id="save" disabled>Save source</button></div>
@@ -441,6 +513,15 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <select id="analog-cx" disabled><option value="auto">Auto (VBI flag, default)</option>
 <option value="on">On (14 dB CX expander)</option><option value="off">Off</option></select>
 <p id="analog-cx-status" class="feedback" role="status"></p></div>
+<div class="setting"><label for="analog-channel">Analog audio channel</label>
+<select id="analog-channel" disabled><option value="stereo">Stereo (Ch 1 + Ch 2)</option>
+<option value="left">Left only (Ch 1 / Dual-Mono)</option>
+<option value="right">Right only (Ch 2 / Commentary)</option></select>
+<p id="analog-channel-status" class="feedback" role="status"></p></div>
+<div class="setting"><label for="lip-sync">Audio lip-sync delay</label>
+<div class="range-row"><input type="range" id="lip-sync" min="-40" max="150" step="5" value="0" disabled>
+<output id="lip-sync-val">0 ms</output><button type="button" id="lip-sync-reset" class="btn-compact" disabled>0 ms</button></div>
+<p id="lip-sync-status" class="feedback" role="status"></p></div>
 <div class="setting"><label for="resampler">Digital audio resampler</label>
 <select id="resampler" disabled><option value="best">Best sinc (default)</option>
 <option value="medium">Medium sinc</option><option value="cubic">Cubic</option></select>
@@ -925,6 +1006,129 @@ function showAnalogCx(s,rev){
   const vbiCx=s.vbi&&s.vbi.cx!==null?(s.vbi.cx?'VBI CX On':'VBI CX Off'):'No VBI CX flag';
   st.textContent=sel.value==='auto'?'Auto · '+vbiCx+'.':sel.value==='on'?'Forced On (14 dB CX expander).':'Off.';
 }
+let chBusy=false, chRevision=0, chError='';
+el('analog-channel').addEventListener('change',async()=>{
+  const sel=el('analog-channel');
+  chRevision++;chBusy=true;chError='';sel.disabled=true;
+  try{
+    const r=await fetch('/api/analog-channel',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({analog_channel:sel.value})});
+    if(!r.ok)throw Error();
+  }catch(e){chError='Could not save analog channel routing.';}
+  finally{chBusy=false;sel.disabled=!token;}
+  await refresh();
+});
+function showAnalogChannel(s,rev){
+  if(chBusy||rev!==chRevision)return;
+  const sel=el('analog-channel'), st=el('analog-channel-status');
+  sel.disabled=!token;
+  sel.value=s.analog_channel||'stereo';
+  if(chError){st.textContent=chError;return;}
+  st.textContent=sel.value==='left'?'Left channel (Ch 1) mirrored to both speakers (live).':sel.value==='right'?'Right channel (Ch 2) mirrored to both speakers (live).':'Stereo (Ch 1 + Ch 2).';
+}
+let lsBusy=false, lsRevision=0, lsError='', lsDragging=false;
+async function applyLipSync(ms){
+  lsRevision++;lsBusy=true;lsError='';
+  el('lip-sync-status').textContent='Applying '+(ms>=0?'+':'')+ms+' ms…';
+  try{
+    const r=await fetch('/api/lip-sync',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({lip_sync_ms:ms})});
+    if(!r.ok)throw Error();
+  }catch(e){lsError='Could not save lip-sync delay.';}
+  finally{lsBusy=false;}
+  await refresh();
+}
+el('lip-sync').addEventListener('input',()=>{
+  lsDragging=true;
+  const v=Number(el('lip-sync').value);
+  el('lip-sync-val').textContent=(v>0?'+':'')+v+' ms';
+});
+el('lip-sync').addEventListener('change',()=>{lsDragging=false;applyLipSync(Number(el('lip-sync').value));});
+el('lip-sync-reset').addEventListener('click',()=>{el('lip-sync').value='0';el('lip-sync-val').textContent='0 ms';applyLipSync(0);});
+function showLipSync(s,rev){
+  if(lsBusy||lsDragging||rev!==lsRevision)return;
+  const rng=el('lip-sync'), rst=el('lip-sync-reset'), st=el('lip-sync-status');
+  const ms=Number(s.lip_sync_ms||0);
+  rng.disabled=!token;rst.disabled=!token||ms===0;
+  rng.value=String(ms);el('lip-sync-val').textContent=(ms>0?'+':'')+ms+' ms';
+  if(lsError){st.textContent=lsError;return;}
+  st.textContent=ms===0?'Default A/V sync (0 ms).':'Audio shifted '+(ms>0?'+'+ms+' ms later':ms+' ms earlier')+' (live).';
+}
+let zoomBusy=false, zoomRevision=0, zoomError='', zoomDragging=false;
+async function applyZoom(mode,vshift){
+  zoomRevision++;zoomBusy=true;zoomError='';
+  const vstart=Math.max(0,Math.min(120,60+vshift));
+  el('zoom-status').textContent='Applying at next frame…';
+  try{
+    const r=await fetch('/api/video-zoom',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({mode,vstart})});
+    if(!r.ok)throw Error();
+    showZoom(await r.json());
+  }catch(e){zoomError='Could not apply display zoom.';el('zoom-status').textContent=zoomError;}
+  finally{zoomRevision++;zoomBusy=false;el('video-zoom').disabled=!token;el('zoom-vshift').disabled=!token;el('zoom-vshift-reset').disabled=!token;}
+}
+el('video-zoom').addEventListener('change',()=>{
+  const mode=Number(el('video-zoom').value);
+  el('zoom-pan-wrap').hidden=(mode!==1);
+  applyZoom(mode,Number(el('zoom-vshift').value));
+});
+el('zoom-vshift').addEventListener('input',()=>{
+  zoomDragging=true;
+  const sh=Number(el('zoom-vshift').value);
+  el('zoom-vshift-val').textContent=(sh>0?'+':'')+sh+' ln';
+});
+el('zoom-vshift').addEventListener('change',()=>{zoomDragging=false;applyZoom(Number(el('video-zoom').value),Number(el('zoom-vshift').value));});
+el('zoom-vshift-reset').addEventListener('click',()=>{el('zoom-vshift').value='0';el('zoom-vshift-val').textContent='0 ln';applyZoom(Number(el('video-zoom').value),0);});
+function showZoom(z){
+  const wrap=el('zoom-setting'), sec=el('video-section');
+  if(!z){wrap.hidden=true;return;}
+  sec.hidden=false;wrap.hidden=false;
+  const sel=el('video-zoom'), rng=el('zoom-vshift'), rst=el('zoom-vshift-reset'), st=el('zoom-status');
+  sel.disabled=!token||zoomBusy;rng.disabled=!token||zoomBusy;
+  sel.value=String(z.mode_requested);
+  const sh=(z.vstart_requested-60);
+  if(!zoomDragging){rng.value=String(sh);el('zoom-vshift-val').textContent=(sh>0?'+':'')+sh+' ln';}
+  el('zoom-pan-wrap').hidden=(z.mode_requested!==1);
+  rst.disabled=!token||zoomBusy||sh===0;
+  if(zoomError){st.textContent=zoomError;return;}
+  const names=['4:3 Normal (960×720)','16:9 Letterbox Zoom (1280×720)','16:9 Squeeze LD (1280×720)'];
+  const pend=z.mode_requested!==z.mode_applied||z.vstart_requested!==z.vstart_applied;
+  st.textContent=pend?'Switching at next frame…':(names[z.mode_applied]||'4:3')+(z.mode_applied===1&&sh!==0?' · pan '+(sh>0?'+':'')+sh+' ln':'');
+}
+function dbToPct(db){return Math.max(0,Math.min(100,((db+60)/60)*100));}
+function showAudioTelemetry(t){
+  const sec=el('audio-health-section');
+  if(!t){sec.hidden=true;return;}
+  sec.hidden=false;
+  const hasM=Boolean(t.has_meters);
+  el('vu-meters').style.opacity=hasM?'1':'0.45';
+  const lRms=hasM?dbToPct(t.rms_l_dbfs):0, rRms=hasM?dbToPct(t.rms_r_dbfs):0;
+  const lPk=hasM?dbToPct(t.peak_l_dbfs):0, rPk=hasM?dbToPct(t.peak_r_dbfs):0;
+  el('vu-l-bar').style.width=lRms.toFixed(1)+'%';el('vu-l-pk').style.left=lPk.toFixed(1)+'%';
+  el('vu-r-bar').style.width=rRms.toFixed(1)+'%';el('vu-r-pk').style.left=rPk.toFixed(1)+'%';
+  el('vu-l-val').textContent=hasM?(t.peak_l_dbfs<=-90?'−∞':t.peak_l_dbfs.toFixed(0)+' dB'):'Bitstream';
+  el('vu-r-val').textContent=hasM?(t.peak_r_dbfs<=-90?'−∞':t.peak_r_dbfs.toFixed(0)+' dB'):'Bitstream';
+  const cxRow=el('vu-cx-row');
+  if(t.source==='analog'&&t.cx_enabled){
+    cxRow.hidden=false;
+    const gr=Math.max(0,Math.min(14,-Number(t.cx_gain_db||0)));
+    el('vu-cx-bar').style.width=((gr/14)*100).toFixed(1)+'%';
+    el('vu-cx-val').textContent=Number(t.cx_gain_db||0).toFixed(1)+' dB';
+  }else{cxRow.hidden=true;}
+  el('ah-codec').textContent=(t.codec||t.source)+' · '+(t.rate===48000?'48k':'44.1k');
+  const lk=el('ah-lock');lk.textContent=t.locked?'Locked':'Acquiring';lk.className='audio-pill '+(t.locked?'ok':'warn');
+  const errEl=el('ah-err');
+  const extra=t.extra_label?(' · '+t.extra_errors+' '+t.extra_label):'';
+  errEl.textContent=t.errors+' err'+extra;
+  errEl.className='audio-pill '+(t.errors>0?'warn':'');
+}
+async function pollAudioMeters(){
+  try{const r=await fetch('/api/audio-telemetry',{cache:'no-store'});if(r.ok){showAudioTelemetry(await r.json());}}catch(e){}
+  setTimeout(pollAudioMeters,250);
+}
 let deintBusy=false, deintRevision=0;
 let osdBusy=false, osdRevision=0, osdError='';
 function showOsd(state){
@@ -969,13 +1173,17 @@ el('reset-bwdif').addEventListener('click',async()=>{
   }catch(e){el('notice').textContent='Could not reset BWDIF fallback counter.';}
   finally{deintRevision++;deintBusy=false;btn.disabled=!token;}
 });
-async function refresh(){const request=++refreshVersion,versions=controls.map(c=>c.revision()),revision=correctionRevision,dnrRev=dnrRevision,ctiRev=ctiRevision,rfEqRev=rfEqRevision,fmWbRev=fmWbRevision,p2Rev=p2Revision,ac3Rev=ac3OutRevision,dtsRev=dtsOutRevision,cxRev=cxRevision,deintRev=deintRevision,osdRev=osdRevision;try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error();
+async function refresh(){const request=++refreshVersion,versions=controls.map(c=>c.revision()),revision=correctionRevision,dnrRev=dnrRevision,ctiRev=ctiRevision,rfEqRev=rfEqRevision,fmWbRev=fmWbRevision,p2Rev=p2Revision,ac3Rev=ac3OutRevision,dtsRev=dtsOutRevision,cxRev=cxRevision,chRev=chRevision,lsRev=lsRevision,zRev=zoomRevision,deintRev=deintRevision,osdRev=osdRevision;try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error();
 const s=await r.json();if(request!==refreshVersion)return;token=s.token;showCpu(s.cpu_percent);
 controls.forEach((c,i)=>c.show(s,versions[i]));
 showAc3Output(s,ac3Rev);
 showDtsOutput(s,dtsRev);
 showAnalogCx(s,cxRev);
+showAnalogChannel(s,chRev);
+showLipSync(s,lsRev);
 if(!changingRate)showVideo(s.video_rate);
+if(!zoomBusy&&!zoomDragging&&zRev===zoomRevision)showZoom(s.video_zoom);
+showAudioTelemetry(s.audio_telemetry);
 if(!correctionBusy&&revision===correctionRevision)showCorrection(s.rf_correction);
 if(!presetBusy&&!dnrBusy&&dnrRev===dnrRevision)showDnr(s.video_dnr);
 if(!presetBusy&&!ctiBusy&&ctiRev===ctiRevision)showCti(s.video_cti);
@@ -992,8 +1200,8 @@ el('selected').textContent=s.selected?(s.selected==='digital'?'Digital':s.select
 el('vbi').textContent=s.vbi?s.vbi.summary:'Unavailable';
 el('state').textContent=s.state;for(const k of ['analog','digital','ac3','dts'])el(k).textContent=(s.sources[k]&&s.sources[k].reason)||'Unknown';
 el('notice').textContent=s.switching_available?s.message:'Playback status is unavailable. Audio preferences can still be saved.';}catch(e){if(request!==refreshVersion)return;token=null;showCpu({});
-for(const id of ['preference','save','ac3-output','dts-output','analog-cx','resampler','analog-resampler','ethadc-save','video-rate','rf-correction','preset-default','preset-noisy_clv','preset-animation','preset-raw','dnr-y','dnr-c','dnr-cti','dnr-dehalo','dnr-rf-mtf','dnr-rf-eq','dnr-fm-wb','p2-rfsic','p2-yc-align','p2-asym-iq','p2-cfl','p2-b5-wiener','dnr-ire0','reset-bwdif','video-osd'])el(id).disabled=true;
-for(const id of ['ac3-output-status','dts-output-status','analog-cx-status','resampler-status','analog-resampler-status','video-status','ethadc-status','correction-status','preset-status','dnr-status','cti-status','rf-eq-status','fm-wb-status','phase2-status','osd-status'])el(id).textContent='Status unavailable.';
+for(const id of ['preference','save','ac3-output','dts-output','analog-cx','analog-channel','lip-sync','lip-sync-reset','resampler','analog-resampler','ethadc-save','video-rate','video-zoom','zoom-vshift','zoom-vshift-reset','rf-correction','preset-default','preset-noisy_clv','preset-animation','preset-raw','dnr-y','dnr-c','dnr-cti','dnr-dehalo','dnr-rf-mtf','dnr-rf-eq','dnr-fm-wb','p2-rfsic','p2-yc-align','p2-asym-iq','p2-cfl','p2-b5-wiener','dnr-ire0','reset-bwdif','video-osd'])el(id).disabled=true;
+for(const id of ['ac3-output-status','dts-output-status','analog-cx-status','analog-channel-status','lip-sync-status','resampler-status','analog-resampler-status','video-status','zoom-status','ethadc-status','correction-status','preset-status','dnr-status','cti-status','rf-eq-status','fm-wb-status','phase2-status','osd-status'])el(id).textContent='Status unavailable.';
 el('state').textContent='Disconnected';el('rf-source').textContent='Unknown';el('selected').textContent='Unknown';el('vbi').textContent='Unknown';el('deint').textContent='Unknown';el('bwdif-fallbacks').textContent='—';for(const k of ['analog','digital','ac3','dts'])el(k).textContent='Unknown';
 el('notice').textContent='Cannot reach the device. Status is unavailable.';}}
 el('preference').addEventListener('change',()=>{sourceDirty=true;el('save').disabled=!token;el('source-feedback').textContent='Unsaved change.';});
@@ -1003,7 +1211,7 @@ body:JSON.stringify({preference:el('preference').value})});if(!r.ok)throw Error(
 el('source-feedback').textContent='Audio source preference saved.';}
 catch(e){el('source-feedback').textContent='Could not save the audio source. Try again.';}
 finally{savingSource=false;await refresh();}});
-refresh();pollStream();setInterval(refresh,2000);"""
+refresh();pollStream();pollAudioMeters();setInterval(refresh,2000);"""
 
 class CpuMeters:
     def __init__(self, path=Path("/proc/stat"), clock=time.monotonic):
@@ -1101,6 +1309,9 @@ class Server(ThreadingHTTPServer):
                  video_deint_path=Path('/sys/class/misc/endgame-audio-return/device/video_deint'),
                  video_osd_path=Path('/sys/class/misc/endgame-audio-return/device/video_osd'),
                  video_osd_cells_path=Path('/sys/class/misc/endgame-audio-return/device/video_osd_cells'),
+                 video_zoom_path=Path('/sys/class/misc/endgame-audio-return/device/video_zoom'),
+                 audio_ctrl_path=Path('/run/endgame-efm/audio.ctrl'),
+                 audio_telemetry_path=Path('/run/endgame-efm/audio.telemetry'),
                  web_address_fn=None):
         self.cpu_meters = CpuMeters()
         self.settings = settings
@@ -1131,6 +1342,11 @@ class Server(ThreadingHTTPServer):
         self.video_osd_path = video_osd_path
         self.video_osd_cells_path = video_osd_cells_path
         self.video_osd_lock = threading.Lock()
+        self.video_zoom_path = video_zoom_path
+        self.video_zoom_lock = threading.Lock()
+        self.audio_ctrl_path = audio_ctrl_path
+        self.audio_ctrl_lock = threading.Lock()
+        self.audio_telemetry_path = audio_telemetry_path
         self.web_address_fn = web_address_fn
         self._osd_last_payload = None
         self._osd_stop = threading.Event()
@@ -1142,7 +1358,9 @@ class Server(ThreadingHTTPServer):
         self.restore_video_fm_wb()
         self.restore_video_rf_eq()
         self.restore_video_phase2()
+        self.restore_video_zoom()
         self.restore_video_osd()
+        self.write_audio_ctrl()
 
     def current_web_address(self):
         if self.web_address_fn is not None:
@@ -1353,6 +1571,43 @@ class Server(ThreadingHTTPServer):
     def video_fm_wb(self):
         return self.switch_state(self.video_fm_wb_path)
 
+    def restore_video_zoom(self):
+        with self.video_zoom_lock:
+            state = self.zoom_state(self.video_zoom_path)
+            if state is None:
+                return
+            if (state["mode_requested"] == self.settings.zoom_mode and
+                    state["vstart_requested"] == self.settings.zoom_vstart):
+                return
+            try:
+                self.video_zoom_path.write_text(f"{self.settings.zoom_mode} {self.settings.zoom_vstart}\n")
+            except OSError:
+                pass
+
+    def write_audio_ctrl(self):
+        with self.audio_ctrl_lock:
+            try:
+                parent = self.audio_ctrl_path.parent
+                if not parent.exists():
+                    return
+                tmp = self.audio_ctrl_path.with_name(self.audio_ctrl_path.name + ".tmp")
+                tmp.write_text(f"analog_channel={self.settings.analog_channel}\nlip_sync_ms={self.settings.lip_sync_ms}\n")
+                os.replace(tmp, self.audio_ctrl_path)
+            except OSError:
+                pass
+
+    def video_zoom(self):
+        return self.zoom_state(self.video_zoom_path)
+
+    def audio_telemetry(self):
+        try:
+            data = json.loads(self.audio_telemetry_path.read_text())
+            if isinstance(data, dict) and "ts" in data and (time.time() - float(data["ts"])) <= 3.0:
+                return data
+        except (OSError, ValueError, TypeError):
+            pass
+        return None
+
     def video_phase2(self):
         return self.phase2_state(self.video_phase2_path)
 
@@ -1472,6 +1727,19 @@ class Server(ThreadingHTTPServer):
         return None
 
     @staticmethod
+    def zoom_state(path):
+        try:
+            parts = list(map(int, path.read_text().split()))
+            if (len(parts) == 4 and parts[0] in ZOOM_MODES and parts[2] in ZOOM_MODES and
+                    ZOOM_VSTART_MIN <= parts[1] <= ZOOM_VSTART_MAX and
+                    ZOOM_VSTART_MIN <= parts[3] <= ZOOM_VSTART_MAX):
+                return dict(mode_requested=parts[0], vstart_requested=parts[1],
+                            mode_applied=parts[2], vstart_applied=parts[3])
+        except (OSError, ValueError):
+            pass
+        return None
+
+    @staticmethod
     def cti_state(path):
         try:
             parts = list(map(int, path.read_text().split()))
@@ -1570,10 +1838,14 @@ class Handler(BaseHTTPRequestHandler):
                                         video_rf_eq=self.server.video_rf_eq(),
                                         video_fm_wb=self.server.video_fm_wb(),
                                         video_phase2=self.server.video_phase2(),
+                                        video_zoom=self.server.video_zoom(),
+                                        audio_telemetry=self.server.audio_telemetry(),
                                         audio_mode=self.server.audio_mode(),
                                         vbi=self.server.vbi(),
                                         video_deint=self.server.video_deint(),
                                         video_osd=self.server.video_osd()))
+        if self.path == '/api/audio-telemetry':
+            return self.reply(200, self.server.audio_telemetry())
         if self.path == '/api/ethadc' and self.server.ethadc is not None:
             try:
                 return self.reply(200, self.server.ethadc.status())
@@ -1608,7 +1880,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.valid_host():
             return self.reply(403, {"error": "Use the device address"})
-        if self.path not in ("/api/preference", "/api/resampler", "/api/ac3-output", "/api/dts-output", "/api/analog-cx", '/api/rf/capture', '/api/rf/discard', '/api/video-rate', '/api/rf-correction', '/api/video-dnr', '/api/video-cti', '/api/video-rf-eq', '/api/video-fm-wb', '/api/video-phase2', '/api/video-preset', '/api/video-deint/reset', '/api/video-osd', '/api/ethadc'):
+        if self.path not in ("/api/preference", "/api/resampler", "/api/ac3-output", "/api/dts-output", "/api/analog-cx", "/api/analog-channel", "/api/lip-sync", '/api/rf/capture', '/api/rf/discard', '/api/video-rate', '/api/video-zoom', '/api/rf-correction', '/api/video-dnr', '/api/video-cti', '/api/video-rf-eq', '/api/video-fm-wb', '/api/video-phase2', '/api/video-preset', '/api/video-deint/reset', '/api/video-osd', '/api/ethadc'):
             return self.reply(404, {"error": "Not found"})
         if not secrets.compare_digest(self.headers.get("X-Endgame-Token", ""), self.server.token):
             return self.reply(403, {"error": "Reload this device page"})
@@ -1960,6 +2232,51 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.settings.save(dts_output=data['dts_output'])
                 except OSError:
                     return self.reply(503, {'error': 'Could not persist DTS output mode'})
+                return self.reply(200, self.server.settings.status())
+            if self.path == '/api/video-zoom':
+                allowed = {'mode', 'vstart'}
+                if (not isinstance(data, dict) or not data or not set(data).issubset(allowed) or
+                        ('mode' in data and (type(data['mode']) is not int or data['mode'] not in ZOOM_MODES)) or
+                        ('vstart' in data and (type(data['vstart']) is not int or not (ZOOM_VSTART_MIN <= data['vstart'] <= ZOOM_VSTART_MAX)))):
+                    return self.reply(400, {'error': 'Expected mode (0..2) and/or vstart (0..120)'})
+                path = self.server.video_zoom_path
+                with self.server.video_zoom_lock:
+                    cur = self.server.zoom_state(path)
+                    if cur is None:
+                        return self.reply(409, {'error': 'Display zoom control is unavailable'})
+                    mode = data.get('mode', cur['mode_requested'])
+                    vstart = data.get('vstart', cur['vstart_requested'])
+                    try:
+                        path.write_text(f"{mode} {vstart}\n")
+                    except OSError:
+                        return self.reply(503, {'error': 'Display zoom write failed'})
+                    state = self.server.zoom_state(path)
+                if state is None or state['mode_requested'] != mode or state['vstart_requested'] != vstart:
+                    return self.reply(503, {'error': 'Display zoom readback failed'})
+                try:
+                    self.server.settings.save(zoom_mode=mode, zoom_vstart=vstart)
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist display zoom setting'})
+                return self.reply(200, state)
+            if self.path == '/api/analog-channel':
+                if not isinstance(data, dict) or set(data) != {'analog_channel'} or data['analog_channel'] not in ANALOG_CHANNELS:
+                    return self.reply(400, {'error': 'Expected stereo, left, or right'})
+                try:
+                    self.server.settings.save(analog_channel=data['analog_channel'])
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist analog channel setting'})
+                self.server.write_audio_ctrl()
+                return self.reply(200, self.server.settings.status())
+            if self.path == '/api/lip-sync':
+                if (not isinstance(data, dict) or set(data) != {'lip_sync_ms'} or
+                        type(data['lip_sync_ms']) is not int or
+                        not (LIP_SYNC_MIN_MS <= data['lip_sync_ms'] <= LIP_SYNC_MAX_MS)):
+                    return self.reply(400, {'error': f'Expected integer lip_sync_ms {LIP_SYNC_MIN_MS}..{LIP_SYNC_MAX_MS}'})
+                try:
+                    self.server.settings.save(lip_sync_ms=data['lip_sync_ms'])
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist lip-sync setting'})
+                self.server.write_audio_ctrl()
                 return self.reply(200, self.server.settings.status())
             if self.path == '/api/analog-cx':
                 if not isinstance(data, dict) or set(data) != {'analog_cx'} or data['analog_cx'] not in ANALOG_CX_MODES:

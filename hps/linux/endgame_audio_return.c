@@ -32,6 +32,7 @@
 #define VIDEO_RFEQ_CTRL_KEY 0x52450000u
 #define VIDEO_RFEQ_TAP_KEY 0x52500000u
 #define VIDEO_P2_CTRL_KEY 0x50320000u
+#define VIDEO_ZOOM_CTRL_KEY 0x5A4D0000u
 #define VIDEO_OSD_OFFSET 100
 #define VIDEO_OSD_KEY 0x4F530000u
 #define VIDEO_OSD_CELL_KEY 0x4F400000u
@@ -46,7 +47,7 @@ struct ar_device {
 	struct mutex lock;
 	bool opened, online;
 	bool has_video_rate, has_rf_correction, has_video_dnr, has_video_cti, has_audio_mode, has_vbi,
-	     has_video_deint, has_video_osd, has_rf_eq, has_phase2;
+	     has_video_deint, has_video_osd, has_rf_eq, has_phase2, has_video_zoom;
 	u32 rf_eq_req, fm_wb_req, p2_ctrl_req;
 };
 
@@ -806,6 +807,78 @@ static DEVICE_ATTR_RW(video_phase2);
 static struct attribute *phase2_attrs[] = { &dev_attr_video_phase2.attr, NULL };
 static const struct attribute_group phase2_group = { .attrs = phase2_attrs };
 
+static bool ar_zoom_csr_present(struct ar_device *d)
+{
+	u32 w6 = 0, w16 = 0;
+
+	if (!ar_cti_csr_present(d) || !ar_vbi_csr_present(d))
+		return false;
+	if (ar_vbi_read_word(d, 0x0eu, &w6))
+		return false;
+	if (ar_vbi_read_word(d, 0x40u, &w16))
+		return false;
+	return (w16 >> 20) == 0xau;
+}
+
+static ssize_t video_zoom_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	u32 w16 = 0;
+	int err;
+	ssize_t ret;
+
+	mutex_lock(&d->lock);
+	if (!d->online || !ar_vbi_csr_present(d)) {
+		ret = -ENODEV;
+	} else {
+		err = ar_vbi_read_word(d, 0x40u, &w16);
+		if (err)
+			ret = err;
+		else if ((w16 >> 20) != 0xau)
+			ret = -ENODEV;
+		else
+			ret = sysfs_emit(buf, "%u %u %u %u\n",
+					 (w16 >> 7) & 3u, w16 & 0x7fu,
+					 (w16 >> 16) & 3u, (w16 >> 9) & 0x7fu);
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static ssize_t video_zoom_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	unsigned int mode, vstart = 60u;
+	u32 req, w16 = 0;
+	char extra;
+	int parsed, err;
+	ssize_t ret = count;
+
+	parsed = sscanf(buf, "%u %u %c", &mode, &vstart, &extra);
+	if ((parsed != 1 && parsed != 2) || mode > 2u || vstart > 120u)
+		return -EINVAL;
+	req = (mode << 7) | vstart;
+	mutex_lock(&d->lock);
+	if (!d->online || !ar_cti_csr_present(d) || !ar_vbi_csr_present(d)) {
+		ret = -ENODEV;
+	} else {
+		writel(VIDEO_ZOOM_CTRL_KEY | req, d->regs + VIDEO_CTI_OFFSET);
+		udelay(2);
+		err = ar_vbi_read_word(d, 0x40u, &w16);
+		if (err)
+			ret = err;
+		else if ((w16 >> 20) != 0xau || (w16 & 0x1ffu) != req)
+			ret = -EIO;
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static DEVICE_ATTR_RW(video_zoom);
+static struct attribute *video_zoom_attrs[] = { &dev_attr_video_zoom.attr, NULL };
+static const struct attribute_group video_zoom_group = { .attrs = video_zoom_attrs };
+
 static ssize_t audio_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct ar_device *d = dev_get_drvdata(dev);
@@ -1113,6 +1186,7 @@ static int ar_probe(struct platform_device *pdev)
 		bool probe_osd = ar_optional_csr_present(d, VIDEO_OSD_OFFSET, VIDEO_OSD_KEY);
 		bool probe_rfeq = ar_rfeq_csr_present(d);
 		bool probe_phase2 = ar_phase2_csr_present(d);
+		bool probe_zoom = ar_zoom_csr_present(d);
 
 		mutex_unlock(&d->lock);
 		if (probe_vbi) {
@@ -1145,10 +1219,19 @@ static int ar_probe(struct platform_device *pdev)
 				goto remove_rf_eq_group;
 			d->has_phase2 = true;
 		}
+		if (probe_zoom) {
+			ret = sysfs_create_group(&d->dev->kobj, &video_zoom_group);
+			if (ret)
+				goto remove_phase2_group;
+			d->has_video_zoom = true;
+		}
 	}
 	/* Retain struct/MMIO across detach if an open FD still references d. */
 	get_device(d->dev);
 	return 0;
+remove_phase2_group:
+	if (d->has_phase2)
+		sysfs_remove_group(&d->dev->kobj, &phase2_group);
 remove_rf_eq_group:
 	if (d->has_rf_eq)
 		sysfs_remove_group(&d->dev->kobj, &rf_eq_group);
@@ -1192,6 +1275,8 @@ static void ar_detach(struct platform_device *pdev)
 	struct ar_device *d = platform_get_drvdata(pdev);
 	bool busy;
 
+	if (d->has_video_zoom)
+		sysfs_remove_group(&d->dev->kobj, &video_zoom_group);
 	if (d->has_phase2)
 		sysfs_remove_group(&d->dev->kobj, &phase2_group);
 	if (d->has_rf_eq)

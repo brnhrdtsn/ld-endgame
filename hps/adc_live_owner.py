@@ -172,6 +172,8 @@ def main():
                     ac3_output = saved.ac3_output
                     dts_output = saved.dts_output
                     analog_cx = saved.analog_cx
+                    analog_channel = saved.analog_channel
+                    lip_sync_ms = saved.lip_sync_ms
                     if preference != last_preference:
                         probe.reset_disc()
                         last_preference = preference
@@ -199,13 +201,23 @@ def main():
                     probe.start_session(session)
                     evidence = args.directory/'adc.track'
                     ready = args.directory/'adc.ready'
+                    audio_ctrl = args.directory/'audio.ctrl'
+                    audio_tel = args.directory/'audio.telemetry'
                     ready.unlink(missing_ok=True)
+                    audio_tel.unlink(missing_ok=True)
+                    tmp_ctrl = args.directory/'audio.ctrl.tmp'
+                    tmp_ctrl.write_text(f'analog_channel={analog_channel}\nlip_sync_ms={lip_sync_ms}\n')
+                    os.replace(tmp_ctrl, audio_ctrl)
                     env = dict(os.environ, ENDGAME_RF_MODE='adc',
                                ENDGAME_ANALOG_RESAMPLER=mode,
                                ENDGAME_DIGITAL_RESAMPLER=mode,
                                ENDGAME_AC3_OUTPUT=ac3_output,
                                ENDGAME_DTS_OUTPUT=dts_output,
                                ENDGAME_ANALOG_CX=analog_cx,
+                               ENDGAME_ANALOG_CHANNEL=analog_channel,
+                               ENDGAME_LIP_SYNC_MS=str(lip_sync_ms),
+                               ENDGAME_AUDIO_CTRL=str(audio_ctrl),
+                               ENDGAME_AUDIO_TELEMETRY=str(audio_tel),
                                ENDGAME_ADC_EVIDENCE=str(evidence),
                                ENDGAME_RF_SAMPLES=str(7200*40000000),
                                LD_LIBRARY_PATH=str(args.directory/'lib'))

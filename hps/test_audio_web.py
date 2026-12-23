@@ -975,4 +975,91 @@ class WebTests(unittest.TestCase):
         self.assertIn(b"Measured \xc2\xb7 Luma NR off", js)
         self.assertIn(b"Fixed-floor Luma DNR", js)
 
+    def test_video_zoom_analog_channel_lipsync_and_audio_telemetry(self):
+        import time
+        zoom_path = Path(self.tmp.name) / "video_zoom"
+        zoom_path.write_text("0 60 0 60\n")
+        ctrl_path = Path(self.tmp.name) / "audio.ctrl"
+        tel_path = Path(self.tmp.name) / "audio.telemetry"
+        self.server.video_zoom_path = zoom_path
+        self.server.audio_ctrl_path = ctrl_path
+        self.server.audio_telemetry_path = tel_path
+
+        token = json.loads(self.request("GET", "/api/status")[1])["token"]
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": token}
+
+        orig_write = Path.write_text
+        def fake_write(p, text, *a, **kw):
+            if p == zoom_path:
+                m, vs = text.strip().split()
+                return orig_write(p, f"{m} {vs} {m} {vs}\n", *a, **kw)
+            return orig_write(p, text, *a, **kw)
+
+        with patch.object(Path, "write_text", fake_write):
+            # 1. Switch to 16:9 Letterbox Zoom + +24 line subtitle pan (vstart=84)
+            code, body = self.request("POST", "/api/video-zoom", '{"mode":1,"vstart":84}', headers)
+            self.assertEqual(code, 200)
+            z = json.loads(body)
+            self.assertEqual((z["mode_requested"], z["vstart_requested"], z["mode_applied"], z["vstart_applied"]),
+                             (1, 84, 1, 84))
+
+            # 2. Switch to 16:9 Squeeze LD (mode=2) preserving vstart
+            code, body = self.request("POST", "/api/video-zoom", '{"mode":2}', headers)
+            self.assertEqual(code, 200)
+            z = json.loads(body)
+            self.assertEqual((z["mode_requested"], z["vstart_requested"]), (2, 84))
+
+            # 3. Reject out-of-range mode & vstart
+            self.assertEqual(self.request("POST", "/api/video-zoom", '{"mode":3}', headers)[0], 400)
+            self.assertEqual(self.request("POST", "/api/video-zoom", '{"vstart":121}', headers)[0], 400)
+
+        # 4. Analog channel routing (stereo -> left -> right) updates live audio.ctrl
+        code, body = self.request("POST", "/api/analog-channel", '{"analog_channel":"right"}', headers)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["analog_channel"], "right")
+        self.assertIn("analog_channel=right\n", ctrl_path.read_text())
+        self.assertEqual(self.request("POST", "/api/analog-channel", '{"analog_channel":"mono"}', headers)[0], 400)
+
+        # 5. Audio lip-sync delay (-40..+150 ms) updates live audio.ctrl
+        code, body = self.request("POST", "/api/lip-sync", '{"lip_sync_ms":35}', headers)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["lip_sync_ms"], 35)
+        self.assertIn("lip_sync_ms=35\n", ctrl_path.read_text())
+        self.assertEqual(self.request("POST", "/api/lip-sync", '{"lip_sync_ms":-50}', headers)[0], 400)
+        self.assertEqual(self.request("POST", "/api/lip-sync", '{"lip_sync_ms":200}', headers)[0], 400)
+
+        # 6. Persistence check
+        reloaded = Settings(self.path)
+        self.assertEqual((reloaded.zoom_mode, reloaded.zoom_vstart, reloaded.analog_channel, reloaded.lip_sync_ms),
+                         (2, 84, "right", 35))
+
+        # 7. Audio telemetry freshness vs expiry
+        tel_path.write_text(json.dumps(dict(
+            ts=time.time(), source="analog", mode="pcm", rate=44100, has_meters=True,
+            peak_l_dbfs=-6.2, peak_r_dbfs=-9.4, rms_l_dbfs=-14.0, rms_r_dbfs=-16.0,
+            analog_channel="right", lip_sync_ms=35, cx_enabled=True, cx_gain_db=-7.2,
+            codec="Analog FM Right (Ch 2)", locked=True, frames_ok=1000, errors=0,
+            extra_errors=0, extra_label="",
+        )))
+        code, body = self.request("GET", "/api/audio-telemetry")
+        self.assertEqual(code, 200)
+        tel = json.loads(body)
+        self.assertEqual(tel["peak_l_dbfs"], -6.2)
+        self.assertEqual(tel["cx_gain_db"], -7.2)
+
+        # Stale telemetry (>3s old) returns null cleanly
+        tel_path.write_text(json.dumps(dict(ts=time.time() - 10.0, source="analog")))
+        code, body = self.request("GET", "/api/audio-telemetry")
+        self.assertEqual(code, 200)
+        self.assertIsNone(json.loads(body))
+
+        # Verify UI markup & JS wiring
+        page = self.request("GET", "/")[1]
+        js = self.request("GET", "/app.js")[1]
+        for marker in (b"video-zoom", b"16:9 Squeeze LD", b"zoom-vshift", b"analog-channel",
+                       b"lip-sync", b"audio-health-section", b"vu-l-bar", b"vu-cx-bar"):
+            self.assertIn(marker, page)
+        for marker in (b"/api/video-zoom", b"/api/analog-channel", b"/api/lip-sync", b"/api/audio-telemetry"):
+            self.assertIn(marker, js)
+
 if __name__ == "__main__": unittest.main()

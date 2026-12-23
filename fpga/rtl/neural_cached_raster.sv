@@ -19,7 +19,9 @@ module neural_cached_raster #(
  output logic [10:0] out_x,out_y,
  output logic [2:0] video_pixel_flags,
  output logic [31:0] row_underflows,frames_repeated,
- output logic signal_lost,event_overflow
+ output logic signal_lost,event_overflow,
+ input  logic [8:0] zoom_ctrl = 9'd60,
+ output logic [8:0] zoom_applied
 );
  localparam HT=1650,VT=750;
  localparam integer PIX_W = 2 + 3*PX_BITS;
@@ -35,17 +37,31 @@ module neural_cached_raster #(
  logic [63:0] pending_field,field_id;
  logic pending_parity,pending_weave;
  logic [7:0] grant_row[0:3];logic [3:0] grant_present,grant_good;
- // Adopt three blank lines before active video to prime four filtered rows.
- wire adopt=h==0&&v==747&&pending&&!event_overflow;
- logic [8:0] make_row;logic [9:0] load_x,hx;
- localparam IDLE=0,LOAD=1,DRAIN=2,FILTER=3,FINISH=4;
- logic [2:0] state;logic source_good;
+ // Frame-atomic aspect/zoom state latched in VBLANK (v=741) before earliest adopt (v=742).
+ // zoom_mode_f: 0=4:3 normal (960x720, 480->720), 1=16:9 letterbox zoom (1280x720, 360->720),
+ //              2=16:9 Squeeze LD anamorphic (1280x720, 480->720 full vertical res).
+ logic [1:0] zoom_mode_f;
+ logic [6:0] zoom_vstart_f;
+ wire wide_h = (zoom_mode_f != 2'd0);
+ wire crop_v = (zoom_mode_f == 2'd1);
+ wire [9:0] adopt_v = crop_v ? 10'd742 : (wide_h ? 10'd746 : 10'd747);
+ // Adopt blank lines before active video to prime four filtered rows (3 in 4:3, 4 in Squeeze, 8 in Letterbox).
+ wire adopt=h==0&&v==adopt_v&&pending&&!event_overflow;
+ logic [8:0] make_row;logic [9:0] load_x,loaded_x;logic load_active,load_done;logic [10:0] hx;
+ localparam IDLE=0,FILTER=1,FINISH=2;
+ logic [1:0] state;logic source_good;
  logic signed [9:0] ybase;logic [1:0] yphase;
- wire signed [9:0] next_ybase=ybase+(yphase==2?10'sd0:10'sd1);
- wire signed [10:0] oldest_needed=(h>=1120?11'(next_ybase):11'(ybase))-11'sd1;
- wire space=make_row<5||(v<720&&$signed({2'b0,make_row})-11'sd5<oldest_needed);
+ wire signed [9:0] next_ybase = crop_v ? (ybase + (yphase == 2'd0 ? 10'sd1 : 10'sd0))
+                                       : (ybase + (yphase == 2'd2 ? 10'sd0 : 10'sd1));
+ wire pic_end = wide_h ? (h >= 12'd1280) : (h >= 12'd1120);
+ wire signed [10:0] oldest_needed=(pic_end?11'(next_ybase):11'(ybase))-11'sd1;
+ wire [8:0] need_lo = crop_v ? ((zoom_vstart_f >= 7'd2) ? (9'(zoom_vstart_f) - 9'd2) : 9'd0) : 9'd0;
+ wire [8:0] need_hi = crop_v ? ((zoom_vstart_f <= 7'd118) ? (9'(zoom_vstart_f) + 9'd361) : 9'd479) : 9'd479;
+ wire skip_row = crop_v && ((make_row < need_lo) || (make_row > need_hi));
+ wire [9:0] prime_end = {1'b0, need_lo} + 10'd5;
+ wire space=({1'b0,make_row}<prime_end)||(v<720&&$signed({2'b0,make_row})-11'sd5<oldest_needed);
  wire row_match=grant_present[make_row[2:1]]&&grant_epoch[make_row[2:1]]==epoch&&grant_row[make_row[2:1]]==make_row[8:1];
- assign cache_read=!reset&&state==LOAD;
+ assign cache_read=!reset&&load_active;
  assign cache_slot=make_row[2:1];assign cache_x=load_x;
  logic [9:0] request_x;
  always_ff @(posedge pixel_clk)if(cache_read)request_x<=load_x;
@@ -54,9 +70,10 @@ module neural_cached_raster #(
   .native_line(make_row[0]==parity),.de(cache_valid),.valid(cache_valid&&source_good),
   .x(request_x),.data(cache_data),.rgb(pre_rgb),.out_de(pre_de),.good(pre_good),
   .colour_good(pre_colour),.out_x(pre_x));
- logic [9:0] base;logic [5:0] phase;
+ logic [9:0] base;logic [7:0] phase;
  logic [PIX_W-1:0] sample_q[0:3];logic [1:0] low_q;logic hvalid_q;
- wire issue=state==FILTER&&!reset;
+ wire can_filter = (state == FILTER) && (load_done || (loaded_x > (base + 10'd4)));
+ wire issue = can_filter && !reset;
  // Four interleaved source banks supply four adjacent samples per clock.
  for(genvar b=0;b<4;b++)begin: source_banks
   (* ramstyle="M20K" *) logic [PIX_W-1:0] data[0:255];
@@ -66,15 +83,17 @@ module neural_cached_raster #(
    if(issue)sample_q[b]<=data[first[9:2]+8'(b<first[1:0])];
   end
  end
- // Partition of unity c0 + c1 + c2 + c3 == 4096 holds on all 44 active phases (0..43);
- // packing {c3, c2, c0} into 39 bits fits hc in 1 M20K (<=40 bits) instead of 2 M20Ks.
- (* ramstyle="M20K" *) logic [38:0] hc[0:63];
+ // Partition of unity c0 + c1 + c2 + c3 == 4096 holds on all 44 4:3 phases (0..43)
+ // and all 176 16:9 phases (64..239); packing {c3, c2, c0} into 39 bits fits both
+ // tables in the same single 256x39 M20K (<= 512x40).
+ (* ramstyle="M20K" *) logic [38:0] hc[0:255];
  initial begin : init_hc
-  logic [51:0] tmp_hc[0:63];
+  logic [51:0] tmp_hc[0:255];
   $readmemh("scale_h.hex",tmp_hc);
-  for(int idx=0;idx<64;idx++)
+  for(int idx=0;idx<256;idx++)
    hc[idx]={tmp_hc[idx][51:39],tmp_hc[idx][38:26],tmp_hc[idx][12:0]};
  end
+ wire [7:0] hc_addr = wide_h ? (8'd64 + phase) : phase;
  logic [38:0] hc_q;logic hc_active_q;
  wire signed [12:0] hc_c0=$signed(hc_q[12:0]);
  wire signed [12:0] hc_c2=$signed(hc_q[25:13]);
@@ -84,27 +103,38 @@ module neural_cached_raster #(
  logic [4*PIX_W-1:0] hsamples;
  always_ff @(posedge pixel_clk)begin
   hvalid_q<=!reset&&issue;
-  if(issue)begin low_q<=2'(base-1'b1);hc_q<=hc[phase];hc_active_q<=(phase<6'd44);end
+  if(issue)begin
+   low_q<=2'(base-1'b1);
+   hc_q<=hc[hc_addr];
+   hc_active_q<=wide_h ? (phase < 8'd176) : (phase < 8'd44);
+  end
  end
  for(genvar t=0;t<4;t++)assign hsamples[t*PIX_W+:PIX_W]=sample_q[2'(low_q+t)];
  wire hdone;wire [31:0] hpixel;
- // Preserve 10-bit Q2 RGB or YCbCr10 between H and V scalers inside the same 10 filtered_rows M20Ks (32 <= 40 bits).
+ // Preserve 10-bit Q2 RGB or YCbCr10 between H and V scalers inside filtered_rows M20Ks (32 <= 40 bits).
  scale_rgb4_pairs #(.IN_BITS(PX_BITS),.OUT_BITS(10),.DITHER(1'b0)) horizontal(.clk(pixel_clk),.reset,.valid(hvalid_q),.samples(hsamples),.coefficients(hcoeff),.dither_xy(4'd0),.out_valid(hdone),.result(hpixel));
- logic [9:0] hx_pipe[0:3];
+ logic [10:0] hx_pipe[0:3];
  always_ff @(posedge pixel_clk)begin
   hx_pipe[0]<=hx;for(integer i=1;i<4;i++)hx_pipe[i]<=hx_pipe[i-1];
  end
  logic [8:0] row_tag[0:4];logic [4:0] row_valid;
- logic [31:0] vertical_q[0:4];logic [8:0] taps_q[0:3];
+ wire [31:0] vertical_q[0:4];logic [8:0] taps_q[0:3];
  logic [127:0] vsamples;logic [51:0] vcoeff;
- // Exact Lanczos-2 Q12 vertical phase ROM (fpga/data/scale_v.hex); 3 constants as LUT frees 2 M20Ks.
- function automatic [51:0] vcoeff_lut(input logic [1:0] ph);
-  case (ph)
-   2'd0: vcoeff_lut = 52'hf6dbc1c47dfe0;
-   2'd1: vcoeff_lut = 52'hf802401201f00;
-   2'd2: vcoeff_lut = 52'hff008f9e0fedb;
-   default: vcoeff_lut = 52'd0;
-  endcase
+ // Exact Lanczos-2 Q12 vertical phase LUT: 3 phases for 480->720 (4:3 & Squeeze), 2 phases for 360->720 (Letterbox).
+ function automatic [51:0] vcoeff_lut(input logic z_crop, input logic [1:0] ph);
+  if (z_crop) begin
+   case (ph[0])
+    1'b0:    vcoeff_lut = 52'hf54379c775fb7; // frac = 0.75: [-73, 954, 3559, -344]
+    default: vcoeff_lut = 52'hfdb8ee9bcfea8; // frac = 0.25: [-344, 3559, 954, -73]
+   endcase
+  end else begin
+   case (ph)
+    2'd0: vcoeff_lut = 52'hf6dbc1c47dfe0;
+    2'd1: vcoeff_lut = 52'hf802401201f00;
+    2'd2: vcoeff_lut = 52'hff008f9e0fedb;
+    default: vcoeff_lut = 52'd0;
+   endcase
+  end
  endfunction
  function automatic [8:0] clamp_row(input logic signed [10:0] row);
   if(row<0)clamp_row=0;else if(row>479)clamp_row=479;else clamp_row=row[8:0];
@@ -122,8 +152,8 @@ module neural_cached_raster #(
   else if (u >= 5'd5)  mod5_9 = 3'(u - 5'd5);
   else                 mod5_9 = u[2:0];
  endfunction
- wire picture=h>=160&&h<1120&&v<720;
- wire [9:0] read_x=picture?10'(h-160):10'd0;
+ wire picture = wide_h ? (h < 12'd1280 && v < 10'd720) : (h >= 12'd160 && h < 12'd1120 && v < 10'd720);
+ wire [10:0] read_x = picture ? (wide_h ? h[10:0] : 11'(h - 12'd160)) : 11'd0;
  logic rows_available;logic [8:0] taps[0:3];
  always_comb begin
   rows_available=1;
@@ -132,18 +162,28 @@ module neural_cached_raster #(
    if(!row_valid[mod5_9(taps[t])]||row_tag[mod5_9(taps[t])]!=taps[t])rows_available=0;
   end
  end
+ // 1280x32 split as 1024x32 (2 M20Ks) + 256x32 (1 M20K) = 3 M20Ks/bank (+5 M20Ks total vs 960-px 4:3).
  for(genvar b=0;b<5;b++)begin: filtered_rows
-  (* ramstyle="M20K" *) logic [31:0] data[0:1023];
+  (* ramstyle="M20K" *) logic [31:0] data_lo[0:1023];
+  (* ramstyle="M20K" *) logic [31:0] data_hi[0:255];
+  logic [31:0] vq_lo, vq_hi;
+  logic        vq_sel;
   always_ff @(posedge pixel_clk)begin
-   if(hdone&&mod5_9(make_row)==b)data[hx_pipe[3]]<=hpixel;
-   vertical_q[b]<=data[read_x];
+   if(hdone&&mod5_9(make_row)==b)begin
+    if(!hx_pipe[3][10]) data_lo[hx_pipe[3][9:0]]<=hpixel;
+    else                data_hi[hx_pipe[3][7:0]]<=hpixel;
+   end
+   vq_lo  <= data_lo[read_x[9:0]];
+   vq_hi  <= data_hi[read_x[7:0]];
+   vq_sel <= read_x[10];
   end
+  assign vertical_q[b] = vq_sel ? vq_hi : vq_lo;
  end
  logic vvalid_q;
  logic [3:0] vdither_q;
  always_ff @(posedge pixel_clk)begin
   for(integer t=0;t<4;t++)taps_q[t]<=taps[t];
-  vcoeff<=vcoeff_lut(yphase);vvalid_q<=!reset&&picture&&active&&visible&&rows_available&&!event_overflow;
+  vcoeff<=vcoeff_lut(crop_v,yphase);vvalid_q<=!reset&&picture&&active&&visible&&rows_available&&!event_overflow;
   vdither_q<={v[1:0],read_x[1:0]};
  end
  for(genvar t=0;t<4;t++)assign vsamples[t*32+:32]=vertical_q[mod5_9(taps_q[t])];
@@ -179,7 +219,7 @@ module neural_cached_raster #(
  wire meta_live=meta_warm[META_DEPTH-1];
  wire [11:0] h_del=(h>=12'(META_DEPTH))?(h-12'(META_DEPTH)):(h+12'(HT-META_DEPTH));
  wire [9:0]  v_del=(h>=12'(META_DEPTH))?v:((v==10'd0)?10'(VT-1):(v-10'd1));
- wire picture_out=meta_live&&(h_del>=12'd160)&&(h_del<12'd1120)&&(v_del<10'd720);
+ wire picture_out=meta_live&&(v_del<10'd720)&&(wide_h?(h_del<12'd1280):((h_del>=12'd160)&&(h_del<12'd1120)));
  assign out_de=meta_live&&(h_del<12'd1280)&&(v_del<10'd720);
  assign out_hsync_n=meta_live&&(h_del>=12'd1390)&&(h_del<12'd1430);
  assign out_vsync_n=meta_live&&((v_del==10'd724&&h_del>=12'd1390)||(v_del>10'd724&&v_del<10'd729)||(v_del==10'd729&&h_del<12'd1390));
@@ -197,7 +237,7 @@ module neural_cached_raster #(
   end else begin
    meta_warm<={meta_warm[META_DEPTH-2:0],1'b1};
    parity_pipe<={parity_pipe[META_DEPTH-2:0],parity};
-   if(h==0&&v==747&&adopt)begin
+   if(adopt)begin
     prev_field_id<=field_id;
     field_hold_pipe<={META_DEPTH{1'b1}};
    end else begin
@@ -205,13 +245,15 @@ module neural_cached_raster #(
    end
   end
  end
+ wire [10:0] hx_last = wide_h ? 11'd1279 : 11'd959;
  always_ff @(posedge pixel_clk)begin
   if(reset)begin
    h<=0;v<=0;ybase<=-1;yphase<=0;pending<=0;have_field<=0;active<=0;visible<=0;
+   zoom_mode_f<=2'd0;zoom_vstart_f<=7'd60;zoom_applied<=9'd60;
    parity<=0;weave<=0;epoch<=0;field_id<=0;age<=STALE_FRAMES;
    pending_epoch<=0;pending_field<=0;pending_parity<=0;pending_weave<=0;
    grant_present<=0;grant_good<=0;row_valid<=0;state<=IDLE;make_row<=480;
-   load_x<=0;hx<=0;base<=16;phase<=11;source_good<=0;
+   load_x<=0;loaded_x<=0;load_active<=1'b0;load_done<=1'b0;hx<=0;base<=16;phase<=8'd11;source_good<=0;
    event_valid<=0;event_data<=0;event_overflow<=0;row_underflows<=0;frames_repeated<=0;signal_lost<=1;video_pixel_flags<=0;
    for(integer s=0;s<4;s++)begin grant_epoch[s]<=0;grant_row[s]<=0;row_tag[s]<=0;end
   end else begin
@@ -221,22 +263,44 @@ module neural_cached_raster #(
     if(command[79])begin pending<=1;pending_epoch<=command[78:71];pending_field<=command[70:7];pending_parity<=command[6];pending_weave<=command[5];end
     else begin grant_present[command[2:1]]<=1;grant_good[command[2:1]]<=command[0];grant_epoch[command[2:1]]<=command[78:71];grant_row[command[2:1]]<=command[10:3];end
    end
+   if(h==0&&v==10'd741)begin
+    logic [1:0] zm_clamped;
+    logic [6:0] vs_clamped;
+    zm_clamped = (zoom_ctrl[8:7] <= 2'd2) ? zoom_ctrl[8:7] : 2'd0;
+    vs_clamped = (zoom_ctrl[6:0] <= 7'd120) ? zoom_ctrl[6:0] : 7'd60;
+    zoom_mode_f   <= zm_clamped;
+    zoom_vstart_f <= vs_clamped;
+    zoom_applied  <= {zm_clamped, vs_clamped};
+   end
    if(h==HT-1)begin
     h<=0;v<=v==VT-1?10'd0:v+1'b1;
-    if(v==VT-1)begin ybase<=-1;yphase<=0;end
-    else if(v<720)begin ybase<=next_ybase;yphase<=yphase==2?2'd0:yphase+1'b1;end
+    if(v==VT-1)begin
+     ybase<=crop_v ? ($signed({3'b0,zoom_vstart_f})-10'sd1) : -10'sd1;
+     yphase<=2'd0;
+    end else if(v<720)begin
+     ybase<=next_ybase;
+     yphase <= crop_v ? (yphase == 2'd0 ? 2'd1 : 2'd0) : (yphase == 2'd2 ? 2'd0 : yphase + 2'd1);
+    end
    end else h<=h+1'b1;
    if(h==0&&v==720)begin event_valid<=1;event_data<={2'b00,8'd0,8'd0};end
-   if(h==160&&v<720&&active&&visible&&!rows_available)begin
+   if(h==(wide_h?12'd0:12'd160)&&v<720&&active&&visible&&!rows_available)begin
     if(row_underflows!=32'hffffffff)row_underflows<=row_underflows+1'b1;
     video_pixel_flags[0]<=1;
    end
    if(cache_read&&!cache_valid&&load_x!=0)video_pixel_flags[1]<=1;
    if(vdone&&!vpixel[25])video_pixel_flags[2]<=1;
-   if(h==0&&v==747)begin
+   if(load_active)begin
+    if(load_x==10'd799) load_active<=1'b0;
+    else                load_x<=load_x+10'd1;
+   end
+   if(pre_de)begin
+    loaded_x <= pre_x + 10'd1;
+    if(pre_x == 10'd799) load_done <= 1'b1;
+   end
+   if(h==0&&v==adopt_v)begin
     active<=adopt;visible<=adopt&&(!have_field||pending_field!=field_id||age+1<STALE_FRAMES);
     signal_lost<=!(adopt&&(!have_field||pending_field!=field_id||age+1<STALE_FRAMES));
-    row_valid<=0;make_row<=480;state<=IDLE;
+    row_valid<=0;make_row<=480;state<=IDLE;load_active<=1'b0;load_done<=1'b0;loaded_x<=10'd0;
     if(adopt)begin
      pending<=0;epoch<=pending_epoch;field_id<=pending_field;parity<=pending_parity;weave<=pending_weave;have_field<=1;
      if(!have_field||pending_field!=field_id)age<=0;
@@ -244,17 +308,29 @@ module neural_cached_raster #(
      make_row<=0;event_valid<=1;event_data<={2'b01,pending_epoch,8'd0};
     end
    end else case(state)
-    IDLE:if(active&&make_row<480&&space&&row_match&&!event_overflow)begin
-     state<=LOAD;load_x<=0;source_good<=grant_good[make_row[2:1]];
-    end
-    LOAD:if(load_x==799)state<=DRAIN;else load_x<=load_x+1'b1;
-    DRAIN:if(pre_de&&pre_x==799)begin state<=FILTER;hx<=0;base<=16;phase<=11;end
-    FILTER:begin
-     if(hx==959)state<=FINISH;else begin
-      hx<=hx+1'b1;if(phase>=9)begin phase<=phase-6'd9;base<=base+1'b1;end else phase<=phase+6'd35;
+    IDLE:if(active&&make_row<480&&row_match&&!event_overflow)begin
+     if(skip_row)begin
+      if(!(h==12'd0&&v==10'd720))begin
+       if(make_row[0])begin event_valid<=1;event_data<={2'b10,epoch,make_row[8:1]};end
+       make_row<=make_row+1'b1;
+      end
+     end else if(space)begin
+      state<=FILTER;load_active<=1'b1;load_done<=1'b0;load_x<=10'd0;loaded_x<=10'd0;
+      hx<=11'd0;base<=10'd16;phase<=wide_h?8'd28:8'd11;
+      source_good<=grant_good[make_row[2:1]];
      end
     end
-    FINISH:if(hdone&&hx_pipe[3]==959)begin
+    FILTER:if(can_filter)begin
+     if(hx==hx_last)state<=FINISH;else begin
+      hx<=hx+11'd1;
+      if(wide_h)begin
+       if(phase>=8'd71)begin phase<=phase-8'd71;base<=base+10'd1;end else phase<=phase+8'd105;
+      end else begin
+       if(phase>=8'd9)begin phase<=phase-8'd9;base<=base+10'd1;end else phase<=phase+8'd35;
+      end
+     end
+    end
+    FINISH:if(hdone&&hx_pipe[3]==hx_last&&load_done)begin
      row_tag[mod5_9(make_row)]<=make_row;row_valid[mod5_9(make_row)]<=1;
      if(make_row[0])begin event_valid<=1;event_data<={2'b10,epoch,make_row[8:1]};end
      make_row<=make_row+1'b1;state<=IDLE;

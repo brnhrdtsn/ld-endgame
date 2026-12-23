@@ -6,6 +6,7 @@
 #include "../hps/ac3_iec61937.hpp"
 #include "../hps/analog_timed_batch.hpp"
 #include "../hps/analog_live_resampler.hpp"
+#include "../hps/audio_live_telemetry.hpp"
 #include "../hps/linux/analog_dma_uapi.h"
 #include "../experiments/adc-live/rf_source_guard.hpp"
 #include "adc_track_evidence.hpp"
@@ -106,6 +107,8 @@ class Ac3LivePcm {
     using Return = audio_return::Writer<AudioReturnDevice>;
     analog_live::Resampler filter_;
     analog_live::ValidHistory validity_;
+    audio_live::StereoDelayLine delay_;
+    audio_live::TelemetryPublisher& telemetry_;
     AnalogAudioFirst<Return> output_;
     std::array<audio_tbc::PCM, 128> history_{};
     std::array<audio_return::Sample, 256> packet_{};
@@ -117,9 +120,12 @@ public:
     uint64_t valid = 0;
 
     Ac3LivePcm(Return& sink, uint64_t epoch, const audio_tbc::Coefficients& table,
-               analog_live::Quality quality)
-        : filter_(table, quality), output_(sink, epoch, false, [] { pin_cpu(3); }, 12) {}
+               analog_live::Quality quality, int lip_sync_ms,
+               audio_live::TelemetryPublisher& tel)
+        : filter_(table, quality), delay_(44100, lip_sync_ms, 40), telemetry_(tel),
+          output_(sink, epoch, false, [] { pin_cpu(3); }, 5) {}
 
+    void set_lip_sync_ms(int ms) { delay_.set_delay_ms(ms); }
     uint64_t submitted() const { return frames_ - count_; }
 
     void push_48k(audio_tbc::PCM s) {
@@ -129,10 +135,12 @@ public:
         if (input_ <= position_ + 32) return;
         uint64_t first = position_ - 31;
         auto pcm = filter_.sample(remainder_, history_.data() + first % 64, validity_.mask());
-        valid += (pcm.good == 3);
-        left_peak = std::max(left_peak, std::abs(int(pcm.left)));
-        right_peak = std::max(right_peak, std::abs(int(pcm.right)));
-        packet_[count_++] = {pcm.left, pcm.right, pcm.good};
+        auto out_s = delay_.process({pcm.left, pcm.right, pcm.good});
+        valid += (out_s.good == 3);
+        left_peak = std::max(left_peak, std::abs(int(out_s.left)));
+        right_peak = std::max(right_peak, std::abs(int(out_s.right)));
+        telemetry_.observe_pcm(out_s.left, out_s.right);
+        packet_[count_++] = out_s;
         ++frames_;
         if (count_ == packet_.size()) {
             output_.pcm(frames_ - count_, packet_.data(), count_);
@@ -150,9 +158,9 @@ public:
 // Always emits whole 1,536-frame (32 ms) bursts (either valid AC-3 or IEC 61937
 // Pause bursts) so AVR sync framing is never split across a burst boundary.
 class BitstreamRing {
-    static constexpr size_t kCapBursts = 8;      // 256 ms @ 48 kHz
-    static constexpr size_t kPrimeBursts = 2;    // 64 ms startup cushion
-    static constexpr size_t kHighBursts = 5;     // 160 ms trim guard
+    static constexpr size_t kCapBursts = 12;     // 384 ms @ 48 kHz
+    size_t prime_bursts_ = 2;                    // 64 ms startup cushion (+ lip-sync)
+    size_t high_bursts_ = 5;                     // 160 ms trim guard
     std::array<ac3_rf::Iec61937Burst, kCapBursts> q_{};
     size_t rd_ = 0, count_ = 0;
     bool primed_ = false;
@@ -162,6 +170,12 @@ class BitstreamRing {
 public:
     uint64_t overflows = 0, underflows = 0;
     uint64_t data_bursts = 0, pause_bursts = 0;
+
+    void set_lip_sync_ms(int ms) {
+        const long delta = std::lround(double(ms) / 32.0);
+        prime_bursts_ = size_t(std::clamp<long>(2L + delta, 1L, 7L));
+        high_bursts_  = std::min<size_t>(kCapBursts - 1, prime_bursts_ + 3);
+    }
 
     size_t queued_frames() const {
         const size_t rem = (pos_ < ac3_rf::Iec61937Burst::kFramesPerBurst)
@@ -178,8 +192,8 @@ public:
         }
         ac3_rf::pack_iec61937_ac3(fr, q_[(rd_ + count_) % kCapBursts]);
         ++count_;
-        if (!primed_ && count_ >= kPrimeBursts) primed_ = true;
-        if (count_ > kHighBursts) {
+        if (!primed_ && count_ >= prime_bursts_) primed_ = true;
+        if (count_ > high_bursts_) {
             rd_ = (rd_ + 1) % kCapBursts;
             --count_;
         }
@@ -313,14 +327,18 @@ int main(int argc, char** argv) {
         audio_return::Writer<AudioReturnDevice> sink(io);
         const char* setting = std::getenv("ENDGAME_ANALOG_RESAMPLER");
         std::string_view mode = setting ? setting : "best";
+        audio_live::LiveControl live_ctrl(-40, 150);
+        audio_live::TelemetryPublisher telemetry;
         std::unique_ptr<Ac3LivePcm> pcm_out;
         std::unique_ptr<Ac3LiveBitstream> bs_out;
         if (bitstream_mode) {
+            bs_ring.set_lip_sync_ms(live_ctrl.lip_sync_ms);
             bs_out = std::make_unique<Ac3LiveBitstream>(sink, start.epoch);
             std::cerr << "AC-3 RF decoder (5.1 IEC 61937 bitstream passthrough @ 48 kHz), rf_mode: "
                       << (stream_mode ? "stream" : "adc") << '\n';
         } else {
-            pcm_out = std::make_unique<Ac3LivePcm>(sink, start.epoch, coeff, analog_live::quality(mode));
+            pcm_out = std::make_unique<Ac3LivePcm>(sink, start.epoch, coeff, analog_live::quality(mode),
+                                                   live_ctrl.lip_sync_ms, telemetry);
             std::cerr << "AC-3 RF decoder (2.0 stereo downmix), resampler: " << mode
                       << ", rf_mode: " << (stream_mode ? "stream" : "adc") << '\n';
         }
@@ -412,6 +430,27 @@ int main(int argc, char** argv) {
             const auto& st_ev = demod.stats();
             const uint32_t ac3_flags = (st_ev.locked && st_ev.ac3_frames_ok >= 3) ? AdcTrackEvidence::kFlagAc3Locked : 0u;
             evidence.update(st_ev.ac3_frames_ok, ac3_flags);
+            if (live_ctrl.poll()) {
+                if (bitstream_mode) bs_ring.set_lip_sync_ms(live_ctrl.lip_sync_ms);
+                else pcm_out->set_lip_sync_ms(live_ctrl.lip_sync_ms);
+            }
+            if (telemetry.enabled()) {
+                audio_live::TelemetryPublisher::Snapshot ts{};
+                ts.source = "ac3";
+                ts.mode = bitstream_mode ? "bitstream" : "pcm";
+                ts.rate = bitstream_mode ? 48000 : 44100;
+                ts.lip_sync_ms = live_ctrl.lip_sync_ms;
+                char cbuf[64];
+                std::snprintf(cbuf, sizeof(cbuf), "AC-3 RF %s (SNR %.1f dB)",
+                              bitstream_mode ? "5.1 Bitstream" : "2.0 Stereo", st_ev.dqpsk_snr_db);
+                ts.codec = cbuf;
+                ts.locked = st_ev.locked;
+                ts.frames_ok = st_ev.ac3_frames_ok;
+                ts.errors = st_ev.ac3_frames_bad_crc;
+                ts.extra_errors = st_ev.c1.corrected_1err + st_ev.c2.corrected_eras;
+                ts.extra_label = "RS corr";
+                telemetry.maybe_publish(ts);
+            }
             if (!ready_written && reader.sequence >= 1) {
                 std::ofstream ready(argv[4]);
                 if (!(ready << "READY\n")) throw std::runtime_error("write ac3 ready file");

@@ -9,6 +9,7 @@
 #include "../hps/analog_timed_batch.hpp"
 #include "../hps/analog_live_resampler.hpp"
 #include "../hps/cx_expander.hpp"
+#include "../hps/audio_live_telemetry.hpp"
 #include "../hps/linux/analog_dma_uapi.h"
 #include <cmath>
 #include <csignal>
@@ -54,6 +55,9 @@ class LivePcm {
     analog_live::Resampler filter;
     analog_live::ValidHistory validity;
     analog_cx::Cx14Expander cx;
+    audio_live::StereoChannelRouter router;
+    audio_live::StereoDelayLine delay;
+    audio_live::TelemetryPublisher& telemetry;
     AnalogAudioFirst<Return> output;
     std::array<audio_tbc::PCM,128> history{};
     std::array<audio_return::Sample,256> packet{};
@@ -67,27 +71,38 @@ public:
     int left_peak = 0, right_peak = 0;
     uint64_t valid = 0;
     LivePcm(Return& sink, uint64_t epoch, const audio_tbc::Coefficients& table,
-            analog_live::Quality quality, bool cx_enabled = false)
-        : filter(table, quality), cx(cx_enabled), output(sink, epoch, false, []{pin(3);}, 12) {}
+            analog_live::Quality quality, bool cx_enabled,
+            audio_live::ChannelMode ch_mode, int lip_sync_ms,
+            audio_live::TelemetryPublisher& tel)
+        : filter(table, quality), cx(cx_enabled), router(ch_mode),
+          delay(44100, lip_sync_ms, 40), telemetry(tel),
+          output(sink, epoch, false, []{pin(3);}, 5) {}
     void set_cx(bool en) { cx.set_enabled(en); }
     bool cx_enabled() const { return cx.enabled(); }
     float cx_gain() const { return cx.last_gain(); }
+    void set_channel_mode(audio_live::ChannelMode m) { router.set_mode(m); }
+    audio_live::ChannelMode channel_mode() const { return router.mode(); }
+    void set_lip_sync_ms(int ms) { delay.set_delay_ms(ms); }
     uint64_t submitted() const { return frames - count; }
     void push(Sample l, Sample r) {
         float fl = float(l.v) / 8388608.0f;
         float fr = float(r.v) / 8388608.0f;
-        cx.process(fl, fr, l.good, r.good);
+        bool lg = l.good, rg = r.good;
+        cx.process(fl, fr, lg, rg);
+        router.process(fl, fr, lg, rg);
         size_t i = input++ % 64;
         history[i] = history[i+64] = {f2s16(fl), f2s16(fr),
-                                     uint8_t(unsigned(l.good) | (unsigned(r.good)<<1))};
+                                     uint8_t(unsigned(lg) | (unsigned(rg)<<1))};
         validity.push(history[i].good);
         if (input <= position+32) return;
         uint64_t first = position-31;
         auto pcm = filter.sample(remainder, history.data()+first%64, validity.mask());
-        valid += pcm.good == 3;
-        left_peak = std::max(left_peak, std::abs(int(pcm.left)));
-        right_peak = std::max(right_peak, std::abs(int(pcm.right)));
-        packet[count++] = {pcm.left, pcm.right, pcm.good};
+        auto out_s = delay.process({pcm.left, pcm.right, pcm.good});
+        valid += out_s.good == 3;
+        left_peak = std::max(left_peak, std::abs(int(out_s.left)));
+        right_peak = std::max(right_peak, std::abs(int(out_s.right)));
+        telemetry.observe_pcm(out_s.left, out_s.right);
+        packet[count++] = out_s;
         ++frames;
         if (count == packet.size()) {
             output.pcm(frames-count, packet.data(), count);
@@ -127,8 +142,13 @@ int main(int argc, char** argv) {
         const bool cx_init = (cx_mode == "on");
         if (!cx_auto && !cx_init && cx_mode != "off")
             throw std::runtime_error("unknown ENDGAME_ANALOG_CX (expected off, on, or auto)");
-        LivePcm pcm(sink, start.epoch, coeff, analog_live::quality(mode), cx_init);
-        std::cerr << "Analog audio resampler: " << mode << ", CX14: " << cx_mode << '\n';
+        audio_live::LiveControl live_ctrl(-40, 150);
+        audio_live::TelemetryPublisher telemetry;
+        LivePcm pcm(sink, start.epoch, coeff, analog_live::quality(mode), cx_init,
+                    live_ctrl.analog_channel, live_ctrl.lip_sync_ms, telemetry);
+        std::cerr << "Analog audio resampler: " << mode << ", CX14: " << cx_mode
+                  << ", channel: " << audio_live::channel_mode_name(live_ctrl.analog_channel)
+                  << ", lip_sync_ms: " << live_ctrl.lip_sync_ms << '\n';
         DmaDevice dma;
         guard.select(1);
         if (ioctl(dma.fd, ANALOG_DMA_START_TIMED, &start))
@@ -179,6 +199,28 @@ int main(int argc, char** argv) {
                 int vbi_cx = poll_vbi_cx_flag();
                 if (vbi_cx >= 0) pcm.set_cx(vbi_cx == 1);
                 next_vbi_poll = Clock::now() + std::chrono::milliseconds(250);
+            }
+            if (live_ctrl.poll()) {
+                pcm.set_channel_mode(live_ctrl.analog_channel);
+                pcm.set_lip_sync_ms(live_ctrl.lip_sync_ms);
+            }
+            if (telemetry.enabled()) {
+                audio_live::TelemetryPublisher::Snapshot ts{};
+                ts.source = "analog";
+                ts.mode = "pcm";
+                ts.rate = 44100;
+                ts.analog_channel = audio_live::channel_mode_name(live_ctrl.analog_channel);
+                ts.lip_sync_ms = live_ctrl.lip_sync_ms;
+                ts.cx_enabled = pcm.cx_enabled();
+                const float g = std::max(pcm.cx_gain(), 1e-4f);
+                ts.cx_gain_db = std::clamp(20.0 * std::log10(double(g)), -14.0, 0.0);
+                ts.codec = (live_ctrl.analog_channel == audio_live::ChannelMode::Left) ? "Analog FM Left (Ch 1)" :
+                           (live_ctrl.analog_channel == audio_live::ChannelMode::Right) ? "Analog FM Right (Ch 2)" :
+                           "Analog FM Stereo";
+                ts.locked = true;
+                ts.frames_ok = pcm.valid;
+                ts.errors = io.read(14);
+                telemetry.maybe_publish(ts);
             }
             if (reader.sequence == 1) {
                 std::ofstream ready(argv[4]);
