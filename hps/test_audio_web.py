@@ -1062,4 +1062,90 @@ class WebTests(unittest.TestCase):
         for marker in (b"/api/video-zoom", b"/api/analog-channel", b"/api/lip-sync", b"/api/audio-telemetry"):
             self.assertIn(marker, js)
 
+    def test_video_cc_edge_mask_and_auto_squeeze(self):
+        tmp = Path(self.tmp.name)
+        cc_en_path = tmp / "video_cc_en"
+        cc_cells_path = tmp / "video_cc_cells"
+        cc_path = tmp / "video_cc"
+        wss_path = tmp / "video_wss"
+        mask_path = tmp / "video_edge_mask"
+        zoom_path = tmp / "video_zoom"
+
+        cc_en_path.write_text("0 0\n")
+        cc_cells_path.write_text("")
+        cc_path.write_text("1\n")
+        wss_path.write_text("0 0 0000\n")
+        mask_path.write_text("0 0\n")
+        zoom_path.write_text("0 60 0 60\n")
+
+        self.server.video_cc_en_path = cc_en_path
+        self.server.video_cc_cells_path = cc_cells_path
+        self.server.video_cc_path = cc_path
+        self.server.video_wss_path = wss_path
+        self.server.video_edge_mask_path = mask_path
+        self.server.video_zoom_path = zoom_path
+
+        token = json.loads(self.request("GET", "/api/status")[1])["token"]
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": token}
+
+        orig_write = Path.write_text
+        def fake_write(p, text, *a, **kw):
+            if p in (cc_en_path, mask_path):
+                v = text.strip()
+                return orig_write(p, f"{v} {v}\n", *a, **kw)
+            if p == zoom_path:
+                m, vs = text.strip().split()
+                return orig_write(p, f"{m} {vs} {m} {vs}\n", *a, **kw)
+            return orig_write(p, text, *a, **kw)
+
+        with patch.object(Path, "write_text", fake_write):
+            # 1. Enable CC1 -> feeds RDC "HI" from mock video_cc -> pushes bottom row to video_cc_cells
+            code, body = self.request("POST", "/api/video-cc", '{"mode":"cc1"}', headers)
+            self.assertEqual(code, 200)
+            cc = json.loads(body)
+            self.assertEqual(cc["mode"], "cc1")
+            self.assertTrue(cc["enabled_requested"])
+
+            # Feed RDC (0x14, 0x29 -> odd parity 0x94, 0x29) + "HI" (0xC8, 0x49)
+            cc_path.write_text("1 02994 049c8\n")
+            self.server.poll_video_cc()
+            self.assertEqual(self.server.cc_decoder.displayed_lines(), ["HI"])
+            self.assertIn("4H4I", cc_cells_path.read_text())
+
+            # Reject invalid CC mode
+            self.assertEqual(self.request("POST", "/api/video-cc", '{"mode":"cc9"}', headers)[0], 400)
+
+            # 2. Overscan edge mask (0 -> 2 Standard -> reject 4)
+            code, body = self.request("POST", "/api/video-edge-mask", '{"mode":2}', headers)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), {"requested": 2, "applied": 2})
+            self.assertEqual(self.request("POST", "/api/video-edge-mask", '{"mode":4}', headers)[0], 400)
+
+            # 3. Line 20 WSS Auto-Squeeze LD 3-poll hysteresis (engage Mode 2, then restore Mode 0)
+            wss_path.write_text("1 1 0001\n")  # 16:9 Squeeze LD
+            self.server.poll_video_wss()
+            self.server.poll_video_wss()
+            self.assertEqual(self.server.video_zoom()["mode_requested"], 0)  # hysteresis: <3
+            self.server.poll_video_wss()
+            self.assertEqual(self.server.video_zoom()["mode_requested"], 2)  # auto-engaged Mode 2!
+            self.assertTrue(self.server._wss_auto_engaged)
+
+            # Disable auto-squeeze while engaged -> immediately restores Mode 0
+            code, body = self.request("POST", "/api/video-auto-squeeze", '{"enabled":false}', headers)
+            self.assertEqual(code, 200)
+            self.assertEqual(self.server.video_zoom()["mode_requested"], 0)
+            self.assertFalse(self.server._wss_auto_engaged)
+
+        # 4. Persistence check
+        reloaded = Settings(self.path)
+        self.assertEqual((reloaded.cc_mode, reloaded.edge_mask, reloaded.auto_squeeze), ("cc1", 2, False))
+
+        # 5. UI markup & JS wiring
+        page = self.request("GET", "/")[1]
+        js = self.request("GET", "/app.js")[1]
+        for marker in (b"video-cc", b"video-edge-mask", b"video-auto-squeeze", b"Overscan edge mask"):
+            self.assertIn(marker, page)
+        for marker in (b"/api/video-cc", b"/api/video-edge-mask", b"/api/video-auto-squeeze"):
+            self.assertIn(marker, js)
+
 if __name__ == "__main__": unittest.main()

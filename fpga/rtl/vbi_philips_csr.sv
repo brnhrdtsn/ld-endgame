@@ -36,7 +36,10 @@ module vbi_philips_csr (
  input  wire         fm_wb_req = 1'b0,
  input  wire [47:0]  p2_tel_bus = 48'd0,
  input  wire [8:0]   zoom_req = 9'd60,
- input  wire [8:0]   zoom_app = 9'd60
+ input  wire [8:0]   zoom_app = 9'd60,
+ input  wire [23:0]  cc_word  = 24'd0,
+ output logic        cc_pop,
+ input  wire [23:0]  wss_word = 24'd0
 );
  logic [4:0] sel_bus;
  logic       snap_bus, clr_bus;
@@ -92,6 +95,8 @@ module vbi_philips_csr (
   else if (sel_core == 5'd14) word_sel = p2_tel_bus[23:0];
   else if (sel_core == 5'd15) word_sel = p2_tel_bus[47:24];
   else if (sel_core == 5'd16) word_sel = {4'hA, 2'd0, zoom_app, zoom_req};
+  else if (sel_core == 5'd17) word_sel = cc_word;
+  else if (sel_core == 5'd18) word_sel = wss_word;
   else                        word_sel = snap_core ? bank_live[sel_core[2:0]] : snap_buf[sel_core[2:0]];
  end
 
@@ -102,10 +107,12 @@ module vbi_philips_csr (
    ack_delay           <= 3'd0;
    out_word_core       <= 24'd0;
    deint_clear         <= 1'b0;
+   cc_pop              <= 1'b0;
    resample_deint_core <= 1'b0;
    for (int i = 0; i < 7; i++) snap_buf[i] <= 24'd0;
   end else begin
    deint_clear <= 1'b0;
+   cc_pop      <= 1'b0;
    if (ack_delay != 3'd0) begin
     ack_delay <= ack_delay - 3'd1;
     // After 1-cycle deint_clear takes effect on the target register, capture the cleared status
@@ -121,6 +128,7 @@ module vbi_philips_csr (
      if (!sel_core[3]) snap_buf[6] <= bank_live[6];
     end
     out_word_core <= word_sel;
+    if (sel_core == 5'd17 && snap_core && cc_word[17]) cc_pop <= 1'b1;
     if (clr_core) begin
      deint_clear         <= 1'b1;
      resample_deint_core <= (sel_core == 5'd7);

@@ -572,6 +572,20 @@ try {
                 Top    = 'tb_letterbox_zoom_scaler'
                 Args   = @('-L', 'tennm_ver')
                 Marker = 'PASS ALL 3-MODE SCALER (4:3 + 16:9 LETTERBOX + 16:9 SQUEEZE LD) + ZOOM CSR CHECKS!'
+            },
+            @{
+                Name   = 'vbi_cc_wss_and_mask'
+                Files  = @(
+                    $alteraMf,
+                    $ipmSync,
+                    '../../../fpga/rtl/vbi_cc_wss_decoder.sv',
+                    '../../../fpga/rtl/vbi_philips_csr.sv',
+                    '../../../fpga/rtl/video_text_osd.sv',
+                    '../../../sim/tb_vbi_cc_wss_and_mask.sv'
+                )
+                Top    = 'tb_vbi_cc_wss_and_mask'
+                Args   = @()
+                Marker = 'PASS ALL VBI CC/WSS + BOTTOM CC OSD + OVERSCAN MASK CHECKS!'
             }
         )
         foreach ($suite in $prodSuites) {

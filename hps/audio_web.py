@@ -20,9 +20,10 @@ import threading
 import time
 from urllib.parse import urlsplit
 from hps.audio_selection import SOURCES
+from hps.cea608_decoder import CC_MODES, Cea608Decoder, parse_video_cc_sysfs
 from hps.osd_renderer import render_osd_payload
 from hps.rf_eq_solver import RfEqAutoController, parse_video_rf_eq_sysfs, rho_db_to_b5_slope
-from hps.vbi_decoder import parse_vbi_sysfs
+from hps.vbi_decoder import parse_vbi_sysfs, parse_wss_sysfs
 
 PREFERENCES = ("auto", *SOURCES)
 RESAMPLERS = ("best", "medium", "cubic")
@@ -36,6 +37,7 @@ ZOOM_MODES = (0, 1, 2)
 ZOOM_VSTART_MIN = 0
 ZOOM_VSTART_MAX = 120
 ZOOM_VSTART_DEFAULT = 60
+EDGE_MASK_MODES = (0, 1, 2, 3)
 DNR_MODES = (0, 1, 2, 3)
 RF_MTF_MODES = (0, 1)
 IRE0_MODES = (0, 1)
@@ -120,6 +122,9 @@ class Settings:
         self.cfl = 0
         self.b5_wiener = 0
         self.osd = False
+        self.cc_mode = "off"
+        self.auto_squeeze = True
+        self.edge_mask = 0
         if self.path.exists():
             data = json.loads(self.path.read_text())
             if not isinstance(data, dict) or data.get("version") != 1 or data.get("preference") not in PREFERENCES:
@@ -148,6 +153,9 @@ class Settings:
             self.cfl = data.get("cfl", 0)
             self.b5_wiener = data.get("b5_wiener", 0)
             self.osd = data.get("osd", False)
+            self.cc_mode = data.get("cc_mode", "off")
+            self.auto_squeeze = data.get("auto_squeeze", True)
+            self.edge_mask = data.get("edge_mask", 0)
             if self.analog_resampler not in RESAMPLERS:
                 raise ValueError("Invalid saved analog resampler")
             if self.resampler not in RESAMPLERS:
@@ -189,8 +197,14 @@ class Settings:
                     raise ValueError(f"Invalid saved {p2_name} mode")
             if type(self.osd) is not bool:
                 raise ValueError("Invalid saved OSD mode")
+            if self.cc_mode not in CC_MODES:
+                raise ValueError("Invalid saved closed captions mode")
+            if type(self.auto_squeeze) is not bool:
+                raise ValueError("Invalid saved auto-squeeze mode")
+            if type(self.edge_mask) is not int or self.edge_mask not in EDGE_MASK_MODES:
+                raise ValueError("Invalid saved overscan edge mask mode")
 
-    def save(self, preference=None, *, resampler=None, analog_resampler=None, ac3_output=None, dts_output=None, analog_cx=None, analog_channel=None, lip_sync_ms=None, zoom_mode=None, zoom_vstart=None, dnr_y=None, dnr_c=None, dehalo=None, cti=None, rf_mtf=None, ire0=None, rf_eq=None, fm_wb=None, rfsic=None, yc_align=None, asym_iq=None, cfl=None, b5_wiener=None, osd=None):
+    def save(self, preference=None, *, resampler=None, analog_resampler=None, ac3_output=None, dts_output=None, analog_cx=None, analog_channel=None, lip_sync_ms=None, zoom_mode=None, zoom_vstart=None, dnr_y=None, dnr_c=None, dehalo=None, cti=None, rf_mtf=None, ire0=None, rf_eq=None, fm_wb=None, rfsic=None, yc_align=None, asym_iq=None, cfl=None, b5_wiener=None, osd=None, cc_mode=None, auto_squeeze=None, edge_mask=None):
         if analog_resampler is not None and analog_resampler not in RESAMPLERS:
             raise ValueError("Unknown analog resampler")
         if resampler is not None and resampler not in RESAMPLERS:
@@ -233,6 +247,12 @@ class Settings:
                 raise ValueError(f"Unknown {p2_name} mode")
         if osd is not None and type(osd) is not bool:
             raise ValueError("Unknown OSD mode")
+        if cc_mode is not None and cc_mode not in CC_MODES:
+            raise ValueError("Unknown closed captions mode")
+        if auto_squeeze is not None and type(auto_squeeze) is not bool:
+            raise ValueError("Unknown auto-squeeze mode")
+        if edge_mask is not None and (type(edge_mask) is not int or edge_mask not in EDGE_MASK_MODES):
+            raise ValueError("Unknown overscan edge mask mode")
         with self.lock:
             preference = self.preference if preference is None else preference
             resampler = self.resampler if resampler is None else resampler
@@ -258,6 +278,9 @@ class Settings:
             cfl = self.cfl if cfl is None else cfl
             b5_wiener = self.b5_wiener if b5_wiener is None else b5_wiener
             osd = self.osd if osd is None else osd
+            cc_mode = self.cc_mode if cc_mode is None else cc_mode
+            auto_squeeze = self.auto_squeeze if auto_squeeze is None else auto_squeeze
+            edge_mask = self.edge_mask if edge_mask is None else edge_mask
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_name(self.path.name + ".tmp")
             try:
@@ -270,7 +293,9 @@ class Settings:
                                    dnr_y=dnr_y, dnr_c=dnr_c, dehalo=dehalo, cti=cti,
                                    rf_mtf=rf_mtf, ire0=ire0, rf_eq=rf_eq, fm_wb=fm_wb,
                                    rfsic=rfsic, yc_align=yc_align, asym_iq=asym_iq,
-                                   cfl=cfl, b5_wiener=b5_wiener, osd=osd), f)
+                                   cfl=cfl, b5_wiener=b5_wiener, osd=osd,
+                                   cc_mode=cc_mode, auto_squeeze=auto_squeeze,
+                                   edge_mask=edge_mask), f)
                     f.write("\n")
                     f.flush()
                     os.fsync(f.fileno())
@@ -301,6 +326,9 @@ class Settings:
             self.cfl = cfl
             self.b5_wiener = b5_wiener
             self.osd = osd
+            self.cc_mode = cc_mode
+            self.auto_squeeze = auto_squeeze
+            self.edge_mask = edge_mask
 
     def status(self):
         with self.lock:
@@ -318,6 +346,7 @@ class Settings:
                                 ac3_output=self.ac3_output, dts_output=self.dts_output, analog_cx=self.analog_cx,
                                 analog_channel=self.analog_channel, lip_sync_ms=self.lip_sync_ms,
                                 zoom_mode=self.zoom_mode, zoom_vstart=self.zoom_vstart,
+                                cc_mode=self.cc_mode, auto_squeeze=self.auto_squeeze, edge_mask=self.edge_mask,
                                 active_analog_resampler=state.get("analog_resampler") if active and source in ("analog", "ac3") else None,
                                 active_resampler=state.get("resampler") if active and source == "digital" else None,
                                 selected=source if active else None,
@@ -330,7 +359,7 @@ class Settings:
                                 sources={s:dict(available=None, reason=("Selected decoder; track availability not independently qualified" if active and s==source else "Not monitored")) for s in SOURCES})
                 except (OSError, ValueError, KeyError, TypeError):
                     pass
-            return dict(preference=self.preference, resampler=self.resampler, analog_resampler=self.analog_resampler, ac3_output=self.ac3_output, dts_output=self.dts_output, analog_cx=self.analog_cx, analog_channel=self.analog_channel, lip_sync_ms=self.lip_sync_ms, zoom_mode=self.zoom_mode, zoom_vstart=self.zoom_vstart, active_resampler=None, active_analog_resampler=None, selected=None, switching_available=False,
+            return dict(preference=self.preference, resampler=self.resampler, analog_resampler=self.analog_resampler, ac3_output=self.ac3_output, dts_output=self.dts_output, analog_cx=self.analog_cx, analog_channel=self.analog_channel, lip_sync_ms=self.lip_sync_ms, zoom_mode=self.zoom_mode, zoom_vstart=self.zoom_vstart, cc_mode=self.cc_mode, auto_squeeze=self.auto_squeeze, edge_mask=self.edge_mask, active_resampler=None, active_analog_resampler=None, selected=None, switching_available=False,
                         state="Hardware control not connected",
                         message="Preference saved for future audio switching. Current playback is unchanged.",
                         sources={s: dict(available=None, reason="Not monitored") for s in SOURCES})
@@ -441,7 +470,11 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <section><h2>HPS CPU usage</h2><div id="cpu-grid">Waiting for a reading</div></section></div>
 <div class="side"><section id="osd-section" hidden><h2>On-screen display</h2>
 <label class="check"><input type="checkbox" id="video-osd" disabled>Show HDMI status overlay</label>
-<p id="osd-status" class="feedback" role="status"></p></section>
+<p id="osd-status" class="feedback" role="status"></p>
+<div class="setting" id="cc-setting" hidden><label for="video-cc">Closed captions (Line 21 CEA-608)</label>
+<select id="video-cc" disabled><option value="off">Off</option><option value="cc1">CC1 (Primary)</option>
+<option value="cc2">CC2 (Secondary)</option><option value="cc3">CC3 (Field 2)</option><option value="cc4">CC4 (Field 2)</option></select>
+<p id="cc-status" class="feedback" role="status"></p></div></section>
 <section id="dnr-section" hidden><h2>Picture cleanup</h2>
 <div id="preset-wrap"><div class="preset-head"><label>Quick preset</label><span id="preset-active" class="preset-tag">Custom</span></div>
 <div class="preset-grid" role="group" aria-label="Picture presets">
@@ -495,7 +528,13 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <div id="zoom-pan-wrap" hidden><label for="zoom-vshift" style="margin-top:.65rem">Vertical subtitle pan</label>
 <div class="range-row"><input type="range" id="zoom-vshift" min="-60" max="60" step="2" value="0" disabled>
 <output id="zoom-vshift-val">0 ln</output><button type="button" id="zoom-vshift-reset" class="btn-compact" disabled>Center</button></div></div>
-<p id="zoom-status" class="feedback" role="status"></p></div></section></div>
+<p id="zoom-status" class="feedback" role="status"></p>
+<div id="wss-wrap" hidden style="margin-top:.5rem"><label class="check"><input type="checkbox" id="video-auto-squeeze" disabled>Auto-detect 16:9 Squeeze LD (Line 20 WSS)</label>
+<p id="wss-status" class="feedback" role="status"></p></div></div>
+<div class="setting" id="edge-mask-setting" hidden><label for="video-edge-mask">Overscan edge mask (clean blanking crop)</label>
+<select id="video-edge-mask" disabled><option value="0">Off (Full raster)</option><option value="1">Subtle (6V / 8H px)</option>
+<option value="2">Standard (12V / 16H px)</option><option value="3">Wide (18V / 24H px)</option></select>
+<p id="edge-mask-status" class="feedback" role="status"></p></div></section></div>
 <div class="side"><section><h2>Audio settings</h2><form id="form"><label for="preference">Preferred audio source</label>
 <div class="control"><select id="preference" disabled><option value="auto">Auto (AC-3 / DTS / Digital / Analog)</option><option value="digital">Digital (auto DTS/Analog)</option><option value="analog">Analog</option><option value="ac3">AC-3 (Dolby Digital)</option><option value="dts">DTS (5.1 Digital)</option></select>
 <button id="save" disabled>Save source</button></div>
@@ -1131,6 +1170,9 @@ async function pollAudioMeters(){
 }
 let deintBusy=false, deintRevision=0;
 let osdBusy=false, osdRevision=0, osdError='';
+let ccBusy=false, ccRevision=0, ccError='';
+let edgeMaskBusy=false, edgeMaskRevision=0, edgeMaskError='';
+let wssBusy=false, wssRevision=0, wssError='';
 function showOsd(state){
   const sec=el('osd-section'), box=el('video-osd'), st=el('osd-status');
   if(!state){sec.hidden=true;return;}
@@ -1150,6 +1192,82 @@ el('video-osd').addEventListener('change',async()=>{
     showOsd(await r.json());
   }catch(e){osdError='Could not change on-screen display.';}
   finally{osdRevision++;osdBusy=false;box.disabled=!token;}
+  await refresh();
+});
+function showCc(state){
+  const wrap=el('cc-setting'), sel=el('video-cc'), st=el('cc-status');
+  if(!state){wrap.hidden=true;return;}
+  el('osd-section').hidden=false;wrap.hidden=false;
+  sel.disabled=!token||ccBusy;sel.value=state.mode||'off';
+  if(ccError){st.textContent=ccError;return;}
+  if(state.mode==='off'){
+    st.textContent=state.present?'Line 21 CC signal detected (currently off).':'Off.';
+  }else if(state.enabled_requested!==state.enabled_applied){
+    st.textContent='Enabling '+state.mode.toUpperCase()+' at next frame…';
+  }else{
+    const prev=(state.lines&&state.lines.length)?(' · '+state.lines[state.lines.length-1]):'';
+    st.textContent=state.present?(state.mode.toUpperCase()+' active'+prev):(state.mode.toUpperCase()+' enabled · waiting for Line 21 CC');
+  }
+}
+el('video-cc').addEventListener('change',async()=>{
+  const sel=el('video-cc'), mode=sel.value;
+  ccRevision++;ccBusy=true;ccError='';sel.disabled=true;
+  el('cc-status').textContent=mode==='off'?'Disabling captions…':'Enabling '+mode.toUpperCase()+'…';
+  try{
+    const r=await fetch('/api/video-cc',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({mode})});
+    if(!r.ok)throw Error();
+    showCc(await r.json());
+  }catch(e){ccError='Could not change closed captions.';}
+  finally{ccRevision++;ccBusy=false;sel.disabled=!token;}
+  await refresh();
+});
+function showEdgeMask(state){
+  const wrap=el('edge-mask-setting'), sel=el('video-edge-mask'), st=el('edge-mask-status');
+  if(!state){wrap.hidden=true;return;}
+  el('video-section').hidden=false;wrap.hidden=false;
+  sel.disabled=!token||edgeMaskBusy;sel.value=String(state.requested);
+  if(edgeMaskError){st.textContent=edgeMaskError;return;}
+  const names=['Off (full raster)','Subtle (6V / 8H px)','Standard (12V / 16H px)','Wide (18V / 24H px)'];
+  st.textContent=state.requested===state.applied?(names[state.applied]||'Off'):'Applying at next frame…';
+}
+el('video-edge-mask').addEventListener('change',async()=>{
+  const sel=el('video-edge-mask'), mode=Number(sel.value);
+  edgeMaskRevision++;edgeMaskBusy=true;edgeMaskError='';sel.disabled=true;
+  el('edge-mask-status').textContent='Applying at next frame…';
+  try{
+    const r=await fetch('/api/video-edge-mask',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({mode})});
+    if(!r.ok)throw Error();
+    showEdgeMask(await r.json());
+  }catch(e){edgeMaskError='Could not change overscan edge mask.';}
+  finally{edgeMaskRevision++;edgeMaskBusy=false;sel.disabled=!token;}
+  await refresh();
+});
+function showWss(state){
+  const wrap=el('wss-wrap'), box=el('video-auto-squeeze'), st=el('wss-status');
+  if(!state){wrap.hidden=true;return;}
+  wrap.hidden=false;box.disabled=!token||wssBusy;box.checked=Boolean(state.auto_squeeze);
+  if(wssError){st.textContent=wssError;return;}
+  if(state.valid){
+    st.textContent='Line 20 WSS: '+state.summary+(state.auto_engaged?' (auto-engaged)':'');
+  }else{
+    st.textContent=state.auto_squeeze?'Monitoring Line 20 WSS for 16:9 Squeeze LD.':'Auto-detect off.';
+  }
+}
+el('video-auto-squeeze').addEventListener('change',async()=>{
+  const box=el('video-auto-squeeze'), want=box.checked;
+  wssRevision++;wssBusy=true;wssError='';box.disabled=true;
+  try{
+    const r=await fetch('/api/video-auto-squeeze',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({enabled:want})});
+    if(!r.ok)throw Error();
+    showWss(await r.json());
+  }catch(e){wssError='Could not change Auto-Squeeze setting.';}
+  finally{wssRevision++;wssBusy=false;box.disabled=!token;}
   await refresh();
 });
 function showDeint(state){
@@ -1173,7 +1291,7 @@ el('reset-bwdif').addEventListener('click',async()=>{
   }catch(e){el('notice').textContent='Could not reset BWDIF fallback counter.';}
   finally{deintRevision++;deintBusy=false;btn.disabled=!token;}
 });
-async function refresh(){const request=++refreshVersion,versions=controls.map(c=>c.revision()),revision=correctionRevision,dnrRev=dnrRevision,ctiRev=ctiRevision,rfEqRev=rfEqRevision,fmWbRev=fmWbRevision,p2Rev=p2Revision,ac3Rev=ac3OutRevision,dtsRev=dtsOutRevision,cxRev=cxRevision,chRev=chRevision,lsRev=lsRevision,zRev=zoomRevision,deintRev=deintRevision,osdRev=osdRevision;try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error();
+async function refresh(){const request=++refreshVersion,versions=controls.map(c=>c.revision()),revision=correctionRevision,dnrRev=dnrRevision,ctiRev=ctiRevision,rfEqRev=rfEqRevision,fmWbRev=fmWbRevision,p2Rev=p2Revision,ac3Rev=ac3OutRevision,dtsRev=dtsOutRevision,cxRev=cxRevision,chRev=chRevision,lsRev=lsRevision,zRev=zoomRevision,deintRev=deintRevision,osdRev=osdRevision,ccRev=ccRevision,emRev=edgeMaskRevision,wssRev=wssRevision;try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error();
 const s=await r.json();if(request!==refreshVersion)return;token=s.token;showCpu(s.cpu_percent);
 controls.forEach((c,i)=>c.show(s,versions[i]));
 showAc3Output(s,ac3Rev);
@@ -1183,6 +1301,8 @@ showAnalogChannel(s,chRev);
 showLipSync(s,lsRev);
 if(!changingRate)showVideo(s.video_rate);
 if(!zoomBusy&&!zoomDragging&&zRev===zoomRevision)showZoom(s.video_zoom);
+if(!wssBusy&&wssRev===wssRevision)showWss(s.video_wss);
+if(!edgeMaskBusy&&emRev===edgeMaskRevision)showEdgeMask(s.video_edge_mask);
 showAudioTelemetry(s.audio_telemetry);
 if(!correctionBusy&&revision===correctionRevision)showCorrection(s.rf_correction);
 if(!presetBusy&&!dnrBusy&&dnrRev===dnrRevision)showDnr(s.video_dnr);
@@ -1193,6 +1313,7 @@ if(!presetBusy&&!p2Busy&&p2Rev===p2Revision)showPhase2(s.video_phase2);
 showSignalHealth(s);
 if(!deintBusy&&deintRev===deintRevision)showDeint(s.video_deint);
 if(!osdBusy&&osdRev===osdRevision)showOsd(s.video_osd);
+if(!ccBusy&&ccRev===ccRevision)showCc(s.video_cc);
 if(!sourceDirty)el('preference').value=s.preference;
 el('preference').disabled=savingSource;el('save').disabled=savingSource||!sourceDirty;
 el('rf-source').textContent=s.rf_source==='adc'?'Live ADC':s.selected?'PC replay':'Unknown';
@@ -1200,8 +1321,8 @@ el('selected').textContent=s.selected?(s.selected==='digital'?'Digital':s.select
 el('vbi').textContent=s.vbi?s.vbi.summary:'Unavailable';
 el('state').textContent=s.state;for(const k of ['analog','digital','ac3','dts'])el(k).textContent=(s.sources[k]&&s.sources[k].reason)||'Unknown';
 el('notice').textContent=s.switching_available?s.message:'Playback status is unavailable. Audio preferences can still be saved.';}catch(e){if(request!==refreshVersion)return;token=null;showCpu({});
-for(const id of ['preference','save','ac3-output','dts-output','analog-cx','analog-channel','lip-sync','lip-sync-reset','resampler','analog-resampler','ethadc-save','video-rate','video-zoom','zoom-vshift','zoom-vshift-reset','rf-correction','preset-default','preset-noisy_clv','preset-animation','preset-raw','dnr-y','dnr-c','dnr-cti','dnr-dehalo','dnr-rf-mtf','dnr-rf-eq','dnr-fm-wb','p2-rfsic','p2-yc-align','p2-asym-iq','p2-cfl','p2-b5-wiener','dnr-ire0','reset-bwdif','video-osd'])el(id).disabled=true;
-for(const id of ['ac3-output-status','dts-output-status','analog-cx-status','analog-channel-status','lip-sync-status','resampler-status','analog-resampler-status','video-status','zoom-status','ethadc-status','correction-status','preset-status','dnr-status','cti-status','rf-eq-status','fm-wb-status','phase2-status','osd-status'])el(id).textContent='Status unavailable.';
+for(const id of ['preference','save','ac3-output','dts-output','analog-cx','analog-channel','lip-sync','lip-sync-reset','resampler','analog-resampler','ethadc-save','video-rate','video-zoom','zoom-vshift','zoom-vshift-reset','video-auto-squeeze','video-edge-mask','rf-correction','preset-default','preset-noisy_clv','preset-animation','preset-raw','dnr-y','dnr-c','dnr-cti','dnr-dehalo','dnr-rf-mtf','dnr-rf-eq','dnr-fm-wb','p2-rfsic','p2-yc-align','p2-asym-iq','p2-cfl','p2-b5-wiener','dnr-ire0','reset-bwdif','video-osd','video-cc'])el(id).disabled=true;
+for(const id of ['ac3-output-status','dts-output-status','analog-cx-status','analog-channel-status','lip-sync-status','resampler-status','analog-resampler-status','video-status','zoom-status','wss-status','edge-mask-status','ethadc-status','correction-status','preset-status','dnr-status','cti-status','rf-eq-status','fm-wb-status','phase2-status','osd-status','cc-status'])el(id).textContent='Status unavailable.';
 el('state').textContent='Disconnected';el('rf-source').textContent='Unknown';el('selected').textContent='Unknown';el('vbi').textContent='Unknown';el('deint').textContent='Unknown';el('bwdif-fallbacks').textContent='—';for(const k of ['analog','digital','ac3','dts'])el(k).textContent='Unknown';
 el('notice').textContent='Cannot reach the device. Status is unavailable.';}}
 el('preference').addEventListener('change',()=>{sourceDirty=true;el('save').disabled=!token;el('source-feedback').textContent='Unsaved change.';});
@@ -1309,6 +1430,11 @@ class Server(ThreadingHTTPServer):
                  video_deint_path=Path('/sys/class/misc/endgame-audio-return/device/video_deint'),
                  video_osd_path=Path('/sys/class/misc/endgame-audio-return/device/video_osd'),
                  video_osd_cells_path=Path('/sys/class/misc/endgame-audio-return/device/video_osd_cells'),
+                 video_cc_en_path=Path('/sys/class/misc/endgame-audio-return/device/video_cc_en'),
+                 video_cc_cells_path=Path('/sys/class/misc/endgame-audio-return/device/video_cc_cells'),
+                 video_edge_mask_path=Path('/sys/class/misc/endgame-audio-return/device/video_edge_mask'),
+                 video_cc_path=Path('/sys/class/misc/endgame-audio-return/device/video_cc'),
+                 video_wss_path=Path('/sys/class/misc/endgame-audio-return/device/video_wss'),
                  video_zoom_path=Path('/sys/class/misc/endgame-audio-return/device/video_zoom'),
                  audio_ctrl_path=Path('/run/endgame-efm/audio.ctrl'),
                  audio_telemetry_path=Path('/run/endgame-efm/audio.telemetry'),
@@ -1341,9 +1467,22 @@ class Server(ThreadingHTTPServer):
         self.video_deint_lock = threading.Lock()
         self.video_osd_path = video_osd_path
         self.video_osd_cells_path = video_osd_cells_path
+        self.video_cc_en_path = video_cc_en_path
+        self.video_cc_cells_path = video_cc_cells_path
+        self.video_edge_mask_path = video_edge_mask_path
+        self.video_cc_path = video_cc_path
+        self.video_wss_path = video_wss_path
         self.video_osd_lock = threading.Lock()
+        self.video_cc_lock = threading.Lock()
         self.video_zoom_path = video_zoom_path
         self.video_zoom_lock = threading.Lock()
+        self.cc_decoder = Cea608Decoder(channel=self.settings.cc_mode)
+        self._cc_last_payload = None
+        self._wss_squeeze_hits = 0
+        self._wss_clear_hits = 0
+        self._wss_auto_engaged = False
+        self._wss_saved_zoom_mode = None
+        self._wss_last = None
         self.audio_ctrl_path = audio_ctrl_path
         self.audio_ctrl_lock = threading.Lock()
         self.audio_telemetry_path = audio_telemetry_path
@@ -1360,6 +1499,8 @@ class Server(ThreadingHTTPServer):
         self.restore_video_phase2()
         self.restore_video_zoom()
         self.restore_video_osd()
+        self.restore_video_cc()
+        self.restore_video_edge_mask()
         self.write_audio_ctrl()
 
     def current_web_address(self):
@@ -1513,23 +1654,128 @@ class Server(ThreadingHTTPServer):
             except OSError:
                 pass
 
+    def push_cc_cells(self, force=False):
+        payload = self.cc_decoder.render_osd_payload()
+        if not force and payload == self._cc_last_payload:
+            return
+        try:
+            self.video_cc_cells_path.write_text(payload)
+            self._cc_last_payload = payload
+        except OSError:
+            pass
+
+    def restore_video_cc(self):
+        with self.video_cc_lock:
+            state = self.switch_state(self.video_cc_en_path)
+            if state is None:
+                return
+            self.cc_decoder.set_channel(self.settings.cc_mode)
+            want = 1 if self.settings.cc_mode != "off" else 0
+            self.push_cc_cells(force=True)
+            self.ensure_osd_thread()
+            if state["requested"] == want:
+                return
+            try:
+                self.video_cc_en_path.write_text(f"{want}\n")
+            except OSError:
+                pass
+
+    def restore_video_edge_mask(self):
+        with self.video_osd_lock:
+            state = self.edge_mask_state(self.video_edge_mask_path)
+            if state is None or state["requested"] == self.settings.edge_mask:
+                return
+            try:
+                self.video_edge_mask_path.write_text(f"{self.settings.edge_mask}\n")
+            except OSError:
+                pass
+
+    def poll_video_cc(self):
+        with self.video_cc_lock:
+            try:
+                raw = self.video_cc_path.read_text()
+            except OSError:
+                return
+            parsed = parse_video_cc_sysfs(raw)
+            if parsed is None:
+                return
+            present, pairs = parsed
+            changed = False
+            now = time.monotonic()
+            if self.settings.cc_mode != "off":
+                for parity, b1, b2 in pairs:
+                    if self.cc_decoder.feed_pair(parity, b1, b2, now=now):
+                        changed = True
+                if self.cc_decoder.tick(present, now=now):
+                    changed = True
+                if changed:
+                    self.push_cc_cells(force=False)
+            else:
+                self.cc_decoder.present = present
+
+    def poll_video_wss(self):
+        try:
+            wss = parse_wss_sysfs(self.video_wss_path.read_text())
+        except OSError:
+            return
+        if wss is None:
+            return
+        self._wss_last = wss
+        if not self.settings.auto_squeeze:
+            self._wss_squeeze_hits = 0
+            self._wss_clear_hits = 0
+            return
+        if wss["valid"] and wss["is_squeeze"]:
+            self._wss_squeeze_hits += 1
+            self._wss_clear_hits = 0
+            if self._wss_squeeze_hits >= 3 and not self._wss_auto_engaged:
+                with self.video_zoom_lock:
+                    cur = self.zoom_state(self.video_zoom_path)
+                    if cur is not None and cur["mode_requested"] != 2:
+                        self._wss_saved_zoom_mode = cur["mode_requested"]
+                        try:
+                            self.video_zoom_path.write_text(f"2 {cur['vstart_requested']}\n")
+                            self._wss_auto_engaged = True
+                        except OSError:
+                            pass
+                    elif cur is not None and cur["mode_requested"] == 2:
+                        self._wss_auto_engaged = True
+        else:
+            self._wss_clear_hits += 1
+            self._wss_squeeze_hits = 0
+            if self._wss_clear_hits >= 3 and self._wss_auto_engaged:
+                restore_mode = 0 if self._wss_saved_zoom_mode is None else self._wss_saved_zoom_mode
+                with self.video_zoom_lock:
+                    cur = self.zoom_state(self.video_zoom_path)
+                    if cur is not None:
+                        try:
+                            self.video_zoom_path.write_text(f"{restore_mode} {cur['vstart_requested']}\n")
+                        except OSError:
+                            pass
+                self._wss_auto_engaged = False
+                self._wss_saved_zoom_mode = None
+
     def _osd_loop(self):
-        idle_ticks = 0
-        while not self._osd_stop.wait(0.25):
-            if not self.settings.osd:
-                idle_ticks += 1
-                if idle_ticks < 8:
-                    continue
-                idle_ticks = 0
+        tick = 0
+        while not self._osd_stop.wait(0.10):
+            tick += 1
+            # Drain 16-entry Line 21 CC FIFO at 10 Hz when CC enabled (or probe presence at 2 Hz)
+            if self.settings.cc_mode != "off" or (tick % 5 == 0):
+                self.poll_video_cc()
+            # Poll Line 20 WSS & Auto-Squeeze LD controller at ~3.3 Hz
+            if tick % 3 == 0:
+                self.poll_video_wss()
+            # Refresh top status OSD at ~3.3 Hz when enabled, or Row 3 idle IP every 2 s when off
+            if self.settings.osd:
+                if tick % 3 == 0:
+                    with self.video_osd_lock:
+                        state = self.switch_state(self.video_osd_path)
+                        if state is not None and state["requested"]:
+                            self.push_osd_cells(force=False)
+            elif tick % 20 == 0:
                 with self.video_osd_lock:
                     if self.switch_state(self.video_osd_path) is not None:
                         self.push_osd_cells(force=False)
-                continue
-            idle_ticks = 0
-            with self.video_osd_lock:
-                state = self.switch_state(self.video_osd_path)
-                if state is not None and state["requested"]:
-                    self.push_osd_cells(force=False)
 
     def restore_video_cti(self):
         with self.video_cti_lock:
@@ -1643,6 +1889,43 @@ class Server(ThreadingHTTPServer):
 
     def video_osd(self):
         return self.switch_state(self.video_osd_path)
+
+    def video_cc(self):
+        with self.video_cc_lock:
+            en = self.switch_state(self.video_cc_en_path)
+            if en is None:
+                return None
+            return dict(
+                mode=self.settings.cc_mode,
+                enabled_requested=bool(en["requested"]),
+                enabled_applied=bool(en["applied"]),
+                present=bool(self.cc_decoder.present),
+                lines=self.cc_decoder.displayed_lines(),
+            )
+
+    def video_edge_mask(self):
+        return self.edge_mask_state(self.video_edge_mask_path)
+
+    def video_wss(self):
+        try:
+            wss = parse_wss_sysfs(self.video_wss_path.read_text())
+        except OSError:
+            return None
+        if wss is None:
+            return None
+        wss["auto_squeeze"] = bool(self.settings.auto_squeeze)
+        wss["auto_engaged"] = bool(self._wss_auto_engaged)
+        return wss
+
+    @staticmethod
+    def edge_mask_state(path):
+        try:
+            parts = list(map(int, path.read_text().split()))
+            if len(parts) == 2 and all(v in EDGE_MASK_MODES for v in parts):
+                return dict(requested=parts[0], applied=parts[1])
+        except (OSError, ValueError):
+            pass
+        return None
 
     @staticmethod
     def deint_state(path):
@@ -1843,7 +2126,10 @@ class Handler(BaseHTTPRequestHandler):
                                         audio_mode=self.server.audio_mode(),
                                         vbi=self.server.vbi(),
                                         video_deint=self.server.video_deint(),
-                                        video_osd=self.server.video_osd()))
+                                        video_osd=self.server.video_osd(),
+                                        video_cc=self.server.video_cc(),
+                                        video_edge_mask=self.server.video_edge_mask(),
+                                        video_wss=self.server.video_wss()))
         if self.path == '/api/audio-telemetry':
             return self.reply(200, self.server.audio_telemetry())
         if self.path == '/api/ethadc' and self.server.ethadc is not None:
@@ -1880,7 +2166,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.valid_host():
             return self.reply(403, {"error": "Use the device address"})
-        if self.path not in ("/api/preference", "/api/resampler", "/api/ac3-output", "/api/dts-output", "/api/analog-cx", "/api/analog-channel", "/api/lip-sync", '/api/rf/capture', '/api/rf/discard', '/api/video-rate', '/api/video-zoom', '/api/rf-correction', '/api/video-dnr', '/api/video-cti', '/api/video-rf-eq', '/api/video-fm-wb', '/api/video-phase2', '/api/video-preset', '/api/video-deint/reset', '/api/video-osd', '/api/ethadc'):
+        if self.path not in ("/api/preference", "/api/resampler", "/api/ac3-output", "/api/dts-output", "/api/analog-cx", "/api/analog-channel", "/api/lip-sync", '/api/rf/capture', '/api/rf/discard', '/api/video-rate', '/api/video-zoom', '/api/video-edge-mask', '/api/video-auto-squeeze', '/api/rf-correction', '/api/video-dnr', '/api/video-cti', '/api/video-rf-eq', '/api/video-fm-wb', '/api/video-phase2', '/api/video-preset', '/api/video-deint/reset', '/api/video-osd', '/api/video-cc', '/api/ethadc'):
             return self.reply(404, {"error": "Not found"})
         if not secrets.compare_digest(self.headers.get("X-Endgame-Token", ""), self.server.token):
             return self.reply(403, {"error": "Reload this device page"})
@@ -1916,6 +2202,70 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     return self.reply(503, {'error': 'Could not persist on-screen display setting'})
                 return self.reply(200, state)
+            if self.path == '/api/video-cc':
+                if not isinstance(data, dict) or set(data) != {'mode'} or data['mode'] not in CC_MODES:
+                    return self.reply(400, {'error': 'Expected mode off, cc1, cc2, cc3, or cc4'})
+                mode = data['mode']
+                want = 1 if mode != 'off' else 0
+                with self.server.video_cc_lock:
+                    if self.server.switch_state(self.server.video_cc_en_path) is None:
+                        return self.reply(409, {'error': 'Closed captions are unavailable'})
+                    self.server.cc_decoder.set_channel(mode)
+                    self.server.push_cc_cells(force=True)
+                    if want:
+                        self.server.ensure_osd_thread()
+                    try:
+                        self.server.video_cc_en_path.write_text(f"{want}\n")
+                    except OSError:
+                        return self.reply(503, {'error': 'Closed captions write failed'})
+                    en = self.server.switch_state(self.server.video_cc_en_path)
+                if en is None or en['requested'] != want:
+                    return self.reply(503, {'error': 'Closed captions readback failed'})
+                try:
+                    self.server.settings.save(cc_mode=mode)
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist closed captions setting'})
+                return self.reply(200, self.server.video_cc())
+            if self.path == '/api/video-edge-mask':
+                if (not isinstance(data, dict) or set(data) != {'mode'} or
+                        type(data['mode']) is not int or data['mode'] not in EDGE_MASK_MODES):
+                    return self.reply(400, {'error': 'Expected integer mode 0..3'})
+                mode = data['mode']
+                with self.server.video_osd_lock:
+                    if self.server.edge_mask_state(self.server.video_edge_mask_path) is None:
+                        return self.reply(409, {'error': 'Overscan edge mask is unavailable'})
+                    try:
+                        self.server.video_edge_mask_path.write_text(f"{mode}\n")
+                    except OSError:
+                        return self.reply(503, {'error': 'Overscan edge mask write failed'})
+                    state = self.server.edge_mask_state(self.server.video_edge_mask_path)
+                if state is None or state['requested'] != mode:
+                    return self.reply(503, {'error': 'Overscan edge mask readback failed'})
+                try:
+                    self.server.settings.save(edge_mask=mode)
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist overscan edge mask setting'})
+                return self.reply(200, state)
+            if self.path == '/api/video-auto-squeeze':
+                if not isinstance(data, dict) or set(data) != {'enabled'} or type(data['enabled']) is not bool:
+                    return self.reply(400, {'error': 'Expected a boolean enabled value'})
+                want = data['enabled']
+                try:
+                    self.server.settings.save(auto_squeeze=want)
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist Auto-Squeeze setting'})
+                if not want and self.server._wss_auto_engaged:
+                    restore_mode = 0 if self.server._wss_saved_zoom_mode is None else self.server._wss_saved_zoom_mode
+                    with self.server.video_zoom_lock:
+                        cur = self.server.zoom_state(self.server.video_zoom_path)
+                        if cur is not None:
+                            try:
+                                self.server.video_zoom_path.write_text(f"{restore_mode} {cur['vstart_requested']}\n")
+                            except OSError:
+                                pass
+                    self.server._wss_auto_engaged = False
+                    self.server._wss_saved_zoom_mode = None
+                return self.reply(200, self.server.video_wss() or {'valid': False, 'auto_squeeze': want, 'auto_engaged': False})
             if self.path == '/api/video-deint/reset':
                 if not isinstance(data, dict) or data:
                     return self.reply(400, {'error': 'Expected empty JSON object'})
@@ -2257,6 +2607,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.settings.save(zoom_mode=mode, zoom_vstart=vstart)
                 except OSError:
                     return self.reply(503, {'error': 'Could not persist display zoom setting'})
+                self.server._wss_auto_engaged = False
+                self.server._wss_saved_zoom_mode = None
                 return self.reply(200, state)
             if self.path == '/api/analog-channel':
                 if not isinstance(data, dict) or set(data) != {'analog_channel'} or data['analog_channel'] not in ANALOG_CHANNELS:

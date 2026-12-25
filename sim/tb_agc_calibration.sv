@@ -93,7 +93,7 @@ module tb_agc_calibration;
    endcase
   end
   @(negedge clk); b_sv = 0;
-  repeat (25) @(posedge clk);
+  repeat (160) @(posedge clk); // let sequential-shift CORDIC finish
   @(negedge clk); b_mv = 1;
   @(negedge clk); b_mv = 0;
   @(posedge clk); #1;

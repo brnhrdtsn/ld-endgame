@@ -197,3 +197,74 @@ def parse_vbi_sysfs(text: str) -> Optional[Dict[str, Any]]:
         return decode_vbi_frame(words, mask, seq)
     except ValueError:
         return None
+
+
+WSS_ASPECT_MODES = {
+    0: "4:3",
+    1: "16:9_squeeze",
+    2: "4:3_letterbox",
+    3: "reserved",
+}
+
+WSS_CGMS_MODES = {
+    0: "Copy Freely",
+    1: "Reserved",
+    2: "Copy Once",
+    3: "Copy Never",
+}
+
+
+def decode_wss_word(data14: int, valid: bool = True, seq: int = 0) -> Dict[str, Any]:
+    """Decode IEC 61880 / EIAJ CPR-1204 Line 20 14-bit WSS/CGMS-A payload."""
+    if not valid:
+        return {
+            "valid": False,
+            "seq": seq,
+            "raw": 0,
+            "aspect": None,
+            "is_squeeze": False,
+            "is_letterbox": False,
+            "cgms": None,
+            "aps": 0,
+            "summary": "None",
+        }
+    word_a = data14 & 0x3
+    word_b = (data14 >> 2) & 0xF
+    word_c = (data14 >> 6) & 0xFF
+    aspect = WSS_ASPECT_MODES.get(word_a, "reserved")
+    # Word C bits B6..B7 = CGMS-A copy control, B8..B9 = APS (Macrovision)
+    cgms = WSS_CGMS_MODES.get(word_c & 0x3, "Unknown") if word_b == 0 else None
+    aps = (word_c >> 2) & 0x3 if word_b == 0 else 0
+    label = {
+        "4:3": "4:3",
+        "16:9_squeeze": "16:9 Squeeze LD",
+        "4:3_letterbox": "4:3 Letterbox",
+    }.get(aspect, "Unknown")
+    parts = [label]
+    if cgms and cgms != "Copy Freely":
+        parts.append(cgms)
+    return {
+        "valid": True,
+        "seq": seq,
+        "raw": data14 & 0x3FFF,
+        "aspect": aspect,
+        "is_squeeze": aspect == "16:9_squeeze",
+        "is_letterbox": aspect == "4:3_letterbox",
+        "cgms": cgms,
+        "aps": aps,
+        "summary": " · ".join(parts),
+    }
+
+
+def parse_wss_sysfs(text: str) -> Optional[Dict[str, Any]]:
+    """Parse `/sys/.../video_wss` (`<valid> <seq> <data_hex>`)."""
+    try:
+        parts = text.strip().split()
+        if len(parts) != 3:
+            return None
+        valid = bool(int(parts[0], 10))
+        seq = int(parts[1], 10)
+        data14 = int(parts[2], 16)
+        return decode_wss_word(data14, valid=valid, seq=seq)
+    except ValueError:
+        return None

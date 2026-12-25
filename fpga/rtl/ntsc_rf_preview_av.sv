@@ -33,7 +33,10 @@ module ntsc_rf_preview_av #(parameter COEFFICIENT_FILE="coefficients.bin",
  output logic [31:0] dropped_intervals
 ,
  output wire [141:0] audio_sync_bus,
- output wire [165:0] vbi_bus
+ output wire [165:0] vbi_bus,
+ input  wire        cc_pop = 1'b0,
+ output wire [23:0] cc_word,
+ output wire [23:0] wss_word
 , output wire drain_idle
 ,
 input wire core_cold_reset,source_restart,memory_ready,
@@ -83,7 +86,7 @@ wire d_decoder,d_align,d_preview;
  logic [63:0] field_id,line_id;
  logic [9:0] pixel; logic [8:0] slot;
  wire [17:0] agc_gain_bus;
- ntsc_rf_rgb_av #(.COEFFICIENT_FILE(COEFFICIENT_FILE),.HILBERT_FILE(HILBERT_FILE),.LOWPASS_FILE(LOWPASS_FILE),.RF_FILTER_FILE(RF_FILTER_FILE),.RF_FILTER(RF_FILTER),.RF_POWER_MIN(RF_POWER_MIN),.FM_REPAIR(FM_REPAIR),.SKIP_RGB_MATRIX(ENABLE_DNR)) decoder(.sync_fast_clk,.status_observe,.core_cold_reset,.source_restart,.memory_ready,.comb_awaddr(comb_awaddr),.comb_awlen(comb_awlen),.comb_awsize(comb_awsize),.comb_awburst(comb_awburst),.comb_awid(comb_awid),.comb_awvalid(comb_awvalid),.comb_awready(comb_awready),.comb_wdata(comb_wdata),.comb_wstrb(comb_wstrb),.comb_wlast(comb_wlast),.comb_wvalid(comb_wvalid),.comb_wready(comb_wready),.comb_bresp(comb_bresp),.comb_bid(comb_bid),.comb_bvalid(comb_bvalid),.comb_bready(comb_bready),.comb_araddr(comb_araddr),.comb_arlen(comb_arlen),.comb_arsize(comb_arsize),.comb_arburst(comb_arburst),.comb_arid(comb_arid),.comb_arvalid(comb_arvalid),.comb_arready(comb_arready),.comb_rdata(comb_rdata),.comb_rresp(comb_rresp),.comb_rid(comb_rid),.comb_rlast(comb_rlast),.comb_rvalid(comb_rvalid),.comb_rready(comb_rready),.finish,.drain_idle(d_decoder),.audio_sync_bus,.vbi_bus,.agc_gain_bus,
+ ntsc_rf_rgb_av #(.COEFFICIENT_FILE(COEFFICIENT_FILE),.HILBERT_FILE(HILBERT_FILE),.LOWPASS_FILE(LOWPASS_FILE),.RF_FILTER_FILE(RF_FILTER_FILE),.RF_FILTER(RF_FILTER),.RF_POWER_MIN(RF_POWER_MIN),.FM_REPAIR(FM_REPAIR),.SKIP_RGB_MATRIX(ENABLE_DNR)) decoder(.sync_fast_clk,.status_observe,.core_cold_reset,.source_restart,.memory_ready,.comb_awaddr(comb_awaddr),.comb_awlen(comb_awlen),.comb_awsize(comb_awsize),.comb_awburst(comb_awburst),.comb_awid(comb_awid),.comb_awvalid(comb_awvalid),.comb_awready(comb_awready),.comb_wdata(comb_wdata),.comb_wstrb(comb_wstrb),.comb_wlast(comb_wlast),.comb_wvalid(comb_wvalid),.comb_wready(comb_wready),.comb_bresp(comb_bresp),.comb_bid(comb_bid),.comb_bvalid(comb_bvalid),.comb_bready(comb_bready),.comb_araddr(comb_araddr),.comb_arlen(comb_arlen),.comb_arsize(comb_arsize),.comb_arburst(comb_arburst),.comb_arid(comb_arid),.comb_arvalid(comb_arvalid),.comb_arready(comb_arready),.comb_rdata(comb_rdata),.comb_rresp(comb_rresp),.comb_rid(comb_rid),.comb_rlast(comb_rlast),.comb_rvalid(comb_rvalid),.comb_rready(comb_rready),.finish,.drain_idle(d_decoder),.audio_sync_bus,.vbi_bus,.agc_gain_bus,.cc_pop,.cc_word,.wss_word,
   .clk,.reset,.setup_75,.mode,.rf_mtf_mode,.rf_mtf_applied,.rf_eq_ctrl_bus,.rfsic_en(p2_rfsic_en),.asym_iq_en(p2_asym_iq_en),.rf_eq_tel_bus,.rfsic_active(rfsic_active_w),.rfsic_status(rfsic_status_w),.in_valid,.in_ready,.in_good,.in_sample,.in_index,
   .out_valid(rgb_valid),.out_ready(rgb_ready),.out_r(r),.out_g(g),.out_b(b),
   .out_y_iq(y_iq),.out_i_iq(i_iq),.out_q_iq(q_iq),

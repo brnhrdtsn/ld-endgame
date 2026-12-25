@@ -12,8 +12,8 @@ module efm_clock_recovery(input logic clk,reset,in_valid,input logic signed [15:
  logic signed [31:0] reference_time,interval,period,phase,next_time,error,phase_next,period_next,adjustment;
  logic signed [3:0] hysteresis,next_hysteresis;
  logic [3:0] ticks;logic [6:0] iterations;
- (* ramstyle = "MLAB" *) logic [16:0] queue_num[0:3],queue_den[0:3];
- (* ramstyle = "M20K" *) logic [79:0] queue_gs[0:3];
+ (* ramstyle = "M20K, no_rw_check" *) logic [33:0] queue_nd[0:3];
+ (* ramstyle = "M20K, no_rw_check" *) logic [79:0] queue_gs[0:3];
  logic [1:0] read_ptr,write_ptr;logic [2:0] queued;
  wire push=in_valid&&(previous[15]!=in_sample[15]);wire pop=state==IDLE&&queued!=0;
  logic [63:0] edge_source;logic [3:0] edge_fraction;
@@ -58,14 +58,14 @@ module efm_clock_recovery(input logic clk,reset,in_valid,input logic signed [15:
     if(queued==4&&!pop)begin fault<=1;out_break<=1;end
     else begin
      queue_gs[write_ptr]<={gap,in_index-64'd4};
-     queue_num[write_ptr]<=previous<0?17'(-$signed({previous[15],previous})):17'(previous);
-     queue_den[write_ptr]<=difference<0?17'(-difference):17'(difference);
+     queue_nd[write_ptr]<={previous<0?17'(-$signed({previous[15],previous})):17'(previous),
+                           difference<0?17'(-difference):17'(difference)};
      write_ptr<=write_ptr+1'b1;
     end
    end
    if(pop)begin
     {edge_gap,edge_source}<=queue_gs[read_ptr];
-    remainder<=queue_num[read_ptr];denominator<=queue_den[read_ptr];
+    {remainder,denominator}<=queue_nd[read_ptr];
     read_ptr<=read_ptr+1'b1;fraction<=0;divstep<=0;state<=DIVIDE;
    end
    if(state==DIVIDE)begin

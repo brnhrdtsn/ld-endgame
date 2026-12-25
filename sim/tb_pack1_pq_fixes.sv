@@ -161,7 +161,7 @@ module tb_pack1_pq_fixes;
    @(posedge clk);
   end
   @(negedge clk); bp_sv = 0; bp_rfbad_q = 0;
-  repeat (25) @(posedge clk); // let CORDIC finish
+  repeat (160) @(posedge clk); // let sequential-shift CORDIC finish (137 clks vs ~4,400 clks/line)
   @(negedge clk);
   bp_mv = 1; bp_mg = 1; bp_mk = 1; bp_mp = 0; bp_ms = slot; bp_ml = lno;
   @(posedge clk);

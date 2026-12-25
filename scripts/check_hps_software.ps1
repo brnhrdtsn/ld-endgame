@@ -15,6 +15,7 @@ try {
         'hps.test_rf_eq_solver',
         'hps.test_audio_selection',
         'hps.test_vbi_decoder',
+        'hps.test_cea608_decoder',
         'hps.test_audio_playback_owner',
         'hps.test_efm_consumer_result',
         'hps.test_efm_rf_network',

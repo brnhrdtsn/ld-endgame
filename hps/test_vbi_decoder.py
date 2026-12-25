@@ -1,5 +1,5 @@
 import unittest
-from hps.vbi_decoder import decode_vbi_frame, parse_vbi_sysfs
+from hps.vbi_decoder import decode_vbi_frame, decode_wss_word, parse_vbi_sysfs, parse_wss_sysfs
 
 
 class VbiDecoderTests(unittest.TestCase):
@@ -40,6 +40,32 @@ class VbiDecoderTests(unittest.TestCase):
         self.assertFalse(d["present"])
         self.assertEqual(d["summary"], "No VBI detected")
         self.assertIsNone(parse_vbi_sysfs("bad"))
+
+    def test_wss_cgms_a_decoding(self):
+        # 16:9 Anamorphic Squeeze LD (word_a = 1, word_b = 0, copy freely)
+        w = parse_wss_sysfs("1 7 0001\n")
+        self.assertIsNotNone(w)
+        self.assertTrue(w["valid"])
+        self.assertEqual(w["seq"], 7)
+        self.assertEqual(w["aspect"], "16:9_squeeze")
+        self.assertTrue(w["is_squeeze"])
+        self.assertFalse(w["is_letterbox"])
+        self.assertEqual(w["cgms"], "Copy Freely")
+        self.assertEqual(w["summary"], "16:9 Squeeze LD")
+
+        # 4:3 Letterbox + Copy Once (B0..B1=2, B2..B5=0, B6..B7=2 -> 0x0082)
+        lb = decode_wss_word(0x0082, valid=True, seq=3)
+        self.assertEqual(lb["aspect"], "4:3_letterbox")
+        self.assertTrue(lb["is_letterbox"])
+        self.assertFalse(lb["is_squeeze"])
+        self.assertEqual(lb["cgms"], "Copy Once")
+        self.assertIn("Copy Once", lb["summary"])
+
+        # Invalid / absent WSS
+        inv = parse_wss_sysfs("0 0 0000\n")
+        self.assertFalse(inv["valid"])
+        self.assertFalse(inv["is_squeeze"])
+        self.assertIsNone(parse_wss_sysfs("invalid"))
 
 
 if __name__ == "__main__":

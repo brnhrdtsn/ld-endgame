@@ -23,9 +23,10 @@ module ntsc_burst_measure #(parameter bit EARLY_WINDOW=0, parameter bit COLOR_SH
     (* multstyle="dsp" *) logic signed [57:0] wide_product;
     logic [52:0] energy;
     logic [58:0] power;
-    logic signed [32:0] x,y,next_x,next_y;
+    logic signed [32:0] x,y,sx,sy,next_x,next_y;
     logic signed [15:0] z,next_z,phase;
-    logic [3:0] iteration;
+    logic [3:0] iteration, sh_rem;
+    logic rot_shift;
     // For 20 samples, the fitted fraction of mean-removed energy is
     // 2*(I^2+Q^2)/(20*energy-DC^2). Require at least 33/40 (82.5%).
     // Reuse the phase-rotation cycles to pipeline this exact integer test.
@@ -42,8 +43,8 @@ module ntsc_burst_measure #(parameter bit EARLY_WINDOW=0, parameter bit COLOR_SH
     endfunction
     always_comb begin
         square_operand=state==SQUARE_I?sum_i:state==SQUARE_Q?sum_q:sum_dc;
-        if(y>=0) begin next_x=x+(y>>>iteration); next_y=y-(x>>>iteration); next_z=z+angle(iteration); end
-        else begin next_x=x-(y>>>iteration); next_y=y+(x>>>iteration); next_z=z-angle(iteration); end
+        if(y>=0) begin next_x=x+sy; next_y=y-sx; next_z=z+angle(iteration); end
+        else begin next_x=x-sy; next_y=y+sx; next_z=z-angle(iteration); end
     end
     logic meets_shape;
     if (COLOR_SHAPE_825) begin : color_shape
@@ -73,7 +74,7 @@ module ntsc_burst_measure #(parameter bit EARLY_WINDOW=0, parameter bit COLOR_SH
             state<=IDLE; have_line<=0; result_sent<=0; window_bad<=0; line_gap<=0;
             next_pixel<=0; line_index<=0; sum_i<=0; sum_q<=0; sum_dc<=0;
             wide_product<=0; energy<=0; power<=0; quality<=0;
-            x<=0; y<=0; z<=0; phase<=0; iteration<=0;
+            x<=0; y<=0; sx<=0; sy<=0; z<=0; phase<=0; iteration<=0; sh_rem<=0; rot_shift<=0;
             out_good<=0; out_supported<=0; out_discontinuous<=0; out_phase<=0; out_power<=0;
         end else begin
             if(sample_sq_en || state_sq_en)
@@ -122,14 +123,33 @@ module ntsc_burst_measure #(parameter bit EARLY_WINDOW=0, parameter bit COLOR_SH
                     CHECK:begin
                         quality<=!window_bad && power>=59'd107374182400 && (COLOR_SHAPE_825 || meets_shape);
                         if(sum_i<0) begin
-                            x<=-{{4{sum_i[28]}},sum_i}; y<=-{{4{sum_q[28]}},sum_q}; z<=16'sh8000;
-                        end else begin x<={{4{sum_i[28]}},sum_i}; y<={{4{sum_q[28]}},sum_q}; z<=0; end
-                        iteration<=0; state<=ROTATE;
+                            x<=-{{4{sum_i[28]}},sum_i}; y<=-{{4{sum_q[28]}},sum_q};
+                            sx<=-{{4{sum_i[28]}},sum_i}; sy<=-{{4{sum_q[28]}},sum_q};
+                            z<=16'sh8000;
+                        end else begin
+                            x<={{4{sum_i[28]}},sum_i}; y<={{4{sum_q[28]}},sum_q};
+                            sx<={{4{sum_i[28]}},sum_i}; sy<={{4{sum_q[28]}},sum_q};
+                            z<=0;
+                        end
+                        iteration<=0; sh_rem<=0; rot_shift<=0; state<=ROTATE;
                     end
                     ROTATE:begin
-                        if(COLOR_SHAPE_825 && iteration==2) quality<=quality && meets_shape;
-                        x<=next_x; y<=next_y; z<=next_z; iteration<=iteration+4'd1;
-                        if(iteration==15) begin phase<=next_z; state<=DONE; end
+                        if (rot_shift) begin
+                            sx <= sx >>> 1;
+                            sy <= sy >>> 1;
+                            if (sh_rem == 4'd1) rot_shift <= 1'b0;
+                            sh_rem <= sh_rem - 4'd1;
+                        end else begin
+                            if(COLOR_SHAPE_825 && iteration==2) quality<=quality && meets_shape;
+                            x<=next_x; y<=next_y; z<=next_z;
+                            if(iteration==15) begin phase<=next_z; state<=DONE; end
+                            else begin
+                                iteration<=iteration+4'd1;
+                                sx<=next_x; sy<=next_y;
+                                sh_rem<=iteration+4'd1;
+                                rot_shift<=1'b1;
+                            end
+                        end
                     end
                     DONE:begin
                         out_valid<=1; out_good<=quality; out_supported<=!window_bad; out_phase<=phase; out_power<=power;

@@ -64,6 +64,7 @@ if command -v python3 >/dev/null 2>&1; then
     hps.test_audio_web \
     hps.test_rf_eq_solver \
     hps.test_vbi_decoder \
+    hps.test_cea608_decoder \
     hps.test_rf_packed_network \
     hps.test_rf_snapshot \
     hps.test_rf_source_owner \

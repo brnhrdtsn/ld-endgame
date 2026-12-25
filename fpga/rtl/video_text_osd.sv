@@ -14,17 +14,26 @@
 // When disabled (and not idle), input pixels pass through bit-for-bit untouched.
 //
 // CSR protocol (Avalon-MM word 25 / byte offset 100, bus_clk domain):
-//   Control write: writedata[31:16] == 16'h4F53 ("OS") -> osd_en_bus <= writedata[0]
+//   Control write: writedata[31:16] == 16'h4F53 ("OS") ->
+//                  osd_en_bus <= writedata[0],
+//                  cc_en_bus <= writedata[1],
+//                  edge_mask_bus <= writedata[3:2] (0=Off, 1=Subtle, 2=Standard, 3=Wide)
 //   Cell write:    writedata[31:20] == 12'h4F4 ("O4") ->
-//                  char_ram[{row[1:0], col[5:0]}] <= {bg_en, fg_color[1:0], ascii[6:0]}
-//                  where addr = writedata[17:10], cell = writedata[9:0].
+//                  char_ram[{row[2:0], col[5:0]}] <= {bg_en, fg_color[1:0], ascii[6:0]}
+//                  where addr = writedata[18:10] (rows 0..2 status OSD, row 3 idle IP,
+//                  rows 4..7 bottom 4x32 CEA-608 closed captions), cell = writedata[9:0].
 //                  Writing row 3, col IDLE_SUB_COLS-1 atomically latches hps_ready_bus <= 1.
-//   Readback:      {16'h4F53, 14'd0, osd_applied_bus, osd_en_bus}
+//   Readback:      {16'h4F53, 8'd0, edge_mask_applied[1:0], cc_applied_bus,
+//                   edge_mask_bus[1:0], cc_en_bus, osd_applied_bus, osd_en_bus}
 module video_text_osd #(
  parameter integer OSD_X0 = 160,
  parameter integer OSD_Y0 = 20,
  parameter integer OSD_COLS = 60,
  parameter integer OSD_ROWS = 3,
+ parameter integer CC_X0 = 384,
+ parameter integer CC_Y0 = 548,
+ parameter integer CC_COLS = 32,
+ parameter integer CC_ROWS = 4,
  parameter bit LIMITED_RANGE = 1'b1,
  parameter bit ENABLE_IDLE_TEXT = 1'b0,
  parameter integer LOST_FRAMES = 30,
@@ -42,6 +51,7 @@ module video_text_osd #(
 
  input wire pixel_clk, pixel_reset,
  input wire signal_lost = 1'b0,
+ input wire zoom_wide = 1'b0,
  input wire [23:0] rgb,
  input wire de, hsync_n, vsync_n, frame_start,
  output logic [23:0] out_rgb,
@@ -50,18 +60,23 @@ module video_text_osd #(
 );
  localparam integer OSD_W = OSD_COLS * 16;          // 960 px
  localparam integer OSD_H = OSD_ROWS * 32;          // 96 px (rows 0..2)
+ localparam integer CC_W  = CC_COLS * 16;           // 512 px
+ localparam integer CC_H  = CC_ROWS * 32;           // 128 px (rows 4..7)
  localparam integer IDLE_CHARS = 10;                // "ld-endgame" / "Booting..."
  localparam integer IDLE_W = IDLE_CHARS * 16;       // 160 px
  localparam integer IDLE_H = 32;                    // 32 px
  localparam integer IDLE_SUB_W = IDLE_SUB_COLS * 16; // 320 px (20 chars)
- localparam logic [7:0] READY_COMMIT_ADDR = {2'd3, 6'(IDLE_SUB_COLS - 1)};
+ localparam logic [8:0] READY_COMMIT_ADDR = {3'd3, 6'(IDLE_SUB_COLS - 1)};
 
  // -------------------------------------------------------------------------
  // 1. Bus-domain CSR (100 MHz hps_clk) + safe 1-bit CDC into/from pixel_clk
  // -------------------------------------------------------------------------
- logic osd_en_bus, hps_ready_bus;
- wire osd_en_pix, osd_applied_bus, hps_ready_pix;
- logic osd_en_frame, hps_ready_frame;
+ logic osd_en_bus, cc_en_bus, hps_ready_bus;
+ logic [1:0] edge_mask_bus;
+ wire osd_en_pix, osd_applied_bus, cc_en_pix, cc_applied_bus, hps_ready_pix, zoom_wide_pix;
+ wire [1:0] edge_mask_pix, edge_mask_applied_bus;
+ logic osd_en_frame, cc_en_frame, hps_ready_frame, zoom_wide_frame;
+ logic [1:0] edge_mask_frame;
 
  wire full_write = csr_write && !csr_read && (csr_byteenable == 4'hF);
  wire ctrl_write = full_write && (csr_writedata[31:16] == 16'h4F53);
@@ -70,21 +85,45 @@ module video_text_osd #(
  always_ff @(posedge bus_clk) begin
   if (bus_reset) begin
    osd_en_bus <= 1'b0;
+   cc_en_bus <= 1'b0;
+   edge_mask_bus <= 2'd0;
    hps_ready_bus <= 1'b0;
   end else begin
-   if (ctrl_write) osd_en_bus <= csr_writedata[0];
-   if (ENABLE_IDLE_TEXT && cell_write && (csr_writedata[17:10] == READY_COMMIT_ADDR))
+   if (ctrl_write) begin
+    osd_en_bus    <= csr_writedata[0];
+    cc_en_bus     <= csr_writedata[1];
+    edge_mask_bus <= csr_writedata[3:2];
+   end
+   if (ENABLE_IDLE_TEXT && cell_write && (csr_writedata[18:10] == READY_COMMIT_ADDR))
     hps_ready_bus <= 1'b1;
   end
  end
 
- assign csr_readdata = {16'h4F53, 14'd0, osd_applied_bus, osd_en_bus};
+ assign csr_readdata = {16'h4F53, 8'd0, edge_mask_applied_bus, cc_applied_bus,
+                        edge_mask_bus, cc_en_bus, osd_applied_bus, osd_en_bus};
 
  ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) en_cdc (
   .clk(pixel_clk), .async_in(osd_en_bus), .sync_out(osd_en_pix)
  );
  ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) app_cdc (
   .clk(bus_clk), .async_in(osd_en_frame), .sync_out(osd_applied_bus)
+ );
+ ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) cc_en_cdc (
+  .clk(pixel_clk), .async_in(cc_en_bus), .sync_out(cc_en_pix)
+ );
+ ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) cc_app_cdc (
+  .clk(bus_clk), .async_in(cc_en_frame), .sync_out(cc_applied_bus)
+ );
+ for (genvar m = 0; m < 2; m++) begin : mask_cdc
+  ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) m_req_cdc (
+   .clk(pixel_clk), .async_in(edge_mask_bus[m]), .sync_out(edge_mask_pix[m])
+  );
+  ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) m_app_cdc (
+   .clk(bus_clk), .async_in(edge_mask_frame[m]), .sync_out(edge_mask_applied_bus[m])
+  );
+ end
+ ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) zw_cdc (
+  .clk(pixel_clk), .async_in(zoom_wide), .sync_out(zoom_wide_pix)
  );
  ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) ready_cdc (
   .clk(pixel_clk), .async_in(hps_ready_bus), .sync_out(hps_ready_pix)
@@ -100,15 +139,32 @@ module video_text_osd #(
  wire [10:0] px_x = frame_start ? 11'd0 : cur_x;
  wire [10:0] px_y = frame_start ? 11'd0 : cur_y;
  wire osd_en_now    = frame_start ? osd_en_pix : osd_en_frame;
+ wire cc_en_now     = frame_start ? cc_en_pix : cc_en_frame;
+ wire [1:0] mask_now = frame_start ? edge_mask_pix : edge_mask_frame;
+ wire wide_now      = frame_start ? zoom_wide_pix : zoom_wide_frame;
  wire hps_ready_now = ENABLE_IDLE_TEXT ? (frame_start ? hps_ready_pix : hps_ready_frame) : 1'b0;
  wire choose_idle   = ENABLE_IDLE_TEXT ? (frame_start ?
                        (signal_lost ? (idle_r || (lost_count >= LOST_FRAMES - 1)) : 1'b0) : idle_r) : 1'b0;
 
- wire in_box_0 = osd_en_now && de &&
+ // Clean configurable overscan edge masking (applied to active picture before OSD/CC overlay):
+ //   mode 1 (Subtle): 6 px V / 8 px H; mode 2 (Standard): 12 px V / 16 px H; mode 3 (Wide): 18 px V / 24 px H
+ wire [4:0] mask_vy = (mask_now == 2'd1) ? 5'd6  : (mask_now == 2'd2) ? 5'd12 : (mask_now == 2'd3) ? 5'd18 : 5'd0;
+ wire [4:0] mask_hx = (mask_now == 2'd1) ? 5'd8  : (mask_now == 2'd2) ? 5'd16 : (mask_now == 2'd3) ? 5'd24 : 5'd0;
+ wire [10:0] pic_x_lo = wide_now ? 11'd0    : 11'd160;
+ wire [10:0] pic_x_hi = wide_now ? 11'd1280 : 11'd1120;
+ wire edge_masked_0 = (mask_now != 2'd0) && de &&
+                      ((px_y < {6'd0, mask_vy}) || (px_y >= (11'd720 - {6'd0, mask_vy})) ||
+                       (px_x < (pic_x_lo + {6'd0, mask_hx})) || (px_x >= (pic_x_hi - {6'd0, mask_hx})));
+
+ wire in_osd_0 = osd_en_now && de &&
                  (px_x >= 11'(OSD_X0)) && (px_x < 11'(OSD_X0 + OSD_W)) &&
                  (px_y >= 11'(OSD_Y0)) && (px_y < 11'(OSD_Y0 + OSD_H));
- wire [10:0] x_rel_0 = px_x - 11'(OSD_X0);
- wire [10:0] y_rel_0 = px_y - 11'(OSD_Y0);
+ wire in_cc_0  = cc_en_now && !choose_idle && de &&
+                 (px_x >= 11'(CC_X0)) && (px_x < 11'(CC_X0 + CC_W)) &&
+                 (px_y >= 11'(CC_Y0)) && (px_y < 11'(CC_Y0 + CC_H));
+ wire in_box_0 = in_osd_0 || in_cc_0;
+ wire [10:0] x_rel_0 = in_cc_0 ? (px_x - 11'(CC_X0)) : (px_x - 11'(OSD_X0));
+ wire [10:0] y_rel_0 = in_cc_0 ? (px_y - 11'(CC_Y0)) : (px_y - 11'(OSD_Y0));
 
  wire in_idle_title_0 = choose_idle && de &&
                         (px_x >= 11'(IDLE_X0)) && (px_x < 11'(IDLE_X0 + IDLE_W)) &&
@@ -124,10 +180,12 @@ module video_text_osd #(
  wire [10:0] idle_sub_x_rel_0 = px_x - 11'(IDLE_SUB_X0);
  wire [10:0] idle_sub_y_rel_0 = px_y - 11'(IDLE_SUB_Y0);
 
- wire [7:0] char_rd_addr = in_idle_sub_0 ? {2'd3, idle_sub_x_rel_0[9:4]} : {y_rel_0[6:5], x_rel_0[9:4]};
+ wire [8:0] char_rd_addr = in_idle_sub_0 ? {3'd3, idle_sub_x_rel_0[9:4]} :
+                           in_cc_0       ? {1'b1, y_rel_0[6:5], 1'b0, x_rel_0[8:4]} :
+                                           {1'b0, y_rel_0[6:5], x_rel_0[9:4]};
 
  // -------------------------------------------------------------------------
- // 3. M20K #1: Dual-clock 256x10 character cell RAM (bus_clk -> pixel_clk)
+ // 3. M20K #1: Dual-clock 512x10 character cell RAM (bus_clk -> pixel_clk, still 1 M20K!)
  //    Word format: [9]=bg_en, [8:7]=fg_color, [6:0]=ascii
  // -------------------------------------------------------------------------
  wire [9:0] char_q_1;
@@ -135,8 +193,8 @@ module video_text_osd #(
   .operation_mode("DUAL_PORT"),
   .ram_block_type("M20K"),
   .intended_device_family("Agilex 5"),
-  .width_a(10), .widthad_a(8), .numwords_a(256),
-  .width_b(10), .widthad_b(8), .numwords_b(256),
+  .width_a(10), .widthad_a(9), .numwords_a(512),
+  .width_b(10), .widthad_b(9), .numwords_b(512),
   .width_byteena_a(1), .width_byteena_b(1),
   .address_reg_b("CLOCK1"),
   .outdata_reg_b("UNREGISTERED"),
@@ -146,7 +204,7 @@ module video_text_osd #(
   .clock0(bus_clk), .clock1(pixel_clk),
   .clocken0(1'b1), .clocken1(1'b1), .clocken2(1'b1), .clocken3(1'b1),
   .aclr0(1'b0), .aclr1(1'b0),
-  .address_a(csr_writedata[17:10]), .address_b(char_rd_addr),
+  .address_a(csr_writedata[18:10]), .address_b(char_rd_addr),
   .addressstall_a(1'b0), .addressstall_b(1'b0),
   .data_a(csr_writedata[9:0]), .data_b(10'd0),
   .wren_a(cell_write && !bus_reset), .wren_b(1'b0),
@@ -246,6 +304,9 @@ module video_text_osd #(
   if (pixel_reset) begin
    cur_x <= 11'd0; cur_y <= 11'd0; prev_de <= 1'b0;
    osd_en_frame <= 1'b0;
+   cc_en_frame <= 1'b0;
+   edge_mask_frame <= 2'd0;
+   zoom_wide_frame <= 1'b0;
    hps_ready_frame <= 1'b0;
    idle_r <= ENABLE_IDLE_TEXT;
    lost_count <= '0;
@@ -263,7 +324,10 @@ module video_text_osd #(
    idle_active <= ENABLE_IDLE_TEXT;
   end else begin
    if (frame_start) begin
-    osd_en_frame <= osd_en_pix;
+    osd_en_frame    <= osd_en_pix;
+    cc_en_frame     <= cc_en_pix;
+    edge_mask_frame <= edge_mask_pix;
+    zoom_wide_frame <= zoom_wide_pix;
     if (ENABLE_IDLE_TEXT) begin
      hps_ready_frame <= hps_ready_pix;
      idle_r <= choose_idle;
@@ -286,8 +350,8 @@ module video_text_osd #(
     prev_de <= 1'b0;
    end
 
-   // Stage 0 -> Stage 1
-   rgb_1           <= rgb;
+   // Stage 0 -> Stage 1 (overscan edge masking applied cleanly before OSD/CC overlay)
+   rgb_1           <= edge_masked_0 ? shadow_rgb : rgb;
    flags_1         <= {frame_start, vsync_n, hsync_n, de};
    in_box_1        <= in_box_0;
    idle_1          <= choose_idle;

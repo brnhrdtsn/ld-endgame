@@ -17,7 +17,10 @@ module comb3d_board_frontend(
  output wire [31:0] dropped_intervals,dropped_lines,
  output wire repair_vertical,output wire [141:0] audio_sync_bus,
  output wire [165:0] vbi_bus,
- output wire [17:0] agc_gain_bus
+ output wire [17:0] agc_gain_bus,
+ input  wire        cc_pop = 1'b0,
+ output wire [23:0] cc_word,
+ output wire [23:0] wss_word
 );
  wire color_line_gap; wire tv,tg,tc,mv,mg,mk,mp,dp,dr,dm,di;
  wire signed [23:0] ts;wire [63:0] ti,tl,ml,mf;wire [7:0] tp;wire [9:0] tx;wire [8:0] ms;
@@ -153,6 +156,12 @@ module comb3d_board_frontend(
  );
  assign vbi_bus = {vbi_field_seq, vbi_valid_mask,
                    vbi_f1_18, vbi_f1_17, vbi_f1_16, vbi_f0_18, vbi_f0_17, vbi_f0_16};
+ vbi_cc_wss_decoder vbi_cc_wss(
+  .clk, .reset,
+  .in_valid(out_valid), .in_ready(out_ready), .in_good(out_good), .in_known(out_known),
+  .in_parity(out_parity), .in_slot(out_slot), .in_pixel(out_pixel), .in_sample(out_sample),
+  .cc_pop, .cc_word, .wss_word
+ );
  assign drain_idle=dp&&di&&!fv;
  assign protocol_error=1'b0;
 endmodule

@@ -62,6 +62,9 @@ module ntsc_rf_hdmi_av #(
 ,
  output wire [141:0] audio_sync_bus,
  output wire [165:0] vbi_bus,
+ input  wire        cc_pop = 1'b0,
+ output wire [23:0] cc_word,
+ output wire [23:0] wss_word,
  input wire rf_eof,output wire audio_pixel_clk,audio_video_done,audio_display_idle,audio_display_start,
  input wire deint_clear = 1'b0,
  output wire [23:0] deint_status,
@@ -119,13 +122,15 @@ module ntsc_rf_hdmi_av #(
  assign HDMI_TX_CLK=~pixel_clk;
  wire [23:0] display_rgb;
  wire display_idle,display_de,display_hs,display_vs,display_start;
+ logic zoom_wide_r;
+ always_ff @(posedge clk) zoom_wide_r <= (zoom_applied[8:7] != 2'd0);
  generate if(ENABLE_OSD) begin: osd_overlay
   video_text_osd #(.LIMITED_RANGE(1'b1),.ENABLE_IDLE_TEXT(IDLE_LOGO)) osd(
    .bus_clk(audio_bus_clk),.bus_reset(osd_bus_reset),
    .csr_read(osd_csr_read),.csr_write(osd_csr_write),
    .csr_writedata(osd_csr_writedata),.csr_byteenable(osd_csr_byteenable),
    .csr_readdata(osd_csr_readdata),
-   .pixel_clk,.pixel_reset,.signal_lost,
+   .pixel_clk,.pixel_reset,.signal_lost,.zoom_wide(zoom_wide_r),
    .rgb(out_rgb),.de(out_de),.hsync_n(out_hsync_n),.vsync_n(out_vsync_n),.frame_start(out_frame_start),
    .out_rgb(display_rgb),.out_de(display_de),.out_hsync_n(display_hs),
    .out_vsync_n(display_vs),.out_frame_start(display_start),.idle_active(display_idle));

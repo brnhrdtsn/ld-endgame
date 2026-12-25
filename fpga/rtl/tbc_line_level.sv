@@ -29,7 +29,7 @@ module tbc_line_level (
     logic signed [24:0] norm_acc = 25'sd0;
     logic [2:0] norm_cnt = 3'd0;
     wire signed [10:0] sync_mean = norm_acc[22:12] + $signed({10'd0, norm_acc[11]});
-    (* ramstyle = "MLAB" *) logic [22:0] levels[0:5] = '{default: '0};
+    (* ramstyle = "M20K, no_rw_check" *) logic [22:0] levels[0:5] = '{default: '0};
     always_ff @(posedge clk) begin
         if (reset) begin
             norm_cnt <= 3'd0;

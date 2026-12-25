@@ -34,9 +34,10 @@ module burst32_phase (
     wire [18:0] c_seg_s1 = {1'b0, c_max_r} - {5'd0, c_max_r[17:4]} + {3'd0, c_min_r[17:2]} + {4'd0, c_min_r[17:3]};
     wire [18:0] c_seg_s2 = {1'b0, c_max_r} - {4'd0, c_max_r[17:3]} - {6'd0, c_max_r[17:5]} + {2'd0, c_min_r[17:1]} + {5'd0, c_min_r[17:4]};
     wire [16:0] c_amp_q  = (c_amp_prod_r + 31'd8192) >> 14;
-    logic signed [29:0] x, y;
+    logic signed [29:0] x, y, sx, sy;
     logic signed [15:0] phase;
-    logic [3:0] iteration;
+    logic [3:0] iteration, sh_rem;
+    logic rot_shift;
     function automatic logic signed [15:0] angle(input logic [3:0] k);
         case(k)
             0:angle=8192; 1:angle=4836; 2:angle=2555; 3:angle=1297;
@@ -171,22 +172,43 @@ module burst32_phase (
                         c_max_r <= (ci_a >= cq_a) ? ci_a[27:10] : cq_a[27:10];
                         c_min_r <= (ci_a >= cq_a) ? cq_a[27:10] : ci_a[27:10];
                         iteration <= 0;
+                        sh_rem <= 4'd0;
+                        rot_shift <= 1'b0;
+                        sx <= sum_i < 0 ? -30'($signed(sum_i)) : 30'($signed(sum_i));
+                        sy <= sum_i < 0 ? -30'($signed(sum_q)) : 30'($signed(sum_q));
                         state <= ROTATE;
                     end
                     ROTATE: begin
-                        x <= y >= 0 ? x + (y >>> iteration) : x - (y >>> iteration);
-                        y <= y >= 0 ? y - (x >>> iteration) : y + (x >>> iteration);
-                        phase <= y >= 0 ? phase + angle(iteration) : phase - angle(iteration);
-                        case (iteration)
-                            4'd0: c_hyp_r <= c_seg_s0;
-                            4'd1: if (c_seg_s1 > c_hyp_r) c_hyp_r <= c_seg_s1;
-                            4'd2: if (c_seg_s2 > c_hyp_r) c_hyp_r <= c_seg_s2;
-                            4'd3: c_amp_prod_r <= 31'(c_hyp_r) * 31'd2704;
-                            4'd4: core_amp8 <= (|c_amp_q[16:8]) ? 8'd255 : c_amp_q[7:0];
-                            default: ;
-                        endcase
-                        iteration <= iteration + 1'b1;
-                        if (iteration == 15) state <= MEASURED;
+                        if (rot_shift) begin
+                            sx <= sx >>> 1;
+                            sy <= sy >>> 1;
+                            if (sh_rem == 4'd1) rot_shift <= 1'b0;
+                            sh_rem <= sh_rem - 4'd1;
+                        end else begin
+                            logic signed [29:0] nx, ny;
+                            nx = y >= 0 ? (x + sy) : (x - sy);
+                            ny = y >= 0 ? (y - sx) : (y + sx);
+                            x <= nx;
+                            y <= ny;
+                            phase <= y >= 0 ? phase + angle(iteration) : phase - angle(iteration);
+                            case (iteration)
+                                4'd0: c_hyp_r <= c_seg_s0;
+                                4'd1: if (c_seg_s1 > c_hyp_r) c_hyp_r <= c_seg_s1;
+                                4'd2: if (c_seg_s2 > c_hyp_r) c_hyp_r <= c_seg_s2;
+                                4'd3: c_amp_prod_r <= 31'(c_hyp_r) * 31'd2704;
+                                4'd4: core_amp8 <= (|c_amp_q[16:8]) ? 8'd255 : c_amp_q[7:0];
+                                default: ;
+                            endcase
+                            if (iteration == 4'd15) begin
+                                state <= MEASURED;
+                            end else begin
+                                iteration <= iteration + 4'd1;
+                                sx <= nx;
+                                sy <= ny;
+                                sh_rem <= iteration + 4'd1;
+                                rot_shift <= 1'b1;
+                            end
+                        end
                     end
                     default: ;
                 endcase
