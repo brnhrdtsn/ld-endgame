@@ -17,19 +17,19 @@ module tb_vbi_cc_wss_and_mask;
  // -------------------------------------------------------------------------
  // DUT 1: vbi_cc_wss_decoder + vbi_philips_csr
  // -------------------------------------------------------------------------
- logic in_valid = 1'b0, in_ready = 1'b1, in_good = 1'b1, in_known = 1'b1, in_parity = 1'b0;
+ logic in_valid = 1'b0, in_ready = 1'b1, in_good = 1'b1, in_known = 1'b1, in_parity = 1'b0, in_repaired = 1'b0;
  logic [8:0] in_slot = 9'd0;
  logic [9:0] in_pixel = 10'd0;
  logic signed [23:0] in_sample = 24'sd0;
 
- wire [23:0] cc_word, wss_word;
+ wire [23:0] cc_word, wss_word, ped_word, do_word;
  wire        cc_pop;
 
  vbi_cc_wss_decoder u_cc_wss (
   .clk(core_clk), .reset(core_reset),
   .in_valid, .in_ready, .in_good, .in_known, .in_parity,
-  .in_slot, .in_pixel, .in_sample,
-  .cc_pop, .cc_word, .wss_word
+  .in_slot, .in_pixel, .in_sample, .in_repaired,
+  .cc_pop, .cc_word, .wss_word, .ped_word, .do_word
  );
 
  logic csr_read = 1'b0, csr_write = 1'b0;
@@ -44,7 +44,7 @@ module tb_vbi_cc_wss_and_mask;
   .f0_l16(24'd0), .f0_l17(24'd0), .f0_l18(24'd0),
   .f1_l16(24'd0), .f1_l17(24'd0), .f1_l18(24'd0),
   .valid_mask(6'd0), .field_seq(16'd0),
-  .cc_word, .cc_pop, .wss_word
+  .cc_word, .cc_pop, .wss_word, .ped_word, .do_word
  );
 
  // -------------------------------------------------------------------------
@@ -413,6 +413,74 @@ module tb_vbi_cc_wss_and_mask;
   if (masked_hits != 0) begin
    $display("ERR T3c: Mask=0 unexpectedly masked %0d pixels", masked_hits);
    errors++;
+  end
+
+  // =========================================================================
+  // TEST 4: Black-Floor Pedestal (sel=19: 7.5 IRE vs 0 IRE) + RF Dropout Counter (sel=20)
+  // =========================================================================
+  begin : test_ped_and_do
+   // 4a) US NTSC 7.5 IRE field with 40 IRE chroma carrier (cancels over 16 px!) + 8 dropout runs across 8 lines
+   for (int sl = 28; sl <= 35; sl++) begin
+    for (int x = 0; x < 910; x++) begin
+     real ire;
+     bit rep;
+     rep = 1'b0;
+     // 7.5 IRE black with +/-15 IRE 4*fsc subcarrier (exact zero-mean over every 4 pixels)
+     ire = 7.5 + ((x & 3) == 0 ? 15.0 : (x & 3) == 2 ? -15.0 : 0.0);
+     if (sl >= 28 && sl <= 31 && x >= 200 && x < 210) rep = 1'b1; // 4 runs across 4 lines
+     if (sl >= 32 && sl <= 35 && x >= 400 && x < 405) rep = 1'b1; // +4 runs across 4 lines -> 8 runs, 8 lines
+     in_valid    <= 1'b1;
+     in_good     <= 1'b1;
+     in_known    <= 1'b1;
+     in_parity   <= 1'b0;
+     in_repaired <= rep;
+     in_slot     <= sl[8:0];
+     in_pixel    <= x[9:0];
+     in_sample   <= 24'(int'(ire * 4096.0));
+     @(posedge core_clk);
+    end
+   end
+   // Trigger field latch at slot 253 pixel 0
+   in_valid <= 1'b1; in_repaired <= 1'b0; in_slot <= 9'd253; in_pixel <= 10'd0; in_sample <= 24'sd0;
+   @(posedge core_clk);
+   in_valid <= 1'b0;
+   @(posedge core_clk);
+
+   vbi_csr_read(1'b0, 5'd19, rd);
+   if (rd[23:20] !== 4'hB || rd[19] !== 1'b1 || $signed(rd[18:11]) < 8'sd28 || $signed(rd[18:11]) > 8'sd32 ||
+       rd[10:6] !== 5'd0 || rd[5:1] < 5'd20) begin
+    $display("ERR T4a: US 7.5 IRE pedestal mismatch got=%06x (min=%0d b0=%0d b75=%0d)",
+             rd, $signed(rd[18:11]), rd[10:6], rd[5:1]);
+    errors++;
+   end
+   vbi_csr_read(1'b0, 5'd20, rd);
+   if (rd[23:20] !== 4'hF || rd[19:16] !== 4'd2 || rd[15:0] !== 16'd8) begin
+    $display("ERR T4a: RF dropout counter mismatch got=%06x (sev=%0d runs=%0d)", rd, rd[19:16], rd[15:0]);
+    errors++;
+   end
+
+   // 4b) Japan NTSC-J 0.0 IRE field -> min~0, bin0 > 20, bin75 == 0
+   for (int sl = 28; sl <= 35; sl++) begin
+    for (int x = 0; x < 910; x++) begin
+     real ire;
+     ire = 0.0 + ((x & 3) == 0 ? 12.0 : (x & 3) == 2 ? -12.0 : 0.0);
+     in_valid <= 1'b1; in_good <= 1'b1; in_known <= 1'b1; in_repaired <= 1'b0;
+     in_slot <= sl[8:0]; in_pixel <= x[9:0]; in_sample <= 24'(int'(ire * 4096.0));
+     @(posedge core_clk);
+    end
+   end
+   in_valid <= 1'b1; in_slot <= 9'd253; in_pixel <= 10'd0; in_sample <= 24'sd0;
+   @(posedge core_clk);
+   in_valid <= 1'b0;
+   @(posedge core_clk);
+
+   vbi_csr_read(1'b0, 5'd19, rd);
+   if (rd[23:20] !== 4'hB || rd[19] !== 1'b1 || $signed(rd[18:11]) < -8'sd2 || $signed(rd[18:11]) > 8'sd2 ||
+       rd[10:6] < 5'd20 || rd[5:1] !== 5'd0) begin
+    $display("ERR T4b: NTSC-J 0 IRE pedestal mismatch got=%06x (min=%0d b0=%0d b75=%0d)",
+             rd, $signed(rd[18:11]), rd[10:6], rd[5:1]);
+    errors++;
+   end
   end
 
   if (errors == 0) begin

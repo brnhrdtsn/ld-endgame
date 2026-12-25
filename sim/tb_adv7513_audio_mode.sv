@@ -14,6 +14,8 @@ module tb_adv7513_audio_mode;
  wire [31:0] csr_rdata;
  wire [1:0] mode_ctrl, mode_applied;
  wire mode_busy;
+ reg wide_req = 0;
+ wire wide_app;
 
  audio_mode_csr csr(
   .bus_clk, .bus_reset, .ctrl_clk, .ctrl_reset,
@@ -45,7 +47,8 @@ module tb_adv7513_audio_mode;
   .clk(ctrl_clk), .reset(ctrl_reset), .irq_n,
   .start, .read_cmd, .address, .reg_address, .write_data,
   .done, .bus_error, .read_data, .ready, .fault, .fault_code,
-  .audio_mode(mode_ctrl), .audio_mode_applied(mode_applied), .audio_mode_busy(mode_busy)
+  .audio_mode(mode_ctrl), .audio_mode_applied(mode_applied), .audio_mode_busy(mode_busy),
+  .video_aspect_wide(wide_req), .video_aspect_applied(wide_app)
  );
 
  adv7513_model sink(.scl, .sda, .irq_n);
@@ -120,8 +123,8 @@ module tb_adv7513_audio_mode;
    $fatal(1, "Unexpected initial audio_mode_csr: %h", csr_rdata);
   if (sink.registers[8'h03] !== 8'h80 || sink.registers[8'h12] !== 8'h00 ||
       sink.registers[8'h15] !== 8'h00 || sink.registers[8'h73] !== 8'h01 ||
-      sink.registers[8'h44] !== 8'h79)
-   $fatal(1, "Initial 44.1 kHz LPCM register mismatch");
+      sink.registers[8'h44] !== 8'h79 || sink.registers[8'h56] !== 8'h69)
+   $fatal(1, "Initial 44.1 kHz LPCM / 4:3 AVI register mismatch (56=%h)", sink.registers[8'h56]);
 
   // Bad signature write must be ignored
   write_csr(32'hDEAD0003);
@@ -160,8 +163,38 @@ module tb_adv7513_audio_mode;
       sink.registers[8'h44] !== 8'h79)
    $fatal(1, "Mode 0 (44.1k LPCM) return register mismatch");
 
-  if (fault) $fatal(1, "Unexpected fault during audio mode switches");
-  $display("PASS: ADV7513 runtime audio_mode_csr (44.1k LPCM <-> 48k IEC 61937 AC-3 <-> 44.1k Non-PCM) with zero video interruption");
+  // Live AVI InfoFrame aspect switch (4:3 0x69 -> 16:9 0x6A -> 4:3 0x69) without blanking or audio mute
+  saw_mute_on_switch = 0;
+  wide_req = 1;
+  begin : wait_avi_wide
+   integer g;
+   g = 0;
+   while (!wide_app) begin
+    @(posedge ctrl_clk);
+    if (!ready) $fatal(1, "Video ready dropped during AVI InfoFrame aspect switch!");
+    g = g + 1;
+    if (g > 200000) $fatal(1, "Timeout waiting for AVI aspect wide=1");
+   end
+  end
+  if (saw_mute_on_switch || sink.registers[8'h56] !== 8'h6A || sink.registers[8'h44] !== 8'h79)
+   $fatal(1, "AVI wide=1 mismatch: 56=%h 44=%h mute=%b", sink.registers[8'h56], sink.registers[8'h44], saw_mute_on_switch);
+
+  wide_req = 0;
+  begin : wait_avi_43
+   integer g;
+   g = 0;
+   while (wide_app) begin
+    @(posedge ctrl_clk);
+    if (!ready) $fatal(1, "Video ready dropped during AVI InfoFrame return to 4:3!");
+    g = g + 1;
+    if (g > 200000) $fatal(1, "Timeout waiting for AVI aspect wide=0");
+   end
+  end
+  if (sink.registers[8'h56] !== 8'h69 || sink.registers[8'h44] !== 8'h79)
+   $fatal(1, "AVI wide=0 return mismatch: 56=%h 44=%h", sink.registers[8'h56], sink.registers[8'h44]);
+
+  if (fault) $fatal(1, "Unexpected fault during audio/AVI switches");
+  $display("PASS: ADV7513 runtime audio_mode_csr (44.1k LPCM <-> 48k IEC 61937 AC-3 <-> 44.1k Non-PCM) + live AVI aspect (0x69 <-> 0x6A) with zero video interruption");
   $finish;
  end
  initial begin #150000000; $fatal(1, "global timeout"); end

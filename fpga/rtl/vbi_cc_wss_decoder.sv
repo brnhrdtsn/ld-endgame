@@ -15,9 +15,12 @@ module vbi_cc_wss_decoder (
  input  logic [8:0]         in_slot,
  input  logic [9:0]         in_pixel,
  input  logic signed [23:0] in_sample,
+ input  logic               in_repaired = 1'b0,
  input  logic               cc_pop,
  output wire  [23:0]        cc_word,
- output wire  [23:0]        wss_word
+ output wire  [23:0]        wss_word,
+ output wire  [23:0]        ped_word,
+ output wire  [23:0]        do_word
 );
  wire accepted = in_valid && in_ready;
  // Q2 IRE (1 IRE = 4 counts, range -128..+127.75 IRE): compact 10-bit signed arithmetic (0 DSPs)
@@ -75,6 +78,22 @@ module vbi_cc_wss_decoder (
  logic               c_push_req;
  logic [16:0]        c_push_data;
 
+ // Active-picture 16-pixel chroma-cancelled black-floor pedestal estimator (for Auto 0 IRE vs 7.5 IRE)
+ // and live RF dropout event counter (sel=19 ped_word, sel=20 do_word).
+ logic [3:0]         blk_cnt;
+ logic               blk_ok;
+ logic signed [13:0] blk_sum;
+ logic signed [7:0]  ped_min1, ped_min2, ped_min_r;
+ logic [7:0]         bin0_acc, bin75_acc;
+ logic [4:0]         bin0_r, bin75_r;
+ logic               ped_valid_r;
+ logic [5:0]         ped_age_r;
+
+ logic               prev_rep, line_had_do;
+ logic [5:0]         do_lines_acc;
+ logic [3:0]         do_sev_r;
+ logic [15:0]        do_runs_r;
+
  wire is_wss_line = in_known && (in_slot == 9'd19);
  wire is_cc_line  = in_known && (in_slot == 9'd20);
 
@@ -118,6 +137,12 @@ module vbi_cc_wss_decoder (
    w_valid_r <= 1'b0; w_data_r <= 14'd0; w_seq_r <= 5'd0; w_age_r <= 6'd0;
    c_cri_edges <= 4'd0; c_gap_run <= 6'd0; c_phase_q4 <= 12'd0;
    c_parity_r <= 1'b0; c_pres_age <= 6'd0; c_push_data <= 17'd0;
+   blk_cnt <= 4'd0; blk_ok <= 1'b0; blk_sum <= 14'sd0;
+   ped_min1 <= 8'sd127; ped_min2 <= 8'sd127; ped_min_r <= 8'sd127;
+   bin0_acc <= 8'd0; bin75_acc <= 8'd0; bin0_r <= 5'd0; bin75_r <= 5'd0;
+   ped_valid_r <= 1'b0; ped_age_r <= 6'd0;
+   prev_rep <= 1'b0; line_had_do <= 1'b0; do_lines_acc <= 6'd0;
+   do_sev_r <= 4'd0; do_runs_r <= 16'd0;
    f_wr <= 4'd0; f_rd <= 4'd0; f_cnt <= 5'd0; f_head <= 17'd0;
    f_byp_v <= 1'b0; f_byp_d <= 17'd0;
   end else begin
@@ -156,6 +181,80 @@ module vbi_cc_wss_decoder (
       end
      end
      if (c_pres_age != 6'd0) c_pres_age <= c_pres_age - 6'd1;
+     if (ped_age_r != 6'd0) begin
+      ped_age_r <= ped_age_r - 6'd1;
+      if (ped_age_r == 6'd1) begin
+       ped_valid_r <= 1'b0;
+       ped_min_r   <= 8'sd127;
+       bin0_r      <= 5'd0;
+       bin75_r     <= 5'd0;
+       do_sev_r    <= 4'd0;
+      end
+     end
+    end
+
+    // Active-picture RF dropout event counter & 16-pixel chroma-cancelled black-floor estimator
+    if (in_pixel == 10'd0) begin
+     prev_rep    <= 1'b0;
+     line_had_do <= 1'b0;
+     blk_cnt     <= 4'd0;
+     blk_ok      <= 1'b1;
+     blk_sum     <= 14'sd0;
+     if (in_known && in_slot == 9'd253) begin
+      ped_valid_r  <= 1'b1;
+      ped_age_r    <= 6'd32;
+      ped_min_r    <= ped_min2;
+      bin0_r       <= bin0_acc[7:3];
+      bin75_r      <= bin75_acc[7:3];
+      do_sev_r     <= do_lines_acc[5:2];
+      ped_min1     <= 8'sd127;
+      ped_min2     <= 8'sd127;
+      bin0_acc     <= 8'd0;
+      bin75_acc    <= 8'd0;
+      do_lines_acc <= 6'd0;
+     end
+    end else if (in_known && in_slot >= 9'd21 && in_slot <= 9'd260 && in_pixel >= 10'd134 && in_pixel < 10'd894) begin
+     prev_rep <= in_repaired;
+     if (in_repaired && !prev_rep) do_runs_r <= do_runs_r + 16'd1;
+     if (in_repaired && !line_had_do) begin
+      line_had_do <= 1'b1;
+      if (do_lines_acc != 6'd63) do_lines_acc <= do_lines_acc + 6'd1;
+     end
+     // 16-pixel chroma-cancelled blocks across interior picture (lines 28..252, pixels 180..835)
+     if (in_slot >= 9'd28 && in_slot <= 9'd252 && in_pixel >= 10'd180 && in_pixel <= 10'd835) begin
+      logic signed [13:0] next_sum;
+      logic               next_ok;
+      next_sum = (blk_cnt == 4'd0) ? 14'(smp_q2) : (blk_sum + 14'(smp_q2));
+      next_ok  = (blk_cnt == 4'd0) ? (in_good && !in_repaired) : (blk_ok && in_good && !in_repaired);
+      if (blk_cnt == 4'd15) begin
+       blk_cnt <= 4'd0;
+       blk_sum <= 14'sd0;
+       blk_ok  <= 1'b1;
+       if (next_ok) begin
+        logic signed [9:0] avg16_q2;
+        logic signed [7:0] avg16_clamped;
+        avg16_q2 = next_sum[13:4];
+        if (avg16_q2 >= -10'sd16) begin
+         avg16_clamped = (avg16_q2 > 10'sd127) ? 8'sd127 : avg16_q2[7:0];
+         if (avg16_clamped < ped_min1) begin
+          ped_min2 <= ped_min1;
+          ped_min1 <= avg16_clamped;
+         end else if (avg16_clamped < ped_min2) begin
+          ped_min2 <= avg16_clamped;
+         end
+        end
+        if (avg16_q2 >= -10'sd8 && avg16_q2 <= 10'sd15) begin
+         if (bin0_acc != 8'd255) bin0_acc <= bin0_acc + 8'd1;
+        end else if (avg16_q2 >= 10'sd18 && avg16_q2 <= 10'sd42) begin
+         if (bin75_acc != 8'd255) bin75_acc <= bin75_acc + 8'd1;
+        end
+       end
+      end else begin
+       blk_cnt <= blk_cnt + 4'd1;
+       blk_sum <= next_sum;
+       blk_ok  <= next_ok;
+      end
+     end
     end
 
     if (in_pixel == 10'd0) begin
@@ -327,4 +426,8 @@ module vbi_cc_wss_decoder (
                     (f_cnt != 5'd0) ? f_head : 17'd0};
  // sel=18 (0x5): {4'h5, wss_valid, wss_seq[4:0], wss_data[13:0]}
  assign wss_word = {4'h5, w_valid_r, w_seq_r, w_data_r};
+ // sel=19 (0xB): {4'hB, ped_valid, ped_min_q2[7:0], bin0_cnt[4:0], bin75_cnt[4:0], 1'b0(avi_wide filled in top)}
+ assign ped_word = {4'hB, ped_valid_r, ped_min_r, bin0_r, bin75_r, 1'b0};
+ // sel=20 (0xF): {4'hF, do_field_sev[3:0], do_runs[15:0]}
+ assign do_word  = {4'hF, do_sev_r, do_runs_r};
 endmodule

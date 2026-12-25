@@ -65,6 +65,8 @@ module ntsc_rf_hdmi_av #(
  input  wire        cc_pop = 1'b0,
  output wire [23:0] cc_word,
  output wire [23:0] wss_word,
+ output wire [23:0] ped_word,
+ output wire [23:0] do_word,
  input wire rf_eof,output wire audio_pixel_clk,audio_video_done,audio_display_idle,audio_display_start,
  input wire deint_clear = 1'b0,
  output wire [23:0] deint_status,
@@ -111,19 +113,27 @@ module ntsc_rf_hdmi_av #(
  i2c_register_master #(.QUARTER(I2C_QUARTER),.TIMEOUT_CYCLES(I2C_TIMEOUT),.BUS_CLEAR(I2C_BUS_CLEAR)) bus(
   .clk(CLOCK2_50),.reset(control_reset),.start,.read_cmd,.address,.reg_address,.write_data,
   .scl_in(HDMI_I2C_SCL),.sda_in(HDMI_I2C_SDA),.scl_low,.sda_low,.busy(bus_busy),.bus_levels,.recovery_attempted(clear_attempted),.recovery_failed(clear_failed),.done,.error(bus_error),.read_data);
+ wire zoom_wide_ctrl, avi_wide_applied, avi_wide_core;
+ wire [23:0] ped_word_pipe;
+ logic zoom_wide_r;
+ always_ff @(posedge clk) zoom_wide_r <= (zoom_applied[8:7] != 2'd0);
+ ipm_cdc_1clk_sync #(.NUM_STAGES(3),.INITIAL_VALUE(0)) avi_wide_req_cdc(
+  .clk(CLOCK2_50),.async_in(zoom_wide_r),.sync_out(zoom_wide_ctrl));
+ ipm_cdc_1clk_sync #(.NUM_STAGES(3),.INITIAL_VALUE(0)) avi_wide_app_cdc(
+  .clk(clk),.async_in(avi_wide_applied),.sync_out(avi_wide_core));
+ assign ped_word = {ped_word_pipe[23:1], avi_wide_core};
  adv7513_control #(.POLL_CYCLES(POLL_CYCLES),.RETRY_CYCLES(RETRY_CYCLES),.EDID_POLLS(EDID_POLLS),
   .REQUIRE_MONITOR_SENSE(REQUIRE_MONITOR_SENSE),.AUDIO_ENABLE(1),.AUDIO_RATE_HZ(44100)) control(
   .clk(CLOCK2_50),.reset(control_reset),.irq_n(HDMI_TX_INT),.start(h_start),.read_cmd(h_read),.address(h_address),.reg_address(h_reg),.write_data(h_data),
   .done(h_done),.bus_error(h_error),.read_data(h_result),.ready(status_ready),.fault(status_fault),.fault_code(status_code),
-  .audio_mode(audio_mode_req),.audio_mode_applied,.audio_mode_busy);
+  .audio_mode(audio_mode_req),.audio_mode_applied,.audio_mode_busy,
+  .video_aspect_wide(zoom_wide_ctrl),.video_aspect_applied(avi_wide_applied));
  // Pixel PLL loss is not a safe reason to flush outstanding AXI transactions.
  // Quarantine the memory path via readiness; coordinated cold reset recovers.
- ntsc_rf_memory_av #(.NATIVE_SD(1),.RESTARTABLE(RESTARTABLE),.BOB(BOB),.STALE_FRAMES(STALE_FRAMES),.RF_POWER_MIN(RF_POWER_MIN),.FM_REPAIR(FM_REPAIR),.ENABLE_DNR(ENABLE_DNR)) pipeline(.sync_fast_clk,.drain_idle(),.audio_sync_bus,.vbi_bus,.rf_eof,.audio_video_done,.reset(cold_reset),.ctrl_ready(ctrl_ready&&locked),.*);
+ ntsc_rf_memory_av #(.NATIVE_SD(1),.RESTARTABLE(RESTARTABLE),.BOB(BOB),.STALE_FRAMES(STALE_FRAMES),.RF_POWER_MIN(RF_POWER_MIN),.FM_REPAIR(FM_REPAIR),.ENABLE_DNR(ENABLE_DNR)) pipeline(.sync_fast_clk,.drain_idle(),.audio_sync_bus,.vbi_bus,.ped_word(ped_word_pipe),.rf_eof,.audio_video_done,.reset(cold_reset),.ctrl_ready(ctrl_ready&&locked),.*);
  assign HDMI_TX_CLK=~pixel_clk;
  wire [23:0] display_rgb;
  wire display_idle,display_de,display_hs,display_vs,display_start;
- logic zoom_wide_r;
- always_ff @(posedge clk) zoom_wide_r <= (zoom_applied[8:7] != 2'd0);
  generate if(ENABLE_OSD) begin: osd_overlay
   video_text_osd #(.LIMITED_RANGE(1'b1),.ENABLE_IDLE_TEXT(IDLE_LOGO)) osd(
    .bus_clk(audio_bus_clk),.bus_reset(osd_bus_reset),

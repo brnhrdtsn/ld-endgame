@@ -1148,4 +1148,91 @@ class WebTests(unittest.TestCase):
         for marker in (b"/api/video-cc", b"/api/video-edge-mask", b"/api/video-auto-squeeze"):
             self.assertIn(marker, js)
 
+    def test_video_health_auto_ire0_and_disc_health_reports(self):
+        tmp = Path(self.tmp.name)
+        health_path = tmp / "video_health"
+        dnr_path = tmp / "video_dnr"
+        p2_path = tmp / "video_phase2"
+        vbi_path = tmp / "vbi"
+
+        # US 7.5 IRE initial, AVI 4:3, severity 1, 100 dropout runs
+        health_path.write_text("1 30 0 24 0 1 100\n")
+        dnr_path.write_text("1 2 1 2 3 3 0 0 0 0\n")
+        p2_path.write_text("1 1 1 1 1 4 1 -1 96 1 1 3 64 32\n")
+        vbi_path.write_text("0010 3f 8dc000 f0dd01 80e234 8ae514 802ddd 87ffff\n")
+
+        self.server.video_health_path = health_path
+        self.server.video_dnr_path = dnr_path
+        self.server.video_phase2_path = p2_path
+        self.server.vbi_path = vbi_path
+
+        status = json.loads(self.request("GET", "/api/status")[1])
+        token = status["token"]
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": token}
+        self.assertEqual(status["video_health"]["ped_min_ire"], 7.5)
+        self.assertEqual(status["video_health"]["avi_label"], "4:3 BT.601")
+        self.assertFalse(status["ire0_auto"])
+
+        # CSRF & validation checks
+        self.assertEqual(self.request("POST", "/api/video-ire0-auto", '{"enabled":1}', headers)[0], 400)
+        self.assertEqual(self.request("POST", "/api/video-ire0-auto", '{"enabled":true}',
+                                      headers | {"X-Endgame-Token": "wrong"})[0], 403)
+        self.assertEqual(self.request("POST", "/api/disc-health/reset", '{"extra":1}', headers)[0], 400)
+        self.assertEqual(self.request("POST", "/api/disc-health/reset", '{}',
+                                      headers | {"Origin": "http://other.invalid"})[0], 403)
+
+        orig_write = Path.write_text
+        def fake_dnr_write(p, text, *a, **kw):
+            if p == dnr_path:
+                y, c, dh, mtf, ire0 = text.strip().split()
+                return orig_write(p, f"{y} {c} {y} {c} {dh} {dh} {mtf} {mtf} {ire0} {ire0}\n", *a, **kw)
+            return orig_write(p, text, *a, **kw)
+
+        with patch.object(Path, "write_text", fake_dnr_write):
+            # Enable Auto NTSC-J/US black-level detection
+            code, body = self.request("POST", "/api/video-ire0-auto", '{"enabled":true}', headers)
+            self.assertEqual(code, 200)
+            self.assertTrue(json.loads(body)["ire0_auto"])
+            self.assertTrue(Settings(self.path).ire0_auto)
+
+            # Feed 5 consecutive Japan NTSC-J 0 IRE polls -> auto-switches FPGA ire0 to 1!
+            health_path.write_text("1 1 24 0 1 2 115\n")
+            for i in range(5):
+                self.server.poll_video_health(log_sample=(i in (0, 4)))
+            self.assertEqual(self.server.video_dnr()["ire0_requested"], 1)
+            self.assertEqual(self.server.settings.ire0, 1)
+            self.assertTrue(self.server.settings.ire0_auto)
+
+            # Manual override via /api/video-dnr clears ire0_auto cleanly
+            code, _ = self.request("POST", "/api/video-dnr",
+                                   '{"y_mode":1,"c_mode":2,"dehalo_mode":3,"rf_mtf_mode":0,"ire0_mode":0}', headers)
+            self.assertEqual(code, 200)
+            self.assertFalse(self.server.settings.ire0_auto)
+            self.assertEqual(self.server.settings.ire0, 0)
+
+        # Download JSON & CSV reports and verify contents
+        code, jbody = self.request("GET", "/api/disc-health/report.json")
+        self.assertEqual(code, 200)
+        rep = json.loads(jbody)
+        self.assertEqual(rep["format"], "ld-endgame-disc-health-v1")
+        self.assertGreaterEqual(rep["summary"]["samples"], 2)
+
+        code, cbody = self.request("GET", "/api/disc-health/report.csv")
+        self.assertEqual(code, 200)
+        self.assertIn(b"dropouts_per_sec", cbody)
+        self.assertIn(b"ped_min_ire", cbody)
+
+        # Reset disc health log
+        code, rbody = self.request("POST", "/api/disc-health/reset", "{}", headers)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(rbody)["samples"], 0)
+
+        # UI & JS markers
+        page = self.request("GET", "/")[1]
+        js = self.request("GET", "/app.js")[1]
+        for marker in (b"Auto (Pedestal detect)", b"RF dropouts", b"Black floor", b"/api/disc-health/report.json", b"/api/disc-health/report.csv"):
+            self.assertIn(marker, page)
+        for marker in (b"/api/video-ire0-auto", b"/api/disc-health/reset"):
+            self.assertIn(marker, js)
+
 if __name__ == "__main__": unittest.main()

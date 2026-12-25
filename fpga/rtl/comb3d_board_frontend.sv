@@ -20,7 +20,9 @@ module comb3d_board_frontend(
  output wire [17:0] agc_gain_bus,
  input  wire        cc_pop = 1'b0,
  output wire [23:0] cc_word,
- output wire [23:0] wss_word
+ output wire [23:0] wss_word,
+ output wire [23:0] ped_word,
+ output wire [23:0] do_word
 );
  wire color_line_gap; wire tv,tg,tc,mv,mg,mk,mp,dp,dr,dm,di;
  wire signed [23:0] ts;wire [63:0] ti,tl,ml,mf;wire [7:0] tp;wire [9:0] tx;wire [8:0] ms;
@@ -160,7 +162,8 @@ module comb3d_board_frontend(
   .clk, .reset,
   .in_valid(out_valid), .in_ready(out_ready), .in_good(out_good), .in_known(out_known),
   .in_parity(out_parity), .in_slot(out_slot), .in_pixel(out_pixel), .in_sample(out_sample),
-  .cc_pop, .cc_word, .wss_word
+  .in_repaired(out_repaired),
+  .cc_pop, .cc_word, .wss_word, .ped_word, .do_word
  );
  assign drain_idle=dp&&di&&!fv;
  assign protocol_error=1'b0;

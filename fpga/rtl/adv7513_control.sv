@@ -17,7 +17,10 @@ module adv7513_control #(
  // Runtime audio mode: bit 0 = 48 kHz (vs 44.1 kHz), bit 1 = Non-PCM IEC 61937 (vs LPCM).
  input logic [1:0] audio_mode=(AUDIO_RATE_HZ==48000)?2'b01:2'b00,
  output logic [1:0] audio_mode_applied,
- output logic audio_mode_busy
+ output logic audio_mode_busy,
+ // Runtime HDMI AVI InfoFrame active-format aspect (0 = 4:3 pillarboxed, 1 = 16:9 full-frame).
+ input logic video_aspect_wide=1'b0,
+ output logic video_aspect_applied
 );
  (* altera_attribute="-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *) logic [1:0] irq_sync;
  always_ff @(posedge clk or posedge reset)
@@ -28,7 +31,7 @@ module adv7513_control #(
  ACTIVE,AUDIO_MUTE,AUDIO_MUTE_READ,AUDIO_MUTE_CHECK,FAIL_MUTE,RETRY,WAIT_BUS} state_t;
  state_t state,resume_state;
  logic [1:0] active_mode;
- logic reconfig_audio;
+ logic reconfig_audio,active_wide,reconfig_avi;
  logic [$clog2(RETRY_CYCLES+1)-1:0] timer;
  logic [7:0] edid_index;
  logic [$clog2(EDID_POLLS+1)-1:0] polls;
@@ -64,7 +67,9 @@ module adv7513_control #(
    15: config_word=16'h4401;
    16: config_word=16'h4ac0;
    17: config_word=16'h5510;
-   18: config_word=16'h5628;
+   // AVI PB2: C=01 (ITU-R BT.601 / SMPTE 170M), M=10 (16:9 720p frame),
+   // AFD R=1010 (16:9 center full-frame) or R=1001 (4:3 pillarboxed center).
+   18: config_word=active_wide ? 16'h566a : 16'h5669;
    19: config_word=16'h5704;
    20: config_word=16'h4a80;
    21: config_word=16'h4411;
@@ -101,7 +106,7 @@ module adv7513_control #(
   resume_state<=next_state;state<=WAIT_BUS;
  endtask
  task automatic fail(input logic [3:0] why);
-  ready<=0;fault<=1;fault_code<=why;reconfig_audio<=0;audio_mode_busy<=0;state<=FAIL_MUTE;
+  ready<=0;fault<=1;fault_code<=why;reconfig_audio<=0;reconfig_avi<=0;audio_mode_busy<=0;state<=FAIL_MUTE;
  endtask
  always_ff @(posedge clk or posedge reset) begin
   if(reset) begin
@@ -111,6 +116,7 @@ module adv7513_control #(
    active_mode<=(AUDIO_RATE_HZ==48000)?2'b01:2'b00;
    audio_mode_applied<=(AUDIO_RATE_HZ==48000)?2'b01:2'b00;
    audio_mode_busy<=0;reconfig_audio<=0;
+   active_wide<=1'b0;video_aspect_applied<=1'b0;reconfig_avi<=1'b0;
   end else begin
    start<=0;edid_start<=0;edid_byte_valid<=0;
    // A latched HPD/monitor interrupt revokes video immediately after the
@@ -118,7 +124,7 @@ module adv7513_control #(
    if(ready && !irq_sync[1]) ready<=0;
    case(state)
     WAIT_BUS:if(done) begin
-     if(bus_error!=0) begin ready<=0;fault<=1;fault_code<=bus_error==1?4'd3:4'd4;reconfig_audio<=0;audio_mode_busy<=0;timer<=0;state<=RETRY;end
+     if(bus_error!=0) begin ready<=0;fault<=1;fault_code<=bus_error==1?4'd3:4'd4;reconfig_audio<=0;reconfig_avi<=0;audio_mode_busy<=0;timer<=0;state<=RETRY;end
      else state<=resume_state;
     end
     DELAY:if(timer==POLL_CYCLES-1) begin timer<=0;state<=POLL;end else timer<=timer+1'b1;
@@ -144,13 +150,19 @@ module adv7513_control #(
       else begin edid_index<=edid_index+1'b1;state<=EDID_READ;end
     PARSE_WAIT:if(edid_done) begin
      if(!edid_valid || !edid_supported) fail(1);
-     else begin active_mode<=audio_mode;reconfig_audio<=0;audio_mode_busy<=0;config_index<=0;state<=CFG_WRITE;end
+     else begin active_mode<=audio_mode;active_wide<=video_aspect_wide;reconfig_audio<=0;reconfig_avi<=0;audio_mode_busy<=0;config_index<=0;state<=CFG_WRITE;end
     end
     CFG_WRITE:issue(0,7'h39,config_word[15:8],config_word[7:0],CFG_READ);
     CFG_READ:issue(1,7'h39,config_word[15:8],0,CFG_CHECK);
     CFG_CHECK:if(read_data!=config_word[7:0]) fail(5);
-      else if(config_index==44) begin
+      else if(reconfig_avi && config_index==20) begin
+       reconfig_avi<=0;
+       video_aspect_applied<=active_wide;
+       timer<=0;
+       state<=ready?ACTIVE:HPD;
+      end else if(config_index==44) begin
        audio_mode_applied<=active_mode;
+       video_aspect_applied<=active_wide;
        audio_mode_busy<=0;
        if(reconfig_audio) begin
         reconfig_audio<=0;
@@ -159,6 +171,7 @@ module adv7513_control #(
        end else state<=HPD;
       end else if(config_index==25 && !(AUDIO_ENABLE && edid_audio)) begin
        audio_mode_applied<=active_mode;
+       video_aspect_applied<=active_wide;
        state<=HPD;
       end else begin config_index<=config_index+1'b1;state<=CFG_WRITE;end
     HPD:issue(1,7'h39,8'h42,0,HPD_DONE);
@@ -176,6 +189,8 @@ module adv7513_control #(
     ACTIVE:if(!irq_sync[1]) begin timer<=0;state<=HPD;end
       else if(AUDIO_ENABLE && edid_audio && audio_mode!=audio_mode_applied) begin
        active_mode<=audio_mode;reconfig_audio<=1;audio_mode_busy<=1;state<=AUDIO_MUTE;
+      end else if(video_aspect_wide!=video_aspect_applied) begin
+       active_wide<=video_aspect_wide;reconfig_avi<=1;config_index<=6'd16;state<=CFG_WRITE;
       end else if(timer==POLL_CYCLES-1) begin timer<=0;state<=HPD;end
       else timer<=timer+1'b1;
     // Runtime audio rate/format switch: mute audio packets (keep AVI InfoFrame 0x11)

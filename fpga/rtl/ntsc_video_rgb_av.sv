@@ -27,7 +27,9 @@ module ntsc_video_rgb_av #(parameter bit BURST_RECOVERY=0,parameter bit PHASE_ON
  output wire [17:0] agc_gain_bus,
  input  wire        cc_pop = 1'b0,
  output wire [23:0] cc_word,
- output wire [23:0] wss_word
+ output wire [23:0] wss_word,
+ output wire [23:0] ped_word,
+ output wire [23:0] do_word
 , output wire drain_idle
 , input wire finish,core_cold_reset,source_restart,memory_ready,
 output wire [29:0] comb_awaddr,
@@ -71,7 +73,7 @@ output wire comb_rready
   .out_valid(pv),.out_ready(pr),.out_sample(sample),.out_good(pg),.out_repaired(p_repaired),.out_shallow(p_shallow),.out_known(pk),.out_parity(pp),.out_setup(ps),
   .out_field(pf),.out_line(pl),.out_slot(slot),.out_pixel(pixel),.out_c2(c2),.out_c2_good(c2_good),
   .out_desc_valid(pd),.out_desc_good(ph),.out_desc_phase(phase),.out_finish(pfinish),.drain_idle(front_idle),
-  .protocol_error(front_fault),.line_dropped,.meta_aborted,.dropped_intervals,.dropped_lines(producer_drops),.repair_vertical,.audio_sync_bus,.vbi_bus,.agc_gain_bus,.cc_pop,.cc_word,.wss_word);
+  .protocol_error(front_fault),.line_dropped,.meta_aborted,.dropped_intervals,.dropped_lines(producer_drops),.repair_vertical,.audio_sync_bus,.vbi_bus,.agc_gain_bus,.cc_pop,.cc_word,.wss_word,.ped_word,.do_word);
  wire yv,yr,yg,yp,ys,yd,yh,comb_fault,comb_error,comb_idle;
  wire signed [25:0] yy;wire signed [24:0] yc;
  wire [9:0] yx;wire [8:0] yslot;wire [63:0] yf,yl;wire signed [15:0] yphase;

@@ -21,6 +21,7 @@ import time
 from urllib.parse import urlsplit
 from hps.audio_selection import SOURCES
 from hps.cea608_decoder import CC_MODES, Cea608Decoder, parse_video_cc_sysfs
+from hps.disc_health import AutoIre0Controller, DiscHealthLogger, parse_video_health_sysfs
 from hps.osd_renderer import render_osd_payload
 from hps.rf_eq_solver import RfEqAutoController, parse_video_rf_eq_sysfs, rho_db_to_b5_slope
 from hps.vbi_decoder import parse_vbi_sysfs, parse_wss_sysfs
@@ -114,6 +115,7 @@ class Settings:
         self.cti = 0
         self.rf_mtf = 0
         self.ire0 = 0
+        self.ire0_auto = False
         self.rf_eq = "off"
         self.fm_wb = 0
         self.rfsic = 0
@@ -145,6 +147,7 @@ class Settings:
             self.cti = data.get("cti", 0)
             self.rf_mtf = data.get("rf_mtf", 0)
             self.ire0 = data.get("ire0", 0)
+            self.ire0_auto = data.get("ire0_auto", False)
             self.rf_eq = data.get("rf_eq", "off")
             self.fm_wb = data.get("fm_wb", 0)
             self.rfsic = data.get("rfsic", 0)
@@ -186,6 +189,8 @@ class Settings:
                 raise ValueError("Invalid saved RF MTF mode")
             if type(self.ire0) is not int or self.ire0 not in IRE0_MODES:
                 raise ValueError("Invalid saved black setup mode")
+            if type(self.ire0_auto) is not bool:
+                raise ValueError("Invalid saved auto black setup mode")
             if self.rf_eq not in RF_EQ_MODES:
                 raise ValueError("Invalid saved RF EQ mode")
             if type(self.fm_wb) is not int or self.fm_wb not in FM_WB_MODES:
@@ -204,7 +209,7 @@ class Settings:
             if type(self.edge_mask) is not int or self.edge_mask not in EDGE_MASK_MODES:
                 raise ValueError("Invalid saved overscan edge mask mode")
 
-    def save(self, preference=None, *, resampler=None, analog_resampler=None, ac3_output=None, dts_output=None, analog_cx=None, analog_channel=None, lip_sync_ms=None, zoom_mode=None, zoom_vstart=None, dnr_y=None, dnr_c=None, dehalo=None, cti=None, rf_mtf=None, ire0=None, rf_eq=None, fm_wb=None, rfsic=None, yc_align=None, asym_iq=None, cfl=None, b5_wiener=None, osd=None, cc_mode=None, auto_squeeze=None, edge_mask=None):
+    def save(self, preference=None, *, resampler=None, analog_resampler=None, ac3_output=None, dts_output=None, analog_cx=None, analog_channel=None, lip_sync_ms=None, zoom_mode=None, zoom_vstart=None, dnr_y=None, dnr_c=None, dehalo=None, cti=None, rf_mtf=None, ire0=None, ire0_auto=None, rf_eq=None, fm_wb=None, rfsic=None, yc_align=None, asym_iq=None, cfl=None, b5_wiener=None, osd=None, cc_mode=None, auto_squeeze=None, edge_mask=None):
         if analog_resampler is not None and analog_resampler not in RESAMPLERS:
             raise ValueError("Unknown analog resampler")
         if resampler is not None and resampler not in RESAMPLERS:
@@ -237,6 +242,8 @@ class Settings:
             raise ValueError("Unknown RF MTF mode")
         if ire0 is not None and (type(ire0) is not int or ire0 not in IRE0_MODES):
             raise ValueError("Unknown black setup mode")
+        if ire0_auto is not None and type(ire0_auto) is not bool:
+            raise ValueError("Unknown auto black setup mode")
         if rf_eq is not None and rf_eq not in RF_EQ_MODES:
             raise ValueError("Unknown RF EQ mode")
         if fm_wb is not None and (type(fm_wb) is not int or fm_wb not in FM_WB_MODES):
@@ -270,6 +277,7 @@ class Settings:
             cti = self.cti if cti is None else cti
             rf_mtf = self.rf_mtf if rf_mtf is None else rf_mtf
             ire0 = self.ire0 if ire0 is None else ire0
+            ire0_auto = self.ire0_auto if ire0_auto is None else ire0_auto
             rf_eq = self.rf_eq if rf_eq is None else rf_eq
             fm_wb = self.fm_wb if fm_wb is None else fm_wb
             rfsic = self.rfsic if rfsic is None else rfsic
@@ -291,7 +299,7 @@ class Settings:
                                    analog_channel=analog_channel, lip_sync_ms=lip_sync_ms,
                                    zoom_mode=zoom_mode, zoom_vstart=zoom_vstart,
                                    dnr_y=dnr_y, dnr_c=dnr_c, dehalo=dehalo, cti=cti,
-                                   rf_mtf=rf_mtf, ire0=ire0, rf_eq=rf_eq, fm_wb=fm_wb,
+                                   rf_mtf=rf_mtf, ire0=ire0, ire0_auto=ire0_auto, rf_eq=rf_eq, fm_wb=fm_wb,
                                    rfsic=rfsic, yc_align=yc_align, asym_iq=asym_iq,
                                    cfl=cfl, b5_wiener=b5_wiener, osd=osd,
                                    cc_mode=cc_mode, auto_squeeze=auto_squeeze,
@@ -318,6 +326,7 @@ class Settings:
             self.cti = cti
             self.rf_mtf = rf_mtf
             self.ire0 = ire0
+            self.ire0_auto = ire0_auto
             self.rf_eq = rf_eq
             self.fm_wb = fm_wb
             self.rfsic = rfsic
@@ -347,6 +356,7 @@ class Settings:
                                 analog_channel=self.analog_channel, lip_sync_ms=self.lip_sync_ms,
                                 zoom_mode=self.zoom_mode, zoom_vstart=self.zoom_vstart,
                                 cc_mode=self.cc_mode, auto_squeeze=self.auto_squeeze, edge_mask=self.edge_mask,
+                                ire0_auto=self.ire0_auto,
                                 active_analog_resampler=state.get("analog_resampler") if active and source in ("analog", "ac3") else None,
                                 active_resampler=state.get("resampler") if active and source == "digital" else None,
                                 selected=source if active else None,
@@ -359,7 +369,7 @@ class Settings:
                                 sources={s:dict(available=None, reason=("Selected decoder; track availability not independently qualified" if active and s==source else "Not monitored")) for s in SOURCES})
                 except (OSError, ValueError, KeyError, TypeError):
                     pass
-            return dict(preference=self.preference, resampler=self.resampler, analog_resampler=self.analog_resampler, ac3_output=self.ac3_output, dts_output=self.dts_output, analog_cx=self.analog_cx, analog_channel=self.analog_channel, lip_sync_ms=self.lip_sync_ms, zoom_mode=self.zoom_mode, zoom_vstart=self.zoom_vstart, cc_mode=self.cc_mode, auto_squeeze=self.auto_squeeze, edge_mask=self.edge_mask, active_resampler=None, active_analog_resampler=None, selected=None, switching_available=False,
+            return dict(preference=self.preference, resampler=self.resampler, analog_resampler=self.analog_resampler, ac3_output=self.ac3_output, dts_output=self.dts_output, analog_cx=self.analog_cx, analog_channel=self.analog_channel, lip_sync_ms=self.lip_sync_ms, zoom_mode=self.zoom_mode, zoom_vstart=self.zoom_vstart, cc_mode=self.cc_mode, auto_squeeze=self.auto_squeeze, edge_mask=self.edge_mask, ire0_auto=self.ire0_auto, active_resampler=None, active_analog_resampler=None, selected=None, switching_available=False,
                         state="Hardware control not connected",
                         message="Preference saved for future audio switching. Current playback is unchanged.",
                         sources={s: dict(available=None, reason="Not monitored") for s in SOURCES})
@@ -388,6 +398,9 @@ button,select,input[type=text]{font:inherit;min-height:44px;max-width:100%;paddi
 select,input[type=text]{background:#101a24;color:var(--text);min-width:0}
 button{background:var(--accent);color:#122721;font-weight:650;border-color:transparent;cursor:pointer}
 .btn-compact{min-height:30px;padding:.15rem .65rem;font-size:.875rem;background:#243444;color:var(--text);border-color:#627687}
+.btn-link{display:inline-flex;align-items:center;min-height:30px;padding:.15rem .65rem;font-size:.875rem;font-weight:600;background:#243444;color:var(--accent);border:1px solid #627687;border-radius:6px;text-decoration:none}
+.btn-link:hover{background:#2d4053}
+.health-actions{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem;margin-top:.65rem;padding-top:.65rem;border-top:1px solid var(--line)}
 button:disabled,select:disabled{opacity:.62;cursor:default}
 :focus-visible{outline:3px solid var(--accent);outline-offset:3px}
 .check{display:flex;align-items:center;gap:.6rem;min-height:44px;cursor:pointer}
@@ -448,6 +461,8 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <div class="health-card"><div class="health-lbl">RF dispersion</div><div id="h-rfeq" class="health-val">—</div><div id="h-rfeq-sub" class="health-sub muted">Waiting</div></div>
 <div class="health-card"><div class="health-lbl">Y/C alignment</div><div id="h-yc" class="health-val">—</div><div id="h-yc-sub" class="health-sub muted">Waiting</div></div>
 <div class="health-card"><div class="health-lbl">RF audio cancel</div><div id="h-rfsic" class="health-val">—</div><div id="h-rfsic-sub" class="health-sub muted">Waiting</div></div>
+<div class="health-card" id="h-do-card" hidden><div class="health-lbl">RF dropouts</div><div id="h-do" class="health-val">—</div><div id="h-do-sub" class="health-sub muted">Waiting</div></div>
+<div class="health-card" id="h-ped-card" hidden><div class="health-lbl">Black floor · AVI</div><div id="h-ped" class="health-val">—</div><div id="h-ped-sub" class="health-sub muted">Waiting</div></div>
 </div>
 <div class="spark-wrap"><div class="spark-head"><span class="spark-legend"><span><i class="dot dot-noise"></i>Noise (IRE)</span><span><i class="dot dot-rho"></i>|RF tilt| (dB)</span></span><span id="h-range">60s window</span></div>
 <svg id="health-spark" viewBox="0 0 240 52" preserveAspectRatio="none" role="img" aria-label="60-second signal health history">
@@ -459,7 +474,13 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <polyline id="spark-noise" points="" fill="none" stroke="#98e2d2" stroke-width="1.8"/>
 <circle id="spark-rho-dot" cx="-10" cy="-10" r="2.2" fill="#f2b866"/>
 <circle id="spark-noise-dot" cx="-10" cy="-10" r="2.5" fill="#98e2d2"/>
-</svg></div></section>
+</svg></div>
+<div class="health-actions" id="health-report-bar" hidden>
+<a id="dl-health-json" class="btn-link" href="/api/disc-health/report.json" download="ld-endgame-disc-health.json">JSON report</a>
+<a id="dl-health-csv" class="btn-link" href="/api/disc-health/report.csv" download="ld-endgame-disc-health.csv">CSV log</a>
+<button type="button" id="reset-health" class="btn-compact" disabled>Reset log</button>
+<span id="health-log-meta" class="hint" style="margin:0"></span>
+</div></section>
 <section id="audio-health-section" hidden><h2>Audio health &amp; levels</h2>
 <div class="vu-grid" id="vu-meters">
 <div class="vu-row"><span>L</span><div class="vu-track"><div id="vu-l-bar" class="vu-bar"></div><div id="vu-l-pk" class="vu-peak"></div></div><span id="vu-l-val" class="vu-val">—</span></div>
@@ -512,7 +533,8 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <label class="check"><input type="checkbox" id="p2-b5-wiener" disabled>Adaptive FM Luma DNR</label>
 <p id="phase2-status" class="feedback" role="status"></p></div>
 <div class="setting"><label for="dnr-ire0">Black level (NTSC setup)</label>
-<select id="dnr-ire0" disabled><option value="0">7.5 IRE (US NTSC, Default)</option><option value="1">0 IRE (Japan NTSC-J)</option></select></div>
+<select id="dnr-ire0" disabled><option value="auto">Auto (Pedestal detect)</option><option value="0">7.5 IRE (US NTSC, Default)</option><option value="1">0 IRE (Japan NTSC-J)</option></select>
+<p id="ire0-status" class="feedback" role="status"></p></div>
 <p id="dnr-status" class="feedback" role="status"></p></section>
 <section id="correction-section" hidden><h2>RF picture correction</h2>
 <label class="check"><input type="checkbox" id="rf-correction" disabled>Reduce edge halos</label>
@@ -630,7 +652,7 @@ el('rf-correction').addEventListener('change',async()=>{
   }catch(e){box.checked=!box.checked;el('correction-status').textContent='Could not apply RF correction.';}
   finally{correctionRevision++;correctionBusy=false;box.disabled=!token;}
 });
-let dnrBusy=false, dnrRevision=0;
+let dnrBusy=false, dnrRevision=0, lastIre0Auto=false, lastHealth=null;
 let lastDnr=null, lastCti=null, lastRfEq=null, lastFmWb=null, lastPhase2=null;
 let presetBusy=false;
 const PRESETS={
@@ -687,8 +709,20 @@ async function applyPreset(name){
   }
 }
 for(const id of presetIds)el(id).addEventListener('click',()=>applyPreset(el(id).dataset.preset));
-function showDnr(state){
+function updateIre0Status(){
+  const st=el('ire0-status');
+  if(!st||!lastDnr)return;
+  const ireApp=lastDnr.ire0_applied||0;
+  const floor=(lastHealth&&lastHealth.ped_valid)?`floor ${lastHealth.ped_min_ire.toFixed(2)} IRE`:'waiting for dark frame';
+  if(lastIre0Auto){
+    st.textContent=`Auto → ${ireApp?'0 IRE (Japan NTSC-J)':'7.5 IRE (US NTSC)'} · ${floor}`;
+  }else{
+    st.textContent=`${ireApp?'0 IRE (Japan NTSC-J)':'7.5 IRE (US NTSC)'}`+(lastHealth&&lastHealth.ped_valid?` · ${floor}`:'');
+  }
+}
+function showDnr(state, ire0Auto){
   lastDnr=state;
+  if(ire0Auto!==undefined)lastIre0Auto=Boolean(ire0Auto);
   el('dnr-section').hidden=!state;
   const sy=el('dnr-y'), sc=el('dnr-c'), sd=el('dnr-dehalo'), sm=el('dnr-rf-mtf'), si=el('dnr-ire0');
   sy.disabled=!state||!token||dnrBusy||presetBusy;
@@ -701,24 +735,35 @@ function showDnr(state){
   sc.value=String(state.c_requested);
   sd.value=String(state.dehalo_requested||0);
   sm.value=String(state.rf_mtf_requested||0);
-  si.value=String(state.ire0_requested||0);
+  si.value=lastIre0Auto?'auto':String(state.ire0_requested||0);
   const dhReq=state.dehalo_requested||0, dhApp=state.dehalo_applied||0;
   const mtfReq=state.rf_mtf_requested||0, mtfApp=state.rf_mtf_applied||0;
   const ireReq=state.ire0_requested||0, ireApp=state.ire0_applied||0;
   const pending=state.y_requested!==state.y_applied||state.c_requested!==state.c_applied||dhReq!==dhApp||mtfReq!==mtfApp||ireReq!==ireApp;
   const active=state.y_applied!==0||state.c_applied!==0||dhApp!==0||mtfApp!==0||ireApp!==0;
   el('dnr-status').textContent=pending?'Switching at the next field boundary…':active?'Active':'Off';
+  updateIre0Status();
   updatePresetHighlight();
 }
 async function applyDnr(){
   const sy=el('dnr-y'), sc=el('dnr-c'), sd=el('dnr-dehalo'), sm=el('dnr-rf-mtf'), si=el('dnr-ire0');
   dnrRevision++;dnrBusy=true;el('preset-status').textContent='';sy.disabled=true;sc.disabled=true;sd.disabled=true;sm.disabled=true;si.disabled=true;
   try{
+    const wantAuto=si.value==='auto';
+    const payload={y_mode:Number(sy.value),c_mode:Number(sc.value),dehalo_mode:Number(sd.value),rf_mtf_mode:Number(sm.value)};
+    if(!wantAuto)payload.ire0_mode=Number(si.value);
+    if(wantAuto){
+      const ra=await fetch('/api/video-ire0-auto',{method:'POST',
+        headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+        body:JSON.stringify({enabled:true})});
+      if(!ra.ok)throw Error();
+      lastIre0Auto=true;
+    }
     const r=await fetch('/api/video-dnr',{method:'POST',
       headers:{'Content-Type':'application/json','X-Endgame-Token':token},
-      body:JSON.stringify({y_mode:Number(sy.value),c_mode:Number(sc.value),dehalo_mode:Number(sd.value),rf_mtf_mode:Number(sm.value),ire0_mode:Number(si.value)})});
+      body:JSON.stringify(payload)});
     if(!r.ok)throw Error();
-    showDnr(await r.json());
+    showDnr(await r.json(),wantAuto);
   }catch(e){el('dnr-status').textContent='Could not apply picture cleanup.';}
   finally{dnrRevision++;dnrBusy=false;sy.disabled=!token;sc.disabled=!token;sd.disabled=!token;sm.disabled=!token;si.disabled=!token;updatePresetHighlight();}
 }
@@ -881,9 +926,10 @@ function drawSparkline(){
   el('h-range').textContent=`0–${maxNoise.toFixed(1)} IRE · 0–${maxRho.toFixed(0)} dB`;
 }
 function showSignalHealth(s){
-  const eq=s.video_rf_eq, p2=s.video_phase2;
-  el('health-section').hidden=!eq&&!p2;
-  if(!eq&&!p2)return;
+  const eq=s.video_rf_eq, p2=s.video_phase2, vh=s.video_health, dh=s.disc_health;
+  lastHealth=vh||null;
+  el('health-section').hidden=!eq&&!p2&&!vh;
+  if(!eq&&!p2&&!vh)return;
   const nVal=el('h-noise'), nSub=el('h-noise-sub');
   if(p2){
     const yOn=Boolean(s.video_dnr&&s.video_dnr.y_requested!==0);
@@ -919,7 +965,45 @@ function showSignalHealth(s){
   healthHist.push({noise:p2?p2.b5_noise_ire:null,rho:(eq&&eq.valid)?Math.abs(eq.rho_db):null});
   if(healthHist.length>30)healthHist.shift();
   drawSparkline();
+  const doCard=el('h-do-card'), pedCard=el('h-ped-card'), repBar=el('health-report-bar');
+  if(vh||dh){
+    doCard.hidden=false;
+    const dVal=el('h-do'), dSub=el('h-do-sub');
+    if(dh&&dh.samples>0){
+      dVal.textContent=`${dh.dropouts_per_sec.toFixed(1)}/s · ${dh.total_dropouts} total`;
+      const sev=vh?vh.do_sev:dh.dropout_severity;
+      dSub.textContent=`${dh.grade} · peak ${dh.peak_dropouts_per_sec.toFixed(1)}/s · sev ${sev}/15`;
+      dSub.className='health-sub'+(dh.dropouts_per_sec>10||sev>=4?' warn':'');
+    }else if(vh){
+      dVal.textContent=`${vh.do_runs} runs`;
+      dSub.textContent=`Severity ${vh.do_sev}/15`;
+      dSub.className='health-sub muted';
+    }
+  }else{doCard.hidden=true;}
+  if(vh){
+    pedCard.hidden=false;
+    const pVal=el('h-ped'), pSub=el('h-ped-sub');
+    pVal.textContent=(vh.ped_valid?`${vh.ped_min_ire.toFixed(2)} IRE`:'No dark ref')+` · ${vh.avi_label}`;
+    const ireApp=vh.auto_ire0?vh.auto_ire0.applied_ire0:(lastDnr?lastDnr.ire0_applied:0);
+    pSub.textContent=vh.ire0_auto?`Auto → ${ireApp?'0 IRE NTSC-J':'7.5 IRE US'}`:`Manual ${ireApp?'0 IRE NTSC-J':'7.5 IRE US'}`;
+    pSub.className='health-sub'+(vh.ped_valid?'':' muted');
+    updateIre0Status();
+  }else{pedCard.hidden=true;}
+  if(dh){
+    repBar.hidden=false;
+    el('reset-health').disabled=!token;
+    el('health-log-meta').textContent=dh.samples?`${Math.round(dh.duration_s)}s · ${dh.chapters_logged} ch · ${dh.grade}`:'Collecting…';
+  }else{repBar.hidden=true;}
 }
+el('reset-health').addEventListener('click',async()=>{
+  const btn=el('reset-health');btn.disabled=true;
+  try{
+    const r=await fetch('/api/disc-health/reset',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},body:'{}'});
+    if(r.ok)await refresh();
+  }catch(e){}
+  finally{btn.disabled=!token;}
+});
 let changingRate=false;
 function showVideo(rate){el('video-section').hidden=!rate;if(!rate)return;el('video-rate').disabled=changingRate||!token;
 el('video-rate').value=String(rate.requested);
@@ -1305,7 +1389,7 @@ if(!wssBusy&&wssRev===wssRevision)showWss(s.video_wss);
 if(!edgeMaskBusy&&emRev===edgeMaskRevision)showEdgeMask(s.video_edge_mask);
 showAudioTelemetry(s.audio_telemetry);
 if(!correctionBusy&&revision===correctionRevision)showCorrection(s.rf_correction);
-if(!presetBusy&&!dnrBusy&&dnrRev===dnrRevision)showDnr(s.video_dnr);
+if(!presetBusy&&!dnrBusy&&dnrRev===dnrRevision)showDnr(s.video_dnr,s.ire0_auto);
 if(!presetBusy&&!ctiBusy&&ctiRev===ctiRevision)showCti(s.video_cti);
 if(!presetBusy&&!rfEqBusy&&rfEqRev===rfEqRevision)showRfEq(s.video_rf_eq);
 if(!presetBusy&&!fmWbBusy&&fmWbRev===fmWbRevision)showFmWb(s.video_fm_wb);
@@ -1321,7 +1405,7 @@ el('selected').textContent=s.selected?(s.selected==='digital'?'Digital':s.select
 el('vbi').textContent=s.vbi?s.vbi.summary:'Unavailable';
 el('state').textContent=s.state;for(const k of ['analog','digital','ac3','dts'])el(k).textContent=(s.sources[k]&&s.sources[k].reason)||'Unknown';
 el('notice').textContent=s.switching_available?s.message:'Playback status is unavailable. Audio preferences can still be saved.';}catch(e){if(request!==refreshVersion)return;token=null;showCpu({});
-for(const id of ['preference','save','ac3-output','dts-output','analog-cx','analog-channel','lip-sync','lip-sync-reset','resampler','analog-resampler','ethadc-save','video-rate','video-zoom','zoom-vshift','zoom-vshift-reset','video-auto-squeeze','video-edge-mask','rf-correction','preset-default','preset-noisy_clv','preset-animation','preset-raw','dnr-y','dnr-c','dnr-cti','dnr-dehalo','dnr-rf-mtf','dnr-rf-eq','dnr-fm-wb','p2-rfsic','p2-yc-align','p2-asym-iq','p2-cfl','p2-b5-wiener','dnr-ire0','reset-bwdif','video-osd','video-cc'])el(id).disabled=true;
+for(const id of ['preference','save','ac3-output','dts-output','analog-cx','analog-channel','lip-sync','lip-sync-reset','resampler','analog-resampler','ethadc-save','video-rate','video-zoom','zoom-vshift','zoom-vshift-reset','video-auto-squeeze','video-edge-mask','rf-correction','preset-default','preset-noisy_clv','preset-animation','preset-raw','dnr-y','dnr-c','dnr-cti','dnr-dehalo','dnr-rf-mtf','dnr-rf-eq','dnr-fm-wb','p2-rfsic','p2-yc-align','p2-asym-iq','p2-cfl','p2-b5-wiener','dnr-ire0','reset-bwdif','reset-health','video-osd','video-cc'])el(id).disabled=true;
 for(const id of ['ac3-output-status','dts-output-status','analog-cx-status','analog-channel-status','lip-sync-status','resampler-status','analog-resampler-status','video-status','zoom-status','wss-status','edge-mask-status','ethadc-status','correction-status','preset-status','dnr-status','cti-status','rf-eq-status','fm-wb-status','phase2-status','osd-status','cc-status'])el(id).textContent='Status unavailable.';
 el('state').textContent='Disconnected';el('rf-source').textContent='Unknown';el('selected').textContent='Unknown';el('vbi').textContent='Unknown';el('deint').textContent='Unknown';el('bwdif-fallbacks').textContent='—';for(const k of ['analog','digital','ac3','dts'])el(k).textContent='Unknown';
 el('notice').textContent='Cannot reach the device. Status is unavailable.';}}
@@ -1435,6 +1519,7 @@ class Server(ThreadingHTTPServer):
                  video_edge_mask_path=Path('/sys/class/misc/endgame-audio-return/device/video_edge_mask'),
                  video_cc_path=Path('/sys/class/misc/endgame-audio-return/device/video_cc'),
                  video_wss_path=Path('/sys/class/misc/endgame-audio-return/device/video_wss'),
+                 video_health_path=Path('/sys/class/misc/endgame-audio-return/device/video_health'),
                  video_zoom_path=Path('/sys/class/misc/endgame-audio-return/device/video_zoom'),
                  audio_ctrl_path=Path('/run/endgame-efm/audio.ctrl'),
                  audio_telemetry_path=Path('/run/endgame-efm/audio.telemetry'),
@@ -1472,8 +1557,13 @@ class Server(ThreadingHTTPServer):
         self.video_edge_mask_path = video_edge_mask_path
         self.video_cc_path = video_cc_path
         self.video_wss_path = video_wss_path
+        self.video_health_path = video_health_path
         self.video_osd_lock = threading.Lock()
         self.video_cc_lock = threading.Lock()
+        self.video_health_lock = threading.Lock()
+        self.auto_ire0_ctrl = AutoIre0Controller(confirm_polls=5, min_blocks_raw=4)
+        self.disc_health = DiscHealthLogger(max_samples=7200)
+        self._video_health_last = None
         self.video_zoom_path = video_zoom_path
         self.video_zoom_lock = threading.Lock()
         self.cc_decoder = Cea608Decoder(channel=self.settings.cc_mode)
@@ -1501,6 +1591,7 @@ class Server(ThreadingHTTPServer):
         self.restore_video_osd()
         self.restore_video_cc()
         self.restore_video_edge_mask()
+        self.restore_video_health()
         self.write_audio_ctrl()
 
     def current_web_address(self):
@@ -1755,6 +1846,54 @@ class Server(ThreadingHTTPServer):
                 self._wss_auto_engaged = False
                 self._wss_saved_zoom_mode = None
 
+    def restore_video_health(self):
+        try:
+            health = parse_video_health_sysfs(self.video_health_path.read_text())
+        except OSError:
+            return
+        if health is not None:
+            self._video_health_last = health
+            self.ensure_osd_thread()
+
+    def poll_video_health(self, log_sample=True):
+        health = None
+        try:
+            health = parse_video_health_sysfs(self.video_health_path.read_text())
+        except OSError:
+            health = None
+        if health is not None:
+            self._video_health_last = health
+            if self.settings.ire0_auto:
+                with self.video_health_lock:
+                    target = self.auto_ire0_ctrl.observe(health, self.settings.ire0)
+                if target is not None:
+                    with self.video_dnr_lock:
+                        cur = self.dnr_state(self.video_dnr_path)
+                        if cur is not None and cur["ire0_requested"] != target:
+                            try:
+                                self.video_dnr_path.write_text(
+                                    f"{cur['y_requested']} {cur['c_requested']} "
+                                    f"{cur['dehalo_requested']} {cur['rf_mtf_requested']} {target}\n"
+                                )
+                                self.settings.save(ire0=target)
+                            except OSError:
+                                pass
+        if log_sample:
+            if health is not None and not health["ped_valid"]:
+                self.disc_health.pause_idle(health)
+            else:
+                phase2 = self.video_phase2()
+                rf_eq = self.video_rf_eq()
+                if health is not None or phase2 is not None or rf_eq is not None:
+                    self.disc_health.observe(
+                        health=health,
+                        phase2=phase2,
+                        rf_eq=rf_eq,
+                        vbi=self.vbi(),
+                        deint=self.video_deint(),
+                        audio=self.audio_telemetry(),
+                    )
+
     def _osd_loop(self):
         tick = 0
         while not self._osd_stop.wait(0.10):
@@ -1765,6 +1904,9 @@ class Server(ThreadingHTTPServer):
             # Poll Line 20 WSS & Auto-Squeeze LD controller at ~3.3 Hz
             if tick % 3 == 0:
                 self.poll_video_wss()
+            # Poll video_health at 2 Hz for Auto-IRE0 and log Disc Health timeline at 1 Hz
+            if tick % 5 == 0:
+                self.poll_video_health(log_sample=(tick % 10 == 0))
             # Refresh top status OSD at ~3.3 Hz when enabled, or Row 3 idle IP every 2 s when off
             if self.settings.osd:
                 if tick % 3 == 0:
@@ -1916,6 +2058,26 @@ class Server(ThreadingHTTPServer):
         wss["auto_squeeze"] = bool(self.settings.auto_squeeze)
         wss["auto_engaged"] = bool(self._wss_auto_engaged)
         return wss
+
+    def video_health(self):
+        try:
+            health = parse_video_health_sysfs(self.video_health_path.read_text())
+        except OSError:
+            return None
+        if health is None:
+            return None
+        self._video_health_last = health
+        health["ire0_auto"] = bool(self.settings.ire0_auto)
+        health["auto_ire0"] = self.auto_ire0_ctrl.status(self.settings.ire0, health)
+        return health
+
+    def disc_health_summary(self):
+        s = self.disc_health.summary()
+        if (s["samples"] > 0 or self._video_health_last is not None or
+                self.video_health_path.exists() or self.video_phase2_path.exists() or
+                self.video_rf_eq_path.exists()):
+            return s
+        return None
 
     @staticmethod
     def edge_mask_state(path):
@@ -2129,7 +2291,31 @@ class Handler(BaseHTTPRequestHandler):
                                         video_osd=self.server.video_osd(),
                                         video_cc=self.server.video_cc(),
                                         video_edge_mask=self.server.video_edge_mask(),
-                                        video_wss=self.server.video_wss()))
+                                        video_wss=self.server.video_wss(),
+                                        video_health=self.server.video_health(),
+                                        disc_health=self.server.disc_health_summary()))
+        if self.path == '/api/disc-health/report.json':
+            body = self.server.disc_health.to_json().encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Disposition", 'attachment; filename="ld-endgame-disc-health.json"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == '/api/disc-health/report.csv':
+            body = self.server.disc_health.to_csv().encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Disposition", 'attachment; filename="ld-endgame-disc-health.csv"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == '/api/audio-telemetry':
             return self.reply(200, self.server.audio_telemetry())
         if self.path == '/api/ethadc' and self.server.ethadc is not None:
@@ -2166,7 +2352,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.valid_host():
             return self.reply(403, {"error": "Use the device address"})
-        if self.path not in ("/api/preference", "/api/resampler", "/api/ac3-output", "/api/dts-output", "/api/analog-cx", "/api/analog-channel", "/api/lip-sync", '/api/rf/capture', '/api/rf/discard', '/api/video-rate', '/api/video-zoom', '/api/video-edge-mask', '/api/video-auto-squeeze', '/api/rf-correction', '/api/video-dnr', '/api/video-cti', '/api/video-rf-eq', '/api/video-fm-wb', '/api/video-phase2', '/api/video-preset', '/api/video-deint/reset', '/api/video-osd', '/api/video-cc', '/api/ethadc'):
+        if self.path not in ("/api/preference", "/api/resampler", "/api/ac3-output", "/api/dts-output", "/api/analog-cx", "/api/analog-channel", "/api/lip-sync", '/api/rf/capture', '/api/rf/discard', '/api/video-rate', '/api/video-zoom', '/api/video-edge-mask', '/api/video-auto-squeeze', '/api/video-ire0-auto', '/api/disc-health/reset', '/api/rf-correction', '/api/video-dnr', '/api/video-cti', '/api/video-rf-eq', '/api/video-fm-wb', '/api/video-phase2', '/api/video-preset', '/api/video-deint/reset', '/api/video-osd', '/api/video-cc', '/api/ethadc'):
             return self.reply(404, {"error": "Not found"})
         if not secrets.compare_digest(self.headers.get("X-Endgame-Token", ""), self.server.token):
             return self.reply(403, {"error": "Reload this device page"})
@@ -2266,6 +2452,24 @@ class Handler(BaseHTTPRequestHandler):
                     self.server._wss_auto_engaged = False
                     self.server._wss_saved_zoom_mode = None
                 return self.reply(200, self.server.video_wss() or {'valid': False, 'auto_squeeze': want, 'auto_engaged': False})
+            if self.path == '/api/video-ire0-auto':
+                if not isinstance(data, dict) or set(data) != {'enabled'} or type(data['enabled']) is not bool:
+                    return self.reply(400, {'error': 'Expected a boolean enabled value'})
+                want = data['enabled']
+                try:
+                    self.server.settings.save(ire0_auto=want)
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist auto black-level setting'})
+                with self.server.video_health_lock:
+                    self.server.auto_ire0_ctrl.reset()
+                if want:
+                    self.server.ensure_osd_thread()
+                return self.reply(200, dict(ire0_auto=want, video_health=self.server.video_health()))
+            if self.path == '/api/disc-health/reset':
+                if not isinstance(data, dict) or data:
+                    return self.reply(400, {'error': 'Expected empty JSON object'})
+                self.server.disc_health.reset()
+                return self.reply(200, self.server.disc_health.summary())
             if self.path == '/api/video-deint/reset':
                 if not isinstance(data, dict) or data:
                     return self.reply(400, {'error': 'Expected empty JSON object'})
@@ -2311,8 +2515,13 @@ class Handler(BaseHTTPRequestHandler):
                         state['ire0_requested'] != ire0_mode):
                     return self.reply(503, {'error': 'Noise reduction readback failed'})
                 try:
-                    self.server.settings.save(dnr_y=data['y_mode'], dnr_c=data['c_mode'],
-                                              dehalo=dh_mode, rf_mtf=mtf_mode, ire0=ire0_mode)
+                    save_dnr = dict(dnr_y=data['y_mode'], dnr_c=data['c_mode'],
+                                    dehalo=dh_mode, rf_mtf=mtf_mode, ire0=ire0_mode)
+                    if 'ire0_mode' in data:
+                        save_dnr['ire0_auto'] = False
+                        with self.server.video_health_lock:
+                            self.server.auto_ire0_ctrl.reset()
+                    self.server.settings.save(**save_dnr)
                 except OSError:
                     return self.reply(503, {'error': 'Could not persist noise reduction'})
                 return self.reply(200, state)

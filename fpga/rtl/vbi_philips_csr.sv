@@ -39,7 +39,9 @@ module vbi_philips_csr (
  input  wire [8:0]   zoom_app = 9'd60,
  input  wire [23:0]  cc_word  = 24'd0,
  output logic        cc_pop,
- input  wire [23:0]  wss_word = 24'd0
+ input  wire [23:0]  wss_word = 24'd0,
+ input  wire [23:0]  ped_word = 24'd0,
+ input  wire [23:0]  do_word  = 24'd0
 );
  logic [4:0] sel_bus;
  logic       snap_bus, clr_bus;
@@ -97,6 +99,8 @@ module vbi_philips_csr (
   else if (sel_core == 5'd16) word_sel = {4'hA, 2'd0, zoom_app, zoom_req};
   else if (sel_core == 5'd17) word_sel = cc_word;
   else if (sel_core == 5'd18) word_sel = wss_word;
+  else if (sel_core == 5'd19) word_sel = ped_word;
+  else if (sel_core == 5'd20) word_sel = do_word;
   else                        word_sel = snap_core ? bank_live[sel_core[2:0]] : snap_buf[sel_core[2:0]];
  end
 
