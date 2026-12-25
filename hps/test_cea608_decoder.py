@@ -41,6 +41,20 @@ class TestCea608Decoder(unittest.TestCase):
         dec.feed_pair(0, _odd(0x14), _odd(0x2F), now=1.12)
         self.assertEqual(dec.displayed_lines(), ["HELLO!"])
 
+        # Subsequent pop-on caption without EDM/ENM must NOT bleed previous text
+        dec.feed_pair(0, _odd(0x14), _odd(0x20), now=1.50)
+        dec.feed_pair(0, _odd(0x14), _odd(0x72), now=1.52)
+        dec.feed_pair(0, _odd(ord("O")), _odd(ord("K")), now=1.54)
+        dec.feed_pair(0, _odd(0x14), _odd(0x2F), now=1.56)
+        self.assertEqual(dec.displayed_lines(), ["OK"])
+
+        # Re-send HELLO! for the OSD payload check below
+        dec.feed_pair(0, _odd(0x14), _odd(0x20), now=1.60)
+        dec.feed_pair(0, _odd(0x14), _odd(0x72), now=1.62)
+        for a, b in (("H", "E"), ("L", "L"), ("O", "!")):
+            dec.feed_pair(0, _odd(ord(a)), _odd(ord(b)), now=1.64)
+        dec.feed_pair(0, _odd(0x14), _odd(0x2F), now=1.66)
+
         # Verify bottom-aligned 4-row OSD payload with 1-char pill padding
         payload = dec.render_osd_payload()
         rows = payload.rstrip("\n").split("\n")

@@ -208,9 +208,10 @@ class Cea608Decoder:
             self._roll_up_cr()
         elif c2 == 0x2E:  # ENM - Erase Non-Displayed Memory
             self.non_displayed = _blank_memory()
-        elif c2 == 0x2F:  # EOC - End of Caption (flip buffers)
+        elif c2 == 0x2F:  # EOC - End of Caption (promote non-displayed and clear staging buffer)
             self.in_text_mode = False
-            self.displayed, self.non_displayed = self.non_displayed, self.displayed
+            self.displayed = self.non_displayed
+            self.non_displayed = _blank_memory()
             self.mode = "pop_on"
 
     def feed_pair(self, parity: int, b1: int, b2: int, now: Optional[float] = None) -> bool:
