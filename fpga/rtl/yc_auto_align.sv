@@ -3,7 +3,7 @@
 //
 // Sits between rgb_shared_line (ntsc_rf_rgb_av) and ntsc_yiq_dnr_preview:
 //   1. Measures real-time 7-lag horizontal edge cross-correlation (d in [-3..+3] TBC px)
-//      between 5-tap band-limited luma edges |dY_lp| and chroma magnitude edges |d(|I|+|Q|)|
+//      between 5-tap band-limited luma edges |dY_lp| and vector chroma edges (|dI|+|dQ|)/2
 //      across active field interior (slots 45..229, px 165..874) using a round-robin
 //      1-lag-per-pixel single-MAC accumulator stored in a tiny 8x24 MLAB (zero bias since gcd(7, 710) = 1!).
 //   2. Automatically bypasses monochrome / low-confidence discs (c_mean < 3.0 IRE or peak/min < 1.125).
@@ -171,10 +171,10 @@ module yc_auto_align #(
     wire [11:0] cm_cur    = cm_cur_q4[12:1];
 
     logic signed [11:0] ylp_d1, ylp_d2;
-    logic [11:0]        cm_d1, cm_d2;
+    logic signed [11:0] i_d1, i_d2, q_d1, q_d2;
     logic [5:0]         ey_sr [0:5];
     logic [5:0]         ec_sr [0:6];
-    logic [2:0]         edge_warm;
+    logic [3:0]         edge_warm;
     logic [2:0]         corr_k;
     (* multstyle = "dsp" *) wire [11:0] corr_prod12_w = ey_sr[5] * ec_sr[3'd6 - corr_k];
 
@@ -184,11 +184,17 @@ module yc_auto_align #(
     wire [11:0]        dy_sub   = (dy_abs > 12'd20) ? (dy_abs - 12'd20) : 12'd0;
     wire [5:0]         ey6_now  = (|dy_sub[11:8]) ? 6'd63 : dy_sub[7:2];
 
-    wire signed [12:0] dc_raw_s = $signed({1'b0, cm_cur}) - $signed({1'b0, cm_d2});
-    wire [11:0]        dc_abs   = dc_raw_s[12] ? 12'(-dc_raw_s) : 12'(dc_raw_s);
-    // Noise gate 1.5 IRE (= 12 in cm_cur scale) -> shift >> 2 -> 6-bit clamped edge (0..63, linear to ~33 IRE)
-    wire [11:0]        dc_sub   = (dc_abs > 12'd12) ? (dc_abs - 12'd12) : 12'd0;
-    wire [5:0]         ec6_now  = (|dc_sub[11:8]) ? 6'd63 : dc_sub[7:2];
+    // True vector chroma derivative (|dI| + |dQ|) / 2 (1 IRE = 8, exact same scale as cm_cur).
+    // Unlike |d(|I|+|Q|)|, this peaks cleanly at lag=0 even on 180-deg hue reversals (e.g. Green->Magenta)!
+    wire signed [12:0] di_raw_s = 13'(i_sr[5]) - 13'(i_d2);
+    wire signed [12:0] dq_raw_s = 13'(q_sr[5]) - 13'(q_d2);
+    wire [12:0]        di_abs13 = di_raw_s[12] ? 13'(-di_raw_s) : 13'(di_raw_s);
+    wire [12:0]        dq_abs13 = dq_raw_s[12] ? 13'(-dq_raw_s) : 13'(dq_raw_s);
+    wire [13:0]        dc_vec14 = {1'b0, di_abs13} + {1'b0, dq_abs13};
+    wire [12:0]        dc_abs   = dc_vec14[13:1];
+    // Noise gate 1.5 IRE (= 12 in dc_abs scale) -> shift >> 2 -> 6-bit clamped edge (0..63, linear to ~33 IRE)
+    wire [12:0]        dc_sub   = (dc_abs > 13'd12) ? (dc_abs - 13'd12) : 13'd0;
+    wire [5:0]         ec6_now  = (|dc_sub[12:8]) ? 6'd63 : dc_sub[7:2];
 
     // 7-stage circular shift ring correlator bank (0 M20Ks, 0 MLABs, 0 7:1 read muxes / write decoders!):
     // Invariant during ROI: corr_ring[j] == lag_acc[(corr_k + j) % 7] (prod12 >> 7 -> 5-bit sum never saturates 18 bits!).
@@ -242,7 +248,7 @@ module yc_auto_align #(
             shift_ema_q5 <= 9'sd0; tracked_shift_q3 <= 6'sd0; tracked_locked <= 1'b0;
             mono_cnt <= 2'd0;
             line_shift_q3 <= 6'sd0;
-            edge_warm <= 3'd0; corr_k <= 3'd0; corr_upd_v <= 1'b0;
+            edge_warm <= 4'd0; corr_k <= 3'd0; corr_upd_v <= 1'b0;
             for (int j = 0; j < 7; j++) corr_ring[j] <= 18'd0;
             cm_sum <= 23'd0; cm_cnt <= 16'd0;
             sol_st <= 4'd0; sol_k <= 3'd0; sol_bk <= 3'd3; sol_frac <= 3'd0;
@@ -350,7 +356,8 @@ module yc_auto_align #(
                                && ({3'd0, sol_bc, 3'd0} >= ({3'd0, sol_mc, 3'd0} + {6'd0, sol_mc}));
                     if (has_samples && has_chroma && valid_peak) begin
                         logic signed [8:0] target_q5, diff_q5, step_q5, next_ema, rnd_q3;
-                        target_q5 = {lag_q3, 2'b00};
+                        // Sign-extend Q3 -> Q5 (NEVER use unsigned concat {lag_q3, 2'b00}, which zero-extends negative shifts!)
+                        target_q5 = 9'(lag_q3) <<< 2;
                         diff_q5   = target_q5 - shift_ema_q5;
                         step_q5   = (diff_q5 + (diff_q5[8] ? 9'sd1 : 9'sd2)) >>> 2;
                         next_ema  = tracked_locked ? (shift_ema_q5 + step_q5) : target_q5;
@@ -403,22 +410,24 @@ module yc_auto_align #(
             corr_upd_v <= 1'b0;
             if (in_meas_roi && sol_st == 4'd0) begin
                 ylp_d1 <= ylp_cur; ylp_d2 <= ylp_d1;
-                cm_d1  <= cm_cur;  cm_d2  <= cm_d1;
+                i_d1   <= i_sr[5]; i_d2   <= i_d1;
+                q_d1   <= q_sr[5]; q_d2   <= q_d1;
                 if (cm_cnt < 16'hffff) begin
                     cm_sum <= cm_sum + {14'd0, cm_cur[11:3]};
                     cm_cnt <= cm_cnt + 16'd1;
                 end
-                if (edge_warm < 3'd7) edge_warm <= edge_warm + 3'd1;
+                // Warmup: 2 pixels for ylp_d2/i_d2/q_d2 + 7 pixels to fill ec_sr[0..6] -> 9 pixels total!
+                if (edge_warm < 4'd9) edge_warm <= edge_warm + 4'd1;
                 ey_sr[0] <= ey6_now;
                 for (int k = 1; k < 6; k++) ey_sr[k] <= ey_sr[k - 1];
                 ec_sr[0] <= ec6_now;
                 for (int k = 1; k < 7; k++) ec_sr[k] <= ec_sr[k - 1];
-                if (edge_warm >= 3'd7) begin
+                if (edge_warm >= 4'd9) begin
                     corr_prod_r <= corr_prod12_w[11:7];
                     corr_upd_v  <= 1'b1;
                 end
             end else if (accept_in && in_pixel == 10'd0) begin
-                edge_warm <= 3'd0;
+                edge_warm <= 4'd0;
             end
 
             begin

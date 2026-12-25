@@ -133,9 +133,9 @@ module tb_b4_yc_align_asym_iq;
         return e;
     endfunction
 
-    task automatic run_fields(input int n_fields, input real true_lag_px, input real chroma_amp_ire, input bit en_align, input bit flat_scene = 1'b0);
+    task automatic run_fields(input int n_fields, input real true_lag_px, input real chroma_amp_ire, input bit en_align, input bit flat_scene = 1'b0, input bit hue_flip_smpte = 1'b0);
         int f, sl, x;
-        real yv, iv;
+        real yv, iv, qv, ph;
         a_en = en_align;
         align_err_sq = 0.0; align_err_n = 0;
         frame_px_errs = 0;
@@ -143,16 +143,45 @@ module tb_b4_yc_align_asym_iq;
             for (sl = 45; sl < 65; sl++) begin // 20 active lines/field = 14,200 active ROI px!
                 exp_px = 0;
                 for (x = 0; x < 910; x++) begin
-                    yv = flat_scene ? 50.0 : (15.0 + 70.0 * smooth_bar(real'(x)));
-                    // Chroma delayed RIGHT by true_lag_px -> sample pattern at (x - true_lag_px)!
-                    iv = flat_scene ? chroma_amp_ire : (chroma_amp_ire * (2.0 * smooth_bar(real'(x) - true_lag_px) - 1.0));
+                    if (hue_flip_smpte) begin
+                        // Constant-magnitude 180-deg hue reversal (like Green->Magenta on SMPTE bars!)
+                        // with wider chroma edge (8 px) vs sharper luma (4 px), PLUS strong left/right
+                        // ROI border jump (x<180 bright white -> x>860 dark blue) to catch any edge_warm
+                        // line-wrap corruption of lag=-3/-2!
+                        real p_y, p_c, ey, ec;
+                        if (x < 185) begin
+                            yv = 75.0; iv = 0.0; qv = 0.0;
+                        end else if (x >= 855) begin
+                            yv = 8.0; iv = -25.0; qv = +25.0;
+                        end else begin
+                            p_y = real'(x) - 80.0 * $floor(real'(x) / 80.0);
+                            if      (p_y < 38.0) ey = 0.0;
+                            else if (p_y < 42.0) ey = 0.5 - 0.5 * $cos(3.14159265 * (p_y - 38.0) / 4.0);
+                            else if (p_y < 74.0) ey = 1.0;
+                            else if (p_y < 78.0) ey = 0.5 + 0.5 * $cos(3.14159265 * (p_y - 74.0) / 4.0);
+                            else                 ey = 0.0;
+                            p_c = (real'(x) - true_lag_px) - 80.0 * $floor((real'(x) - true_lag_px) / 80.0);
+                            if      (p_c < 36.0) ec = 0.0;
+                            else if (p_c < 44.0) ec = 0.5 - 0.5 * $cos(3.14159265 * (p_c - 36.0) / 8.0);
+                            else if (p_c < 72.0) ec = 1.0;
+                            else                 ec = 0.5 + 0.5 * $cos(3.14159265 * (p_c - 72.0) / 8.0);
+                            yv = 30.0 + 35.0 * ey;
+                            iv = chroma_amp_ire * (2.0 * ec - 1.0);
+                            qv = chroma_amp_ire * (1.0 - 2.0 * ec);
+                        end
+                    end else begin
+                        yv = flat_scene ? 50.0 : (15.0 + 70.0 * smooth_bar(real'(x)));
+                        // Chroma delayed RIGHT by true_lag_px -> sample pattern at (x - true_lag_px)!
+                        iv = flat_scene ? chroma_amp_ire : (chroma_amp_ire * (2.0 * smooth_bar(real'(x) - true_lag_px) - 1.0));
+                        qv = 0.0;
+                    end
                     @(negedge clk);
                     a_iv   = 1'b1;
                     a_slot = sl[8:0];
                     a_px   = x[9:0];
                     a_y    = $rtoi(yv * 4096.0);
                     a_i    = $rtoi(iv * 4096.0);
-                    a_q    = 27'sd0;
+                    a_q    = $rtoi(qv * 4096.0);
                     do begin
                         bit got_rdy;
                         @(posedge clk);
@@ -252,6 +281,40 @@ module tb_b4_yc_align_asym_iq;
             $display("FAIL B4a B&W bypass failed"); errors++;
         end else begin
             $display("PASS 2C: B4a B&W monochrome auto-bypass verified (shift=0.000 px, locked=0)!");
+        end
+
+        // 2E: 180-deg hue reversal (SMPTE Green->Magenta style, 0.000 px true lag, 8-px chroma ramp vs 4-px Y):
+        // Verifies vector |dI|+|dQ| + edge_warm=9 locks cleanly to 0.000 px instead of false side-lobes!
+        a_rst = 1'b1; repeat (6) @(posedge clk); a_rst = 1'b0;
+        run_fields(4, 0.0, 25.0, 1'b1, 1'b0, 1'b1);
+        $display("B4a (SMPTE 180-deg hue flip, 0.000 px true): locked=%0d shift_q3=%0d (%.3f px)",
+                 a_locked, int'(a_shift_q3), real'(int'(a_shift_q3))/8.0);
+        if (!a_locked || int'(a_shift_q3) < -1 || int'(a_shift_q3) > 1) begin
+            $display("FAIL B4a SMPTE 180-deg hue flip locked onto false side-lobe!"); errors++;
+        end else begin
+            $display("PASS 2D: B4a SMPTE 180-deg hue flip locked cleanly to %.3f px (no side-lobe)!",
+                     real'(int'(a_shift_q3))/8.0);
+        end
+
+        // 2F: Signed EMA zero-crossing guard (-0.25 px -> +0.25 px -> -0.25 px):
+        // Catches unsigned concat {lag_q3, 2'b00} wraparound bug (which exploded to -3.625 px across 0)!
+        a_rst = 1'b1; repeat (6) @(posedge clk); a_rst = 1'b0;
+        run_fields(2, -0.25, 25.0, 1'b1);
+        if (!a_locked || int'(a_shift_q3) < -4 || int'(a_shift_q3) > 0) begin
+            $display("FAIL B4a zero-crossing step 1 (-0.25 px): shift_q3=%0d", int'(a_shift_q3)); errors++;
+        end
+        run_fields(2, +0.25, 25.0, 1'b1);
+        if (!a_locked || int'(a_shift_q3) < -3 || int'(a_shift_q3) > 4) begin
+            $display("FAIL B4a zero-crossing step 2 (-0.25->+0.25 px wrapped!): shift_q3=%0d", int'(a_shift_q3)); errors++;
+        end
+        run_fields(2, -0.25, 25.0, 1'b1);
+        $display("B4a (EMA zero-crossing -0.25->+0.25->-0.25): locked=%0d shift_q3=%0d (%.3f px)",
+                 a_locked, int'(a_shift_q3), real'(int'(a_shift_q3))/8.0);
+        if (!a_locked || int'(a_shift_q3) < -4 || int'(a_shift_q3) > 2) begin
+            $display("FAIL B4a zero-crossing step 3 (+0.25->-0.25 px wrapped!): shift_q3=%0d", int'(a_shift_q3)); errors++;
+        end else begin
+            $display("PASS 2E: B4a signed EMA zero-crossing stayed bounded (shift=%.3f px, zero wrap)!",
+                     real'(int'(a_shift_q3))/8.0);
         end
 
         if (errors == 0) begin
