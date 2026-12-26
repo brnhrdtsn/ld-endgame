@@ -434,6 +434,7 @@ int main(int argc, char** argv) {
         auto progress = Clock::now();
         uint64_t last_ev_ok_frames = 0;
         auto last_ev_ok_time = Clock::now() - std::chrono::seconds(10);
+        bool ac3_absent_reported = false;
         bool ready_written = stream_mode;
         while (!stopping && !reader.ended) {
             auto block = queue.next();
@@ -453,8 +454,17 @@ int main(int argc, char** argv) {
             }
             const bool fresh_ac3 = st_ev.locked && st_ev.ac3_frames_ok >= 3 &&
                                    (now_ev - last_ev_ok_time) <= std::chrono::milliseconds(1500);
-            const uint32_t ac3_flags = fresh_ac3 ? AdcTrackEvidence::kFlagAc3Locked : 0u;
-            evidence.update(st_ev.ac3_frames_ok, ac3_flags);
+            // Fast Auto-probe reject (~300 ms = 18 active NTSC fields): if zero AC-3 RF frames
+            // synced and 2.88 MHz DQPSK SNR is below 4.5 dB, signal fast carrier absence so
+            // adc_live_owner hands off to Digital EFM/DTS immediately instead of waiting 3 s.
+            const bool ac3_absent = !fresh_ac3 && evidence.field_count() >= 18 &&
+                                    st_ev.frames_synced == 0 && st_ev.ac3_frames_ok == 0 &&
+                                    st_ev.dqpsk_snr_db < 4.5f;
+            uint32_t ac3_flags = fresh_ac3 ? AdcTrackEvidence::kFlagAc3Locked : 0u;
+            if (ac3_absent) ac3_flags |= AdcTrackEvidence::kFlagAc3Absent;
+            const bool force_ev = ac3_absent && !ac3_absent_reported;
+            if (force_ev) ac3_absent_reported = true;
+            evidence.update(st_ev.ac3_frames_ok, ac3_flags, force_ev);
             if (live_ctrl.poll()) {
                 if (bitstream_mode) bs_ring.set_lip_sync_ms(live_ctrl.lip_sync_ms);
                 else pcm_out->set_lip_sync_ms(live_ctrl.lip_sync_ms);

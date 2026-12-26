@@ -1332,4 +1332,99 @@ class WebTests(unittest.TestCase):
             self.assertFalse(probe.switch(ev, "dts", "auto"))
         self.assertEqual(probe.selected, "dts")
 
+    def test_track_probe_fast_absent_reject_p1(self):
+        from hps.adc_live_owner import TrackProbe
+        tmp = Path(self.tmp.name)
+        ev = tmp / "adc.track"
+
+        # Fast AC-3 reject: FLAG_AC3_ABSENT with >= 18 active fields switches ac3 -> digital immediately
+        probe = TrackProbe()
+        probe.start_session(1)
+        ev.write_text(f"1 1 18 0 {TrackProbe.FLAG_AC3_ABSENT}\n")
+        self.assertTrue(probe.switch(ev, "ac3", "auto"))
+        self.assertTrue(probe.ac3_checked)
+        self.assertIsNone(probe.selected)
+
+        # Paused disc (fields=0) with FLAG_AC3_ABSENT must NOT spuriously reject
+        probe2 = TrackProbe()
+        probe2.start_session(2)
+        ev.write_text(f"2 1 0 0 {TrackProbe.FLAG_AC3_ABSENT}\n")
+        self.assertFalse(probe2.switch(ev, "ac3", "auto"))
+        self.assertFalse(probe2.ac3_checked)
+
+        # Fast EFM reject: FLAG_EFM_ABSENT with >= 30 active fields switches digital -> analog immediately
+        probe3 = TrackProbe()
+        probe3.start_session(3)
+        probe3.ac3_checked = True
+        ev.write_text(f"3 1 30 0 {TrackProbe.FLAG_EFM_ABSENT}\n")
+        self.assertTrue(probe3.switch(ev, "digital", "auto"))
+        self.assertEqual(probe3.selected, "analog")
+
+        # FLAG_EFM_ABSENT with < 30 fields must NOT reject yet
+        probe4 = TrackProbe()
+        probe4.start_session(4)
+        probe4.ac3_checked = True
+        ev.write_text(f"4 1 15 0 {TrackProbe.FLAG_EFM_ABSENT}\n")
+        self.assertFalse(probe4.switch(ev, "digital", "auto"))
+        self.assertIsNone(probe4.selected)
+
+    def test_video_snapshot_batched_status_and_fallback_p4(self):
+        tmp = Path(self.tmp.name)
+        snap = tmp / "video_snapshot"
+        snap.write_text(
+            "video_rate=0 0\n"
+            "rf_correction=1 1\n"
+            "video_dnr=1 2 1 2 3 3 1 1 0 0\n"
+            "video_cti=2 2\n"
+            "audio_mode=1 1 0\n"
+            "video_osd=0 0\n"
+            "video_cc_en=0 0\n"
+            "video_edge_mask=1 1\n"
+            "vbi=0005 3f 88ffff a01234 000000 000000 000000 000000\n"
+            "video_deint=1 1 1 1 7\n"
+            "video_fm_wb=1 1\n"
+            "video_rf_eq=1 1 12 10000 5000 5000 4000 0\n"
+            "video_phase2=1 1 1 1 1 4 1 -2 12 1 1 3 128 64\n"
+            "video_zoom=0 60 0 60\n"
+            "video_wss=1 5 0008\n"
+            "video_health=1 7 10 10 0 0 3\n",
+            encoding="utf-8",
+        )
+        # Point individual sysfs files at nonexistent paths to prove 1-read video_snapshot is used
+        self.server.video_snapshot_path = snap
+        self.server.video_dnr_path = tmp / "missing_dnr"
+        self.server.video_deint_path = tmp / "missing_deint"
+        self.server.video_phase2_path = tmp / "missing_phase2"
+        self.server.video_zoom_path = tmp / "missing_zoom"
+        self.server.video_health_path = tmp / "missing_health"
+
+        code, body = self.request("GET", "/api/status")
+        self.assertEqual(code, 200)
+        st = json.loads(body)
+        self.assertEqual(st["video_rate"], {"requested": 0, "applied": 0})
+        self.assertEqual(st["rf_correction"], {"requested": 1, "applied": 1})
+        self.assertEqual(st["video_dnr"]["y_requested"], 1)
+        self.assertEqual(st["video_dnr"]["c_requested"], 2)
+        self.assertEqual(st["video_dnr"]["dehalo_requested"], 3)
+        self.assertEqual(st["video_cti"], {"requested": 2, "applied": 2})
+        self.assertEqual(st["video_deint"]["mode"], "ivtc")
+        self.assertEqual(st["video_deint"]["bwdif_fallbacks"], 7)
+        self.assertEqual(st["video_fm_wb"], {"requested": 1, "applied": 1})
+        self.assertTrue(st["video_phase2"]["yc_locked"])
+        self.assertEqual(st["video_zoom"]["vstart_requested"], 60)
+        self.assertEqual(st["video_edge_mask"], {"requested": 1, "applied": 1})
+        self.assertIsNotNone(st["video_health"])
+        self.assertIsNotNone(st["disc_health"])
+        self.assertIn("persona", st)
+        self.assertEqual(st["persona"]["active"], "ntsc")
+
+        # Fallback: removing video_snapshot cleanly reverts to individual sysfs files
+        snap.unlink()
+        (tmp / "missing_deint").write_text("1 0 0 0 9\n", encoding="utf-8")
+        code, body = self.request("GET", "/api/status")
+        self.assertEqual(code, 200)
+        st2 = json.loads(body)
+        self.assertEqual(st2["video_deint"]["mode"], "bwdif")
+        self.assertEqual(st2["video_deint"]["bwdif_fallbacks"], 9)
+
 if __name__ == "__main__": unittest.main()

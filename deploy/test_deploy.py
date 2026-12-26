@@ -107,6 +107,72 @@ class DeployTests(unittest.TestCase):
             self.assertIn("dashboard.key", joined)
             self.assertIn("192.168.1.150", joined)
 
+    def test_multi_persona_registry_and_packaging_p5(self):
+        from hps import persona
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fw = root / "fw"
+            pdir = fw / "personas"
+            pdir.mkdir(parents=True)
+            ntsc = pdir / "ntsc.core.rbf"
+            pal = pdir / "pal.core.rbf"
+            ntsc.write_bytes(b"NTSC-RBF-BYTES")
+            pal.write_bytes(b"PAL-RBF-BYTES")
+            (fw / "SHA256SUMS").write_text(
+                f"{persona.sha256_file(ntsc)}  personas/ntsc.core.rbf\n"
+                f"{persona.sha256_file(pal)}  personas/pal.core.rbf\n",
+                encoding="utf-8",
+            )
+            pfile = root / "state" / "persona"
+            afile = root / "run" / "endgame-persona"
+            afile.parent.mkdir(parents=True)
+            afile.write_text("ntsc\n", encoding="utf-8")
+
+            st = persona.persona_status(fw, pfile, afile)
+            self.assertEqual(st["installed"], ["ntsc", "pal"])
+            self.assertEqual(st["active"], "ntsc")
+            self.assertEqual(st["selected"], "ntsc")
+            self.assertFalse(st["pending_reboot"])
+
+            # Valid SHA-verified selection succeeds and sets pending_reboot=True
+            persona.write_selected_persona("pal", firmware_dir=fw, persona_file=pfile)
+            st2 = persona.persona_status(fw, pfile, afile)
+            self.assertEqual(st2["selected"], "pal")
+            self.assertTrue(st2["pending_reboot"])
+
+            # Corrupted persona fails closed on SHA-256 check
+            pal.write_bytes(b"TAMPERED-BYTES")
+            with self.assertRaises(ValueError):
+                persona.write_selected_persona("pal", firmware_dir=fw, persona_file=pfile)
+
+            # Uninstalled or invalid persona name rejected
+            with self.assertRaises(ValueError):
+                persona.write_selected_persona("secam", firmware_dir=fw, persona_file=pfile)
+            with self.assertRaises(ValueError):
+                persona.write_selected_persona("../evil", firmware_dir=fw, persona_file=pfile)
+
+            # Multi-persona package_release bundles firmware/personas/*.core.rbf cleanly
+            arm64 = root / "arm64"
+            arm64.mkdir()
+            for name in pr.REQUIRED_ARM64_ARTIFACTS:
+                (arm64 / name).write_bytes(b"ELF-" + name.encode("ascii"))
+            pal.write_bytes(b"PAL-RBF-BYTES")
+            artifacts = pr.package_release(
+                version="v1.2.0-test",
+                repo_root=REPO,
+                arm64_dir=arm64,
+                core_rbf=ntsc,
+                extra_personas={"pal": pal},
+                out_dir=root / "out",
+            )
+            self.assertEqual(pr.audit_tar_hygiene(artifacts["sd_bundle"]), [])
+            with tarfile.open(artifacts["sd_bundle"], "r:gz") as tf:
+                names = set(tf.getnames())
+            prefix = "ld-endgame-v1.2.0-test-de25-sd-bundle"
+            self.assertIn(f"{prefix}/firmware/personas/ntsc.core.rbf", names)
+            self.assertIn(f"{prefix}/firmware/personas/pal.core.rbf", names)
+            self.assertIn(f"{prefix}/firmware/playback.core.rbf", names)
+
 
 if __name__ == "__main__":
     unittest.main()

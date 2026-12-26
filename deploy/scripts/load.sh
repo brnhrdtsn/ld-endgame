@@ -3,6 +3,26 @@ set -eu
 cd /lib/firmware/endgame-linux-trial-v1
 grep -qw 'endgame.fabric_trial=1' /proc/cmdline
 sha256sum -c SHA256SUMS
+PERSONA="ntsc"
+if [ -r /var/lib/ld-endgame/persona ]; then
+    CANDIDATE=$(tr -d '\r\n ' < /var/lib/ld-endgame/persona)
+    case "$CANDIDATE" in
+        ''|*[!a-z0-9_-]*) ;;
+        *) PERSONA="$CANDIDATE" ;;
+    esac
+fi
+if [ -d personas ]; then
+    if [ ! -f "personas/${PERSONA}.core.rbf" ]; then
+        echo "Warning: persona '${PERSONA}' not installed, falling back to ntsc" >&2
+        PERSONA="ntsc"
+    fi
+    if [ -f "personas/${PERSONA}.core.rbf" ]; then
+        grep -q "  personas/${PERSONA}\.core\.rbf$" SHA256SUMS
+        ln -sfn "personas/${PERSONA}.core.rbf" playback.core.rbf.new
+        mv -f playback.core.rbf.new playback.core.rbf
+    fi
+fi
+printf '%s\n' "$PERSONA" > /run/endgame-persona
 modprobe stratix10-soc
 modprobe of-fpga-region
 region=/sys/firmware/devicetree/base/fpga-region
@@ -16,4 +36,4 @@ mkdir "$overlay"
 cat playback.dtbo > "$overlay/dtbo"
 test "$(cat "$overlay/status")" = applied
 test "$(cat /sys/class/fpga_manager/fpga0/state)" = operating
-echo 'Linux FPGA Manager configured the ld-endgame fabric'
+echo "Linux FPGA Manager configured the ld-endgame fabric (persona=${PERSONA})"

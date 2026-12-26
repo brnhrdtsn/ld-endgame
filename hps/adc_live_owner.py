@@ -40,9 +40,11 @@ def set_hdmi_audio_mode(mode, path=AUDIO_MODE_PATH, timeout=2.0):
 
 
 class TrackProbe:
-    """Read cumulative input-field, EFM section, and auto-detect flags at 1 Hz."""
+    """Read cumulative input-field, EFM section, and auto-detect flags."""
     FLAG_DTS_DETECTED = 1
     FLAG_AC3_LOCKED = 2
+    FLAG_AC3_ABSENT = 4
+    FLAG_EFM_ABSENT = 8
 
     def __init__(self, session=None):
         self.selected = None
@@ -87,6 +89,8 @@ class TrackProbe:
 
         dts_detected = bool(flags & self.FLAG_DTS_DETECTED)
         ac3_locked = bool(flags & self.FLAG_AC3_LOCKED)
+        ac3_absent = bool(flags & self.FLAG_AC3_ABSENT)
+        efm_absent = bool(flags & self.FLAG_EFM_ABSENT)
 
         # Immediate DTS-LD handoff inside digital EFM (protects against 14-bit hiss!)
         if source == 'digital' and dts_detected and preference in ('digital', 'auto'):
@@ -95,9 +99,17 @@ class TrackProbe:
         if source == 'ac3' and ac3_locked and preference == 'auto':
             self.selected = 'ac3'
             self.no_ac3 = 0
+        # Fast-reject AC-3 (~300 ms) when 2.88 MHz QPSK carrier is clearly absent over active video.
+        if preference == 'auto' and self.selected is None and source == 'ac3' and ac3_absent and not ac3_locked and fields >= 18:
+            self.ac3_checked = True
+            return True
         digital_present = source == 'digital' and sections > old_sections and not dts_detected
         if digital_present:
             self.selected = 'digital'
+        # Fast-reject Digital EFM (~500 ms) on analog-only discs once active video confirms zero EFM blocks.
+        if self.selected is None and source == 'digital' and efm_absent and not digital_present and not dts_detected and fields >= 30:
+            self.selected = 'analog'
+            return True
         if seq != old_seq + 1:
             self.no_fields = self.no_digital = self.no_ac3 = 0
             return False
@@ -275,7 +287,7 @@ def main():
                                     automatic_fallback=preference in ('digital', 'auto'), fallback=fallback,
                                     phase='running' if ready.exists() else 'starting',
                                     message=message)
-                            time.sleep(.25)
+                            time.sleep(.10 if (preference in ('digital', 'auto') and probe.selected is None) else .25)
                         if child.poll() not in (None, 0):
                             raise RuntimeError('ADC consumer exited; see adc.consumer.log')
                 except Exception as error:

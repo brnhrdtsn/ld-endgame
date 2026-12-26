@@ -51,7 +51,7 @@ struct ar_device {
 	bool opened, online;
 	bool has_video_rate, has_rf_correction, has_video_dnr, has_video_cti, has_audio_mode, has_vbi,
 	     has_video_deint, has_video_osd, has_rf_eq, has_phase2, has_video_zoom, has_video_cc_wss,
-	     has_video_health;
+	     has_video_health, has_video_snapshot;
 	u32 rf_eq_req, fm_wb_req, p2_ctrl_req;
 };
 
@@ -1237,6 +1237,142 @@ static DEVICE_ATTR_RW(audio_mode);
 static struct attribute *audio_mode_attrs[] = { &dev_attr_audio_mode.attr, NULL };
 static const struct attribute_group audio_mode_group = { .attrs = audio_mode_attrs };
 
+/* Single-lock batched snapshot of all non-destructive video/audio CSR telemetry.
+ * Replaces ~14 separate sysfs open/read/mutex round-trips per dashboard poll tick. */
+static ssize_t video_snapshot_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	int len = 0;
+
+	mutex_lock(&d->lock);
+	if (!d->online) {
+		mutex_unlock(&d->lock);
+		return -ENODEV;
+	}
+	if (d->has_video_rate) {
+		u32 v = readl(d->regs + VIDEO_RATE_OFFSET);
+		if ((v & ~3u) == VIDEO_RATE_KEY)
+			len += sysfs_emit_at(buf, len, "video_rate=%u %u\n", v & 1u, (v >> 1) & 1u);
+	}
+	if (d->has_rf_correction) {
+		u32 v = readl(d->regs + RF_CORRECTION_OFFSET);
+		if ((v & ~3u) == RF_CORRECTION_KEY)
+			len += sysfs_emit_at(buf, len, "rf_correction=%u %u\n", v & 1u, (v >> 1) & 1u);
+	}
+	if (d->has_video_dnr) {
+		u32 v = readl(d->regs + VIDEO_DNR_OFFSET);
+		if ((v & ~0xffffu) == VIDEO_DNR_KEY)
+			len += sysfs_emit_at(buf, len,
+					     "video_dnr=%u %u %u %u %u %u %u %u %u %u\n",
+					     v & 3u, (v >> 2) & 3u,
+					     (v >> 4) & 3u, (v >> 6) & 3u,
+					     (v >> 8) & 3u, (v >> 10) & 3u,
+					     (v >> 12) & 1u, (v >> 13) & 1u,
+					     (v >> 14) & 1u, (v >> 15) & 1u);
+	}
+	if (d->has_video_cti) {
+		u32 v = readl(d->regs + VIDEO_CTI_OFFSET);
+		if ((v & ~0xfu) == VIDEO_CTI_KEY)
+			len += sysfs_emit_at(buf, len, "video_cti=%u %u\n", v & 3u, (v >> 2) & 3u);
+	}
+	if (d->has_audio_mode) {
+		u32 v = readl(d->regs + AUDIO_MODE_OFFSET);
+		if ((v & ~0x1fu) == AUDIO_MODE_KEY)
+			len += sysfs_emit_at(buf, len, "audio_mode=%u %u %u\n",
+					     v & 3u, (v >> 2) & 3u, (v >> 4) & 1u);
+	}
+	if (d->has_video_osd && ar_osd_csr_present(d)) {
+		u32 v = readl(d->regs + VIDEO_OSD_OFFSET);
+		len += sysfs_emit_at(buf, len, "video_osd=%u %u\n", v & 1u, (v >> 1) & 1u);
+		len += sysfs_emit_at(buf, len, "video_cc_en=%u %u\n", (v >> 2) & 1u, (v >> 5) & 1u);
+		len += sysfs_emit_at(buf, len, "video_edge_mask=%u %u\n", (v >> 3) & 3u, (v >> 6) & 3u);
+	}
+	if (ar_vbi_csr_present(d)) {
+		if (d->has_vbi) {
+			u32 status = 0, w[6] = { 0 };
+			int i, err = ar_vbi_read_word(d, 0x0eu, &status);
+			for (i = 0; !err && i < 6; ++i)
+				err = ar_vbi_read_word(d, (u32)i, &w[i]);
+			if (!err)
+				len += sysfs_emit_at(buf, len,
+						     "vbi=%04x %02x %06x %06x %06x %06x %06x %06x\n",
+						     status & 0xffffu, (status >> 16) & 0x3fu,
+						     w[0], w[1], w[2], w[3], w[4], w[5]);
+		}
+		if (d->has_video_deint) {
+			u32 w = 0;
+			if (!ar_vbi_read_word(d, 0x07u, &w) && (w >> 20) == 0xdu)
+				len += sysfs_emit_at(buf, len, "video_deint=%u %u %u %u %u\n",
+						     (w >> 19) & 1u, (w >> 18) & 1u,
+						     (w >> 17) & 1u, (w >> 16) & 1u, w & 0xffffu);
+		}
+		if (d->has_rf_eq) {
+			u32 w[6] = { 0 };
+			int i, err = ar_vbi_read_word(d, 0x28u, &w[0]);
+			if (!err && ((w[0] >> 4) & 0xfu) == 0xeu) {
+				len += sysfs_emit_at(buf, len, "video_fm_wb=%u %u\n",
+						     (w[0] >> 2) & 1u, (w[0] >> 3) & 1u);
+				for (i = 1; !err && i < 6; ++i)
+					err = ar_vbi_read_word(d, 0x20u | (u32)i, &w[i]);
+				if (!err)
+					len += sysfs_emit_at(buf, len,
+							     "video_rf_eq=%u %u %u %u %u %u %d %d\n",
+							     w[0] & 1u, (w[0] >> 1) & 1u,
+							     (w[0] >> 8) & 0xffffu,
+							     w[1], w[2], w[3],
+							     ar_sign_extend_24(w[4]),
+							     ar_sign_extend_24(w[5]));
+			}
+		}
+		if (d->has_phase2) {
+			u32 w14 = 0, w15 = 0;
+			if (!ar_vbi_read_word(d, 0x26u, &w14) && (w14 >> 20) == 0x2u &&
+			    !ar_vbi_read_word(d, 0x27u, &w15))
+				len += sysfs_emit_at(buf, len,
+						     "video_phase2=%u %u %u %u %u %u %u %d %u %u %u %u %u %u\n",
+						     (w15 >> 20) & 1u,
+						     (w14 >> 15) & 1u, (w14 >> 16) & 1u,
+						     (w14 >> 17) & 1u, (w14 >> 18) & 1u,
+						     (d->p2_ctrl_req >> 8) & 0xfu,
+						     (w14 >> 14) & 1u,
+						     ar_sign_extend_6((w14 >> 8) & 0x3fu),
+						     w14 & 0xffu, (w14 >> 19) & 1u,
+						     (w15 >> 23) & 1u, (w15 >> 21) & 3u,
+						     (w15 >> 10) & 0x3ffu, w15 & 0x3ffu);
+		}
+		if (d->has_video_zoom) {
+			u32 w16 = 0;
+			if (!ar_vbi_read_word(d, 0x40u, &w16) && (w16 >> 20) == 0xau)
+				len += sysfs_emit_at(buf, len, "video_zoom=%u %u %u %u\n",
+						     (w16 >> 7) & 3u, w16 & 0x7fu,
+						     (w16 >> 16) & 3u, (w16 >> 9) & 0x7fu);
+		}
+		if (d->has_video_cc_wss) {
+			u32 w18 = 0;
+			if (!ar_vbi_read_word(d, 0x42u, &w18) && (w18 >> 20) == 0x5u)
+				len += sysfs_emit_at(buf, len, "video_wss=%u %u %04x\n",
+						     (w18 >> 19) & 1u, (w18 >> 14) & 0x1fu,
+						     w18 & 0x3fffu);
+		}
+		if (d->has_video_health) {
+			u32 w19 = 0, w20 = 0;
+			if (!ar_vbi_read_word(d, 0x43u, &w19) && (w19 >> 20) == 0xbu &&
+			    !ar_vbi_read_word(d, 0x44u, &w20) && (w20 >> 20) == 0xfu)
+				len += sysfs_emit_at(buf, len, "video_health=%u %d %u %u %u %u %u\n",
+						     (w19 >> 19) & 1u,
+						     (int)(s8)((w19 >> 11) & 0xffu),
+						     (w19 >> 6) & 0x1fu, (w19 >> 1) & 0x1fu,
+						     w19 & 1u,
+						     (w20 >> 16) & 0xfu, w20 & 0xffffu);
+		}
+	}
+	mutex_unlock(&d->lock);
+	return len;
+}
+static DEVICE_ATTR_RO(video_snapshot);
+static struct attribute *video_snapshot_attrs[] = { &dev_attr_video_snapshot.attr, NULL };
+static const struct attribute_group video_snapshot_group = { .attrs = video_snapshot_attrs };
+
 static int ar_open(struct inode *inode, struct file *file)
 {
 	struct ar_device *d = container_of(file->private_data, struct ar_device, misc);
@@ -1558,13 +1694,24 @@ static int ar_probe(struct platform_device *pdev)
 			d->has_video_health = true;
 		}
 	}
+	if (d->has_vbi || d->has_video_dnr || d->has_audio_mode) {
+		ret = sysfs_create_group(&d->dev->kobj, &video_snapshot_group);
+		if (ret)
+			goto remove_video_health_group;
+		d->has_video_snapshot = true;
+	}
 	ret = misc_register(&d->misc);
 	if (ret)
-		goto remove_video_health_group;
+		goto remove_video_snapshot_group;
 	/* Retain struct/MMIO across detach if an open FD still references d. */
 	get_device(d->dev);
 	return 0;
+remove_video_snapshot_group:
+	if (d->has_video_snapshot)
+		sysfs_remove_group(&d->dev->kobj, &video_snapshot_group);
 remove_video_health_group:
+	if (d->has_video_snapshot)
+		sysfs_remove_group(&d->dev->kobj, &video_snapshot_group);
 	if (d->has_video_health)
 		sysfs_remove_group(&d->dev->kobj, &video_health_group);
 remove_video_cc_wss_group:
@@ -1617,6 +1764,8 @@ static void ar_detach(struct platform_device *pdev)
 	struct ar_device *d = platform_get_drvdata(pdev);
 	bool busy;
 
+	if (d->has_video_snapshot)
+		sysfs_remove_group(&d->dev->kobj, &video_snapshot_group);
 	if (d->has_video_health)
 		sysfs_remove_group(&d->dev->kobj, &video_health_group);
 	if (d->has_video_cc_wss)

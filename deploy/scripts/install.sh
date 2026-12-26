@@ -115,11 +115,29 @@ done
 echo "=== 4. Installing FPGA fabric and Linux FPGA Manager loader ==="
 FW_DIR="/lib/firmware/endgame-linux-trial-v1"
 mkdir -p "$FW_DIR"
-install -m 644 firmware/playback.core.rbf "$FW_DIR/playback.core.rbf.new"
-mv -f "$FW_DIR/playback.core.rbf.new" "$FW_DIR/playback.core.rbf"
+if [ -d firmware/personas ]; then
+    mkdir -p "$FW_DIR/personas"
+    for rbf in firmware/personas/*.core.rbf; do
+        [ -f "$rbf" ] || continue
+        base=$(basename "$rbf")
+        install -m 644 "$rbf" "$FW_DIR/personas/${base}.new"
+        mv -f "$FW_DIR/personas/${base}.new" "$FW_DIR/personas/${base}"
+    done
+    if [ -f "$FW_DIR/personas/ntsc.core.rbf" ]; then
+        ln -sfn "personas/ntsc.core.rbf" "$FW_DIR/playback.core.rbf.new"
+        mv -f "$FW_DIR/playback.core.rbf.new" "$FW_DIR/playback.core.rbf"
+    else
+        install -m 644 firmware/playback.core.rbf "$FW_DIR/playback.core.rbf.new"
+        mv -f "$FW_DIR/playback.core.rbf.new" "$FW_DIR/playback.core.rbf"
+    fi
+    (cd "$FW_DIR" && sha256sum personas/*.core.rbf > SHA256SUMS)
+else
+    install -m 644 firmware/playback.core.rbf "$FW_DIR/playback.core.rbf.new"
+    mv -f "$FW_DIR/playback.core.rbf.new" "$FW_DIR/playback.core.rbf"
+    (cd "$FW_DIR" && sha256sum playback.core.rbf > SHA256SUMS)
+fi
 install -m 644 firmware/playback.dtbo "$FW_DIR/playback.dtbo"
 install -m 755 scripts/load.sh "$FW_DIR/load.sh"
-(cd "$FW_DIR" && sha256sum playback.core.rbf > SHA256SUMS)
 
 echo "=== 5. Installing runtime bundle, ETHADC sender, and boot scripts ==="
 BOOT_DIR="/opt/endgame-boot"

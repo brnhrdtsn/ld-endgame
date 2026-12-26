@@ -74,13 +74,18 @@ UI_HPS_PY = (
     "audio_playback_owner.py",
     "audio_selection.py",
     "audio_web.py",
+    "cea608_decoder.py",
+    "disc_health.py",
     "ethadc_control.py",
     "osd_renderer.py",
+    "persona.py",
     "rf_eq_solver.py",
     "rf_extent.py",
     "rf_snapshot.py",
     "rf_source_owner.py",
     "vbi_decoder.py",
+    "video_loops.py",
+    "web_assets.py",
 )
 
 EFM_HPS_PY = (
@@ -241,6 +246,7 @@ def package_release(
     core_rbf: Path,
     out_dir: Path,
     qspi_jic: Path | None = None,
+    extra_personas: dict[str, Path] | None = None,
 ) -> dict[str, Path]:
     missing = [name for name in REQUIRED_ARM64_ARTIFACTS if not (arm64_dir / name).is_file()]
     if missing:
@@ -249,6 +255,12 @@ def package_release(
         raise FileNotFoundError(f"Missing playback.core.rbf: {core_rbf}")
     if qspi_jic is not None and not qspi_jic.is_file():
         raise FileNotFoundError(f"Missing QSPI JIC: {qspi_jic}")
+    if extra_personas:
+        for pname, prbf in extra_personas.items():
+            if not re.match(r"^[a-z0-9][a-z0-9_-]{0,31}$", pname):
+                raise ValueError(f"Invalid persona name: {pname!r}")
+            if not Path(prbf).is_file():
+                raise FileNotFoundError(f"Missing persona RBF for {pname!r}: {prbf}")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     bundle_prefix = f"ld-endgame-{version}-de25-sd-bundle"
@@ -267,6 +279,12 @@ def package_release(
 
         # Firmware & boot files
         shutil.copy2(core_rbf, stage / "firmware" / "playback.core.rbf")
+        if extra_personas:
+            personas_dir = stage / "firmware" / "personas"
+            personas_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(core_rbf, personas_dir / "ntsc.core.rbf")
+            for pname, prbf in sorted(extra_personas.items()):
+                shutil.copy2(prbf, personas_dir / f"{pname}.core.rbf")
         shutil.copy2(arm64_dir / "playback.dtbo", stage / "firmware" / "playback.dtbo")
         shutil.copy2(arm64_dir / "boot.scr.uimg", stage / "boot" / "boot.scr.uimg")
 
@@ -351,8 +369,17 @@ def main(argv=None) -> None:
                         help="Directory containing compiled ARM64 .ko modules, audio decoders, .so libs, coeff.*, playback.dtbo, boot.scr.uimg")
     parser.add_argument("--core-rbf", required=True, type=Path, help="Path to verified playback.core.rbf")
     parser.add_argument("--qspi-jic", type=Path, default=None, help="Optional path to ld-endgame QSPI .jic image")
+    parser.add_argument("--persona", action="append", default=[], metavar="NAME=PATH",
+                        help="Optional additional FPGA persona .core.rbf (e.g. pal=/path/to/pal.core.rbf)")
     parser.add_argument("--out-dir", required=True, type=Path, help="Destination directory for release assets")
     args = parser.parse_args(argv)
+
+    extra_personas: dict[str, Path] = {}
+    for spec in args.persona:
+        if "=" not in spec:
+            parser.error(f"--persona expects NAME=PATH, got {spec!r}")
+        pname, ppath = spec.split("=", 1)
+        extra_personas[pname.strip()] = Path(ppath.strip())
 
     artifacts = package_release(
         version=args.version,
@@ -361,6 +388,7 @@ def main(argv=None) -> None:
         core_rbf=args.core_rbf,
         out_dir=args.out_dir,
         qspi_jic=args.qspi_jic,
+        extra_personas=extra_personas or None,
     )
     print("Release packaged and hygiene-audited cleanly:")
     for key, path in artifacts.items():

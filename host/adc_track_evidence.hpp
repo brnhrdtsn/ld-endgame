@@ -17,8 +17,11 @@ class AdcTrackEvidence {
 public:
     static constexpr uint32_t kFlagDtsDetected = 1u << 0;
     static constexpr uint32_t kFlagAc3Locked   = 1u << 1;
+    static constexpr uint32_t kFlagAc3Absent   = 1u << 2;
+    static constexpr uint32_t kFlagEfmAbsent   = 1u << 3;
 
     explicit AdcTrackEvidence(uint64_t session) : session(session) {}
+    uint64_t field_count() const { return fields; }
     void timing(const audio_timing::Event& e) {
         if (!e.startup() && (e.flags & 0x22) == 0x22) ++fields;
     }
