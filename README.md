@@ -19,7 +19,8 @@ Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-
   │     ─► Sub-Pixel Y/C Auto-Align ─► Wide-I / Narrow-Q Chroma LPF
   │     ─► 240 MHz Adaptive FM Luma DNR (3-line detail guard) + 13-tap Rim-Guided De-Halo + CfL Chroma-SR
   │     ─► 10-bit YCbCr 4:4:4 DDR Framebuffer ─► 2:3 IVTC Weave + Per-Row 60i / 3-Field BWDIF v7 Fallback
-  │     ─► Direct720 Q12 Lanczos-2 (4:3 / 16:9 Letterbox + Pan / 16:9 Squeeze) + AR + Bayer ─► OSD ─► 720p59.94 HDMI (ADV7513)
+  │     ─► Direct720 Q12 Lanczos-2 (4:3 / 16:9 Letterbox + Pan / 16:9 WSS Auto-Squeeze) + AR + Bayer
+  │     ─► Overscan Edge Mask + Unified OSD / Line 21 CEA-608 CC ─► 720p59.94 HDMI (ADV7513, Live AVI Aspect)
   │
   ├─► Analog FM Stereo (Dual-Mono/CX14) / EFM Digital PCM / AC-3 RF (2.0/5.1) / DTS-LD (2.0/5.1)
   │     ─► HPS ARM64 Linux (6.12.11, Live Lip-Sync & 5 Hz VU Telemetry) ─► Clock-Matched HDMI I2S (44.1 / 48 kHz muxed MCLK)
@@ -33,16 +34,16 @@ Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-
 ## Key Features
 
 - **RF Front-End & Real-time 3D Comb / TBC (`v1.1.0`):** Blind color-burst 17-tap RF dispersion Auto-EQ (canceling per-disc differential phase), 5.4 MHz wideband post-FM IIR, RF audio sideband canceller, adaptive RF dropout bridge, closed-loop predicted-pilot TBC with WLS 32-tap fractional-delay ROM (`fpga/data/coefficients.bin`, live crosshatch straightness `0.0044 px` RMS), and full 240 MHz 12-slot 3D comb with 2:3 cadence duplicate-field awareness, chroma-guarded VLP, phasor + 1-sided serif rescue, and 5-field Y/C-NR.
-- **Chroma & Cleanup Engine (`v1.1.0`):** Sub-pixel Y/C delay auto-aligner, asymmetric Wide-I / Narrow-Q chroma demodulation, 13-tap matched-LPF Chroma-from-Luma edge sharpening, **Adaptive FM Luma DNR** (auto-calibrated to each disc's blanking noise floor with a 3-line vertical detail guard), and strictly additive 13-tap rim-guided dark-halo removal.
-- **10-bit Broadcast Deinterlacing & 3-Mode Scaling (`v1.2.0`):** Full 10-bit YCbCr 4:4:4 DDR framebuffer + scaler path, 2:3 film IVTC weave with per-row 60i detection, 3-field BWDIF v7 fallback (live mode + fallback counter on web UI & OSD), and Direct720 Q12 Lanczos-2 + anti-ringing scaling with Bayer dither to 720p59.94 across **3 frame-atomic aspect modes**: **4:3 Normal** (`960×720` pillarboxed), **16:9 Letterbox Zoom** (`1280×720` full-width with `-60..+60` line vertical subtitle pan and windowed DDR fetch), and **16:9 Squeeze LD** (anamorphic full `480→720` vertical height).
-- **Full LaserDisc Audio Suite (`v1.2.0`):** Glitch-free 44.1 kHz / 48 kHz muxed MCLK supporting analog FM stereo (with Philips VBI-driven CX noise reduction and live click-free **Dual-Mono / Commentary** channel routing: `Stereo`, `Left / Ch 1`, `Right / Ch 2`), EFM digital PCM stereo, AC-3 RF (2.0 LPCM or 5.1 IEC 61937 bitstream @ 48 kHz), and DTS-LD (2.0 LPCM or 5.1 bitstream), plus live click-free **Lip-Sync Delay (`-40..+150 ms`)** across all 4 decoders with zero restart and **5 Hz live Audio Health / Stereo Peak & RMS VU / CX14 gain-reduction telemetry**.
-- **Standalone Appliance UX:** Cold-boots directly from onboard QSPI flash + microSD (`SW5`: `OFF / ON / ON`) with no PC attached. Unified HDMI text OSD (`fpga/rtl/video_text_osd.sv`) displays top-right **`ld-endgame`** + amber **`Booting...`** during startup, transitioning automatically to the live cyan **`<ip>:8080`** web address once ready, plus a web-toggleable live status overlay (CAV frame / CLV timecode, chapter, side, CX, IVTC/BWDIF mode & fallbacks, audio track, DNR/CTI).
-- **Browser Control Dashboard (`hps/audio_web.py`):** One-tap picture presets (**Default**, **Noisy CLV**, **Animation**, **Pure Raw**, preserving NTSC black-level setup), **Display Aspect / Zoom** + **Vertical Subtitle Pan** slider, live **Signal health** panel with a 60-second rolling SVG sparkline (blanking noise floor, RF dispersion sideband balance/phase, Y/C alignment, and RF audio sideband canceller lock), live **Audio health & levels** panel (stereo Peak/RMS VU bars, CBS CX14 gain reduction, codec lock & error counters), audio source preference, **Analog Channel** router, **Lip-Sync Delay** slider, resampler quality, AC-3/DTS output mode, CX expander, RF Auto-EQ, 5.4 MHz wideband FM, advanced PQ controls (RF audio sideband canceller, Y/C align, Wide-I/Narrow-Q, Chroma-from-Luma, Adaptive FM Luma DNR), Y/C DNR, de-halo, CTI, RF MTF, 0 IRE setup, live Philips VBI readout, IVTC/BWDIF fallback counter + reset, HDMI OSD toggle, and ETHADC UDP streaming.
+- **Chroma & Cleanup Engine (`v1.1.0` / `v1.3.0`):** Vector-edge sub-pixel Y/C delay auto-aligner, asymmetric Wide-I / Narrow-Q chroma demodulation, 13-tap matched-LPF Chroma-from-Luma edge sharpening, **Adaptive FM Luma DNR** (auto-calibrated to each disc's blanking noise floor with a 3-line vertical detail guard), and strictly additive 13-tap rim-guided dark-halo removal.
+- **10-bit Broadcast Deinterlacing, 3-Mode Scaling & VBI Automation (`v1.2.0` / `v1.3.0`):** Full 10-bit YCbCr 4:4:4 DDR framebuffer + scaler path, 2:3 film IVTC weave with per-row 60i detection, 3-field BWDIF v7 fallback (live mode + fallback counter on web UI & OSD), Direct720 Q12 Lanczos-2 + anti-ringing scaling with Bayer dither to 720p59.94 across **3 frame-atomic aspect modes** (**4:3 Normal** `960×720`, **16:9 Letterbox Zoom** `1280×720` with `-60..+60` line vertical subtitle pan, and **16:9 Squeeze LD** anamorphic `480→720`), **Line 20 WSS Auto-Squeeze LD** with live **HDMI AVI InfoFrame** aspect signaling (`4:3` ↔ `16:9`, zero video interruption), **Overscan Edge Mask** (`Off / Light / Med / Heavy`), **Line 21 CEA-608 Closed Captions** (`CC1–CC4` bottom-screen HDMI overlay), and **Auto NTSC-J / US Black-Level (`0 IRE`) detection** + **Disc Health Logger** (`JSON` / `CSV` export).
+- **Full LaserDisc Audio Suite (`v1.2.0` / `v1.3.0`):** Fast `Auto` track probe (`~0.5 s` carrier-absence reject for AC-3 RF & EFM with VBI Lead-In/CAV Still guard), glitch-free 44.1 kHz / 48 kHz muxed MCLK supporting analog FM stereo (Philips VBI-driven CX14 with 3 s dropout holdover + click-free **Dual-Mono / Commentary** routing: `Stereo`, `Left / Ch 1`, `Right / Ch 2`), EFM digital PCM stereo, AC-3 RF (2.0 LPCM with exact `48k→44.0979k` rate matching or 5.1 IEC 61937 bitstream @ 48 kHz), and DTS-LD (2.0 LPCM or 5.1 bitstream, including legacy 1997–1999 14-bit `FSIZE` compatibility), plus click-free **Lip-Sync Delay (`-40..+150 ms`)** across all 4 decoders and **5 Hz live Audio Health / Stereo Peak & RMS VU / CX14 telemetry**.
+- **Standalone Appliance UX & Multi-Persona Boot (`v1.3.0`):** Cold-boots directly from onboard QSPI flash + microSD (`SW5`: `OFF / ON / ON`) with multi-persona FPGA loader support ([`docs/multi-persona-architecture.md`](docs/multi-persona-architecture.md)). Unified HDMI text OSD (`fpga/rtl/video_text_osd.sv`) displays top-right **`ld-endgame`** + amber **`Booting...`** during startup, transitioning automatically to the live cyan **`<ip>:8080`** web address once ready, plus a web-toggleable live status overlay and bottom CEA-608 caption rows.
+- **Browser Control Dashboard (`hps/audio_web.py`, single-lock `video_snapshot`):** One-tap picture presets (**Default**, **Noisy CLV**, **Animation**, **Pure Raw**, preserving NTSC black-level setup), **Display Aspect / Zoom** + **Vertical Subtitle Pan** + **Auto-Squeeze LD (WSS)** + **Overscan Edge Mask**, **Closed Captions (`CC1–CC4`)**, live **Signal health** panel with a 60-second rolling SVG sparkline and **Disc Health Report (`JSON` / `CSV`)** export, live **Audio health & levels** panel (stereo Peak/RMS VU bars, CBS CX14 gain reduction, codec lock & error counters), **Auto NTSC-J / US 0 IRE** black-level detection, audio source preference, **Analog Channel** router, **Lip-Sync Delay** slider, resampler quality, AC-3/DTS output mode, CX expander, RF Auto-EQ, 5.4 MHz wideband FM, advanced PQ toggles, Y/C DNR, de-halo, CTI, RF MTF, live Philips VBI readout, IVTC/BWDIF fallback counter + reset, HDMI OSD toggle, and ETHADC UDP streaming.
 
 ### Mobile Web Dashboard (`http://<device-ip>:8080`)
 
 <p align="center">
-  <img src="docs/images/web-dashboard-mobile.png" alt="ld-endgame v1.2 mobile web dashboard showing Playback Status, live Signal Health with 60s sparkline, Audio Health and Stereo VU meters, HPS CPU usage, Picture Cleanup with Presets and 3-mode Display Aspect/Zoom, HDMI OSD toggle, Audio Settings with Dual-Mono and Lip-Sync controls, and ETHADC streaming" width="840">
+  <img src="docs/images/web-dashboard-mobile.png" alt="ld-endgame v1.3 mobile web dashboard showing Playback Status, live Signal Health with 60s sparkline and Disc Health export, Audio Health and Stereo VU meters, HPS CPU usage, Picture Cleanup with Presets and Auto NTSC-J/US black-level detection, HDMI OSD and CEA-608 Closed Captions, HDMI Output with 3-mode Aspect/Zoom, WSS Auto-Squeeze, and Overscan Edge Mask, Audio Settings with Dual-Mono and Lip-Sync controls, and ETHADC streaming" width="840">
 </p>
 
 ---
@@ -98,20 +99,20 @@ https://github.com/user-attachments/assets/86f39d87-70ea-44ce-b122-7c756ee33b0d
 
 ---
 
-## Verified FPGA Fit & Signoff (`v1.2.0`, 2026-12-23)
+## Verified FPGA Fit & Signoff (`v1.3.0`, 2026-12-26)
 
-Canonical project: [`fpga/audio_video_board.qpf`](fpga/audio_video_board.qpf) (Quartus Prime Pro **26.1.1**, `SEED 17`, 100% relative paths, zero redistributed Intel/Altera generated RTL — see [`fpga/README.md`](fpga/README.md)).
+Canonical project: [`fpga/audio_video_board.qpf`](fpga/audio_video_board.qpf) (Quartus Prime Pro **26.1.1**, `SEED 29`, 100% relative paths, zero redistributed Intel/Altera generated RTL — see [`fpga/README.md`](fpga/README.md)).
 
 | Metric | Measured | Device Limit | Status |
 |---|---|---|---|
-| ALMs | 43,013 | 46,800 (92%, 3,787 free) | PASS |
-| LABs | 4,663 (`38` MLABs) | 4,680 (100%, 17 free) | PASS |
-| M20K RAM blocks | 319 | 358 (89%, 39 free) | PASS |
+| ALMs | 43,782 | 46,800 (94%, 3,018 free) | PASS |
+| LABs | 4,674 (`34` MLABs) | 4,680 (100%, 6 free) | PASS |
+| M20K RAM blocks | 322 | 358 (90%, 36 free) | PASS |
 | Physical DSP Blocks Needed | 153 | 188 (81%, 35 free) | PASS |
 | IOPLLs | 7 | 11 (5/5 HVIO) | PASS |
-| Worst setup slack (`240 / 80 / 155 / 74.17 / 100 MHz`) | `+0.033 / +0.385 / +1.423 / +4.202 / +2.662 ns` | `≥ 0.000 ns` (`0.000 ns` TNS) | PASS |
-| Post-fit timing & CDC signoff (`signoff.tcl`) | `0` STA violations, `0` unconstrained paths, `0` `Warning (16788)` | PASS | PASS |
-| Standalone QSPI cold boot (`MSEL=001` AS Fast) | `0xC0000089`, `fpga0=operating`, 4/4 services active | Zero errors | VERIFIED |
+| Worst setup slack (`240 / 80 / 155 / 74.17 / 100 MHz`) | `+0.055 / +0.396 / +1.586 / +4.012 / +2.093 ns` | `≥ 0.000 ns` (`0.000 ns` TNS) | PASS |
+| Post-fit timing & CDC signoff (`signoff.tcl`) | `0` STA violations, `0` unconstrained paths, `0` `Warning (16788)`, `0 / 7` Expanded CDC rules failed | PASS | PASS |
+| Standalone QSPI cold boot (`MSEL=001` AS Fast) | `0xC0000089`, `fpga0=operating`, 4/4 services active, HPS IO Hash unchanged (`2C6BA7E8...`) | Zero errors | VERIFIED |
 
 ---
 
@@ -159,7 +160,7 @@ python -m host.tcp_recording --bind 127.0.0.1 --port 9900 --output-dir ./capture
 ## Quick Start & Regression Tests
 
 ### 1. Production RTL Simulation + HPS/Host Python Tests (Windows + Questa FSE)
-Runs all **51 self-checking Questa testbenches** against `fpga/rtl/` plus **171 Windows Python unit tests**:
+Runs all **44 self-checking Questa testbenches** against `fpga/rtl/` plus **192 Windows Python unit tests**:
 ```powershell
 ./scripts/run_sim.ps1 -ProductionOnly
 ```
@@ -175,7 +176,7 @@ python -m unittest scripts.test_hdmi_pq_metrics -v
 ```
 
 ### 4. Linux Drivers, C/C++ UBSan, Native Libs & ARM64 Kernel Modules (Linux / WSL)
-Runs 6 C driver/ring UBSan suites, 2 UAPI header checks, 7 C++20 audio/DMA UBSan suites, native `ethadc_packets.so` / `rf_live_pack.so` builds + 88 POSIX Python tests, and (when `KDIR` is set) `W=1 -Werror` out-of-tree ARM64 `.ko` builds:
+Runs 6 C driver/ring UBSan suites, 2 UAPI header checks, 7 C++20 audio/DMA UBSan suites (+ AC-3 RF & DTS-LD UBSan suites), native `ethadc_packets.so` / `rf_live_pack.so` builds + 108 POSIX Python tests, and (when `KDIR` is set) `W=1 -Werror` out-of-tree ARM64 `.ko` builds:
 ```sh
 bash scripts/check_linux_driver.sh
 # With the pinned Terasic DE25 ARM64 kernel tree (hps/linux/de25-bsp.json):
