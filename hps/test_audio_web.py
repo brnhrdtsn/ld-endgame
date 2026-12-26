@@ -1235,4 +1235,101 @@ class WebTests(unittest.TestCase):
         for marker in (b"/api/video-ire0-auto", b"/api/disc-health/reset"):
             self.assertIn(marker, js)
 
+    def test_audit_regressions_wss_idle_telemetry_osd_and_dts_probe(self):
+        tmp = Path(self.tmp.name)
+        # 1. Auto-Squeeze must respect manual zoom override AND preserve saved mode 2
+        zoom_path = tmp / "video_zoom"
+        zoom_path.write_text("0 60 0 60\n")
+        wss_path = tmp / "video_wss"
+        wss_path.write_text("1 1 0001\n")  # 16:9 squeeze
+        deint_path = tmp / "video_deint"
+        deint_path.write_text("1 1 1 1 0\n")  # active=1
+        health_path = tmp / "video_health"
+        health_path.write_text("1 30 0 24 0 0 0\n")
+        osd_path = tmp / "video_osd"
+        osd_path.write_text("0 0\n")
+        osd_cells = tmp / "video_osd_cells"
+        tel_path = tmp / "audio.telemetry"
+
+        self.server.video_zoom_path = zoom_path
+        self.server.video_wss_path = wss_path
+        self.server.video_deint_path = deint_path
+        self.server.video_health_path = health_path
+        self.server.video_osd_path = osd_path
+        self.server.video_osd_cells_path = osd_cells
+        self.server.audio_telemetry_path = tel_path
+
+        token = json.loads(self.request("GET", "/api/status")[1])["token"]
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": token}
+        orig_write = Path.write_text
+        osd_writes = []
+        def fake_write(p, text, *a, **kw):
+            if p == zoom_path:
+                m, vs = text.strip().split()
+                return orig_write(p, f"{m} {vs} {m} {vs}\n", *a, **kw)
+            if p == osd_cells:
+                osd_writes.append(text)
+            return orig_write(p, text, *a, **kw)
+
+        with patch.object(Path, "write_text", fake_write):
+            # Engage Auto-Squeeze after 3 polls
+            for _ in range(3):
+                self.server.poll_video_wss()
+            self.assertTrue(self.server._wss_auto_engaged)
+            self.assertEqual(self.server.video_zoom()["mode_requested"], 2)
+
+            # Manual override back to 4:3 (0) must stick across subsequent WSS polls
+            code, _ = self.request("POST", "/api/video-zoom", '{"mode":0}', headers)
+            self.assertEqual(code, 200)
+            for _ in range(5):
+                self.server.poll_video_wss()
+            self.assertEqual(self.server.video_zoom()["mode_requested"], 0)
+            self.assertFalse(self.server._wss_auto_engaged)
+
+            # Saved mode 2 (manual Squeeze) must NOT be reverted to 0 when WSS disappears
+            code, _ = self.request("POST", "/api/video-zoom", '{"mode":2}', headers)
+            self.assertEqual(code, 200)
+            for _ in range(4):
+                self.server.poll_video_wss()
+            self.assertFalse(self.server._wss_auto_engaged)
+            wss_path.write_text("0 1 00000\n")
+            for _ in range(4):
+                self.server.poll_video_wss()
+            self.assertEqual(self.server.video_zoom()["mode_requested"], 2)
+
+            # 2. Idle video (deint active=0) must pause DiscHealthLogger even if ped_valid stays 1
+            self.server.disc_health.reset()
+            self.server.poll_video_health(log_sample=True)
+            self.assertEqual(self.server.disc_health.summary()["samples"], 1)
+            deint_path.write_text("0 0 0 0 0\n")
+            for _ in range(3):
+                self.server.poll_video_health(log_sample=True)
+            self.assertEqual(self.server.disc_health.summary()["samples"], 1)
+
+            # 3. Idle-only OSD refresh must skip redundant MMIO writes when web IP is unchanged
+            self.server.push_osd_cells(force=True, web_address="192.168.1.150:8080", idle_only=True)
+            n0 = len(osd_writes)
+            self.server.push_osd_cells(force=False, web_address="192.168.1.150:8080", idle_only=True)
+            self.assertEqual(len(osd_writes), n0)
+            self.server.push_osd_cells(force=False, web_address="192.168.1.151:8080", idle_only=True)
+            self.assertEqual(len(osd_writes), n0 + 1)
+
+        # 4. audio_telemetry rejects future timestamps (backward NTP step)
+        import time
+        tel_path.write_text(json.dumps({"ts": time.time() + 100.0, "source": "ac3"}))
+        self.assertIsNone(self.server.audio_telemetry())
+        tel_path.write_text(json.dumps({"ts": time.time(), "source": "ac3"}))
+        self.assertIsNotNone(self.server.audio_telemetry())
+
+        # 5. TrackProbe keeps DTS active when sections advance even if video fields == 0
+        from hps.adc_live_owner import TrackProbe
+        ev = tmp / "adc.track"
+        probe = TrackProbe()
+        probe.selected = "dts"
+        probe.start_session(10)
+        for seq in range(1, 6):
+            ev.write_text(f"10 {seq} 0 {seq * 50} 0\n")
+            self.assertFalse(probe.switch(ev, "dts", "auto"))
+        self.assertEqual(probe.selected, "dts")
+
 if __name__ == "__main__": unittest.main()

@@ -752,7 +752,7 @@ async function applyDnr(){
     const wantAuto=si.value==='auto';
     const payload={y_mode:Number(sy.value),c_mode:Number(sc.value),dehalo_mode:Number(sd.value),rf_mtf_mode:Number(sm.value)};
     if(!wantAuto)payload.ire0_mode=Number(si.value);
-    if(wantAuto){
+    if(wantAuto && !lastIre0Auto){
       const ra=await fetch('/api/video-ire0-auto',{method:'POST',
         headers:{'Content-Type':'application/json','X-Endgame-Token':token},
         body:JSON.stringify({enabled:true})});
@@ -1571,12 +1571,16 @@ class Server(ThreadingHTTPServer):
         self._wss_squeeze_hits = 0
         self._wss_clear_hits = 0
         self._wss_auto_engaged = False
+        self._wss_manual_override = False
         self._wss_saved_zoom_mode = None
         self._wss_last = None
         self.audio_ctrl_path = audio_ctrl_path
         self.audio_ctrl_lock = threading.Lock()
         self.audio_telemetry_path = audio_telemetry_path
         self.web_address_fn = web_address_fn
+        self._cached_web_addr = None
+        self._cached_web_addr_ts = 0.0
+        self._osd_last_web_addr = None
         self._osd_last_payload = None
         self._osd_stop = threading.Event()
         self._osd_thread = None
@@ -1594,10 +1598,16 @@ class Server(ThreadingHTTPServer):
         self.restore_video_health()
         self.write_audio_ctrl()
 
-    def current_web_address(self):
+    def current_web_address(self, force=False):
         if self.web_address_fn is not None:
             return self.web_address_fn()
-        return format_web_address(detect_local_ipv4(), self.server_port)
+        now = time.monotonic()
+        if not force and self._cached_web_addr_ts > 0.0 and (now - self._cached_web_addr_ts) < 5.0:
+            return self._cached_web_addr
+        addr = format_web_address(detect_local_ipv4(), self.server_port)
+        self._cached_web_addr = addr
+        self._cached_web_addr_ts = now
+        return addr
 
     def ensure_osd_thread(self):
         if self._osd_thread is None or not self._osd_thread.is_alive():
@@ -1714,17 +1724,26 @@ class Server(ThreadingHTTPServer):
             except OSError:
                 pass
 
-    def push_osd_cells(self, force=False):
-        payload = render_osd_payload(
-            self.vbi(), self.video_deint(), self.settings.status(),
-            self.video_dnr(), self.video_cti(),
-            web_address=self.current_web_address(),
-        )
+    def push_osd_cells(self, force=False, web_address=None, idle_only=False):
+        if web_address is None:
+            web_address = self.current_web_address(force=force)
+        if idle_only and not force and web_address == self._osd_last_web_addr and self._osd_last_payload is not None:
+            return
+        if idle_only:
+            payload = render_osd_payload(None, None, None, None, None, web_address=web_address)
+        else:
+            payload = render_osd_payload(
+                self.vbi(), self.video_deint(), self.settings.status(),
+                self.video_dnr(), self.video_cti(),
+                web_address=web_address,
+            )
         if not force and payload == self._osd_last_payload:
+            self._osd_last_web_addr = web_address
             return
         try:
             self.video_osd_cells_path.write_text(payload)
             self._osd_last_payload = payload
+            self._osd_last_web_addr = web_address
         except OSError:
             pass
 
@@ -1781,7 +1800,14 @@ class Server(ThreadingHTTPServer):
             except OSError:
                 pass
 
+    def _video_signal_active(self):
+        deint = self.video_deint()
+        if deint is None:
+            return True
+        return bool(deint.get("active", True))
+
     def poll_video_cc(self):
+        video_active = self._video_signal_active()
         with self.video_cc_lock:
             try:
                 raw = self.video_cc_path.read_text()
@@ -1791,6 +1817,7 @@ class Server(ThreadingHTTPServer):
             if parsed is None:
                 return
             present, pairs = parsed
+            present = bool(present and video_active)
             changed = False
             now = time.monotonic()
             if self.settings.cc_mode != "off":
@@ -1811,6 +1838,8 @@ class Server(ThreadingHTTPServer):
             return
         if wss is None:
             return
+        if not self._video_signal_active():
+            wss = dict(wss, valid=False, is_squeeze=False)
         self._wss_last = wss
         if not self.settings.auto_squeeze:
             self._wss_squeeze_hits = 0
@@ -1819,32 +1848,33 @@ class Server(ThreadingHTTPServer):
         if wss["valid"] and wss["is_squeeze"]:
             self._wss_squeeze_hits += 1
             self._wss_clear_hits = 0
-            if self._wss_squeeze_hits >= 3 and not self._wss_auto_engaged:
+            if self._wss_squeeze_hits >= 3 and not self._wss_auto_engaged and not self._wss_manual_override:
                 with self.video_zoom_lock:
-                    cur = self.zoom_state(self.video_zoom_path)
-                    if cur is not None and cur["mode_requested"] != 2:
-                        self._wss_saved_zoom_mode = cur["mode_requested"]
-                        try:
-                            self.video_zoom_path.write_text(f"2 {cur['vstart_requested']}\n")
-                            self._wss_auto_engaged = True
-                        except OSError:
-                            pass
-                    elif cur is not None and cur["mode_requested"] == 2:
-                        self._wss_auto_engaged = True
+                    if not self._wss_auto_engaged and not self._wss_manual_override:
+                        cur = self.zoom_state(self.video_zoom_path)
+                        if cur is not None and cur["mode_requested"] != 2:
+                            self._wss_saved_zoom_mode = cur["mode_requested"]
+                            try:
+                                self.video_zoom_path.write_text(f"2 {cur['vstart_requested']}\n")
+                                self._wss_auto_engaged = True
+                            except OSError:
+                                pass
         else:
             self._wss_clear_hits += 1
             self._wss_squeeze_hits = 0
-            if self._wss_clear_hits >= 3 and self._wss_auto_engaged:
-                restore_mode = 0 if self._wss_saved_zoom_mode is None else self._wss_saved_zoom_mode
+            if self._wss_clear_hits >= 3:
                 with self.video_zoom_lock:
-                    cur = self.zoom_state(self.video_zoom_path)
-                    if cur is not None:
-                        try:
-                            self.video_zoom_path.write_text(f"{restore_mode} {cur['vstart_requested']}\n")
-                        except OSError:
-                            pass
-                self._wss_auto_engaged = False
-                self._wss_saved_zoom_mode = None
+                    self._wss_manual_override = False
+                    if self._wss_auto_engaged:
+                        restore_mode = self.settings.zoom_mode if self._wss_saved_zoom_mode is None else self._wss_saved_zoom_mode
+                        cur = self.zoom_state(self.video_zoom_path)
+                        if cur is not None:
+                            try:
+                                self.video_zoom_path.write_text(f"{restore_mode} {cur['vstart_requested']}\n")
+                            except OSError:
+                                pass
+                        self._wss_auto_engaged = False
+                        self._wss_saved_zoom_mode = None
 
     def restore_video_health(self):
         try:
@@ -1861,25 +1891,30 @@ class Server(ThreadingHTTPServer):
             health = parse_video_health_sysfs(self.video_health_path.read_text())
         except OSError:
             health = None
+        deint = self.video_deint()
+        video_active = (deint is None) or bool(deint.get("active", True))
         if health is not None:
+            if not video_active:
+                health = dict(health, ped_valid=False)
             self._video_health_last = health
-            if self.settings.ire0_auto:
+            if video_active and self.settings.ire0_auto:
                 with self.video_health_lock:
                     target = self.auto_ire0_ctrl.observe(health, self.settings.ire0)
                 if target is not None:
                     with self.video_dnr_lock:
-                        cur = self.dnr_state(self.video_dnr_path)
-                        if cur is not None and cur["ire0_requested"] != target:
-                            try:
-                                self.video_dnr_path.write_text(
-                                    f"{cur['y_requested']} {cur['c_requested']} "
-                                    f"{cur['dehalo_requested']} {cur['rf_mtf_requested']} {target}\n"
-                                )
-                                self.settings.save(ire0=target)
-                            except OSError:
-                                pass
+                        if self.settings.ire0_auto:
+                            cur = self.dnr_state(self.video_dnr_path)
+                            if cur is not None and cur["ire0_requested"] != target:
+                                try:
+                                    self.video_dnr_path.write_text(
+                                        f"{cur['y_requested']} {cur['c_requested']} "
+                                        f"{cur['dehalo_requested']} {cur['rf_mtf_requested']} {target}\n"
+                                    )
+                                    self.settings.save(ire0=target)
+                                except OSError:
+                                    pass
         if log_sample:
-            if health is not None and not health["ped_valid"]:
+            if not video_active or (health is not None and not health["ped_valid"]):
                 self.disc_health.pause_idle(health)
             else:
                 phase2 = self.video_phase2()
@@ -1890,7 +1925,7 @@ class Server(ThreadingHTTPServer):
                         phase2=phase2,
                         rf_eq=rf_eq,
                         vbi=self.vbi(),
-                        deint=self.video_deint(),
+                        deint=deint,
                         audio=self.audio_telemetry(),
                     )
 
@@ -1910,14 +1945,16 @@ class Server(ThreadingHTTPServer):
             # Refresh top status OSD at ~3.3 Hz when enabled, or Row 3 idle IP every 2 s when off
             if self.settings.osd:
                 if tick % 3 == 0:
+                    web_addr = self.current_web_address()
                     with self.video_osd_lock:
                         state = self.switch_state(self.video_osd_path)
                         if state is not None and state["requested"]:
-                            self.push_osd_cells(force=False)
+                            self.push_osd_cells(force=False, web_address=web_addr, idle_only=False)
             elif tick % 20 == 0:
+                web_addr = self.current_web_address()
                 with self.video_osd_lock:
                     if self.switch_state(self.video_osd_path) is not None:
-                        self.push_osd_cells(force=False)
+                        self.push_osd_cells(force=False, web_address=web_addr, idle_only=True)
 
     def restore_video_cti(self):
         with self.video_cti_lock:
@@ -1978,7 +2015,7 @@ class Server(ThreadingHTTPServer):
                 parent = self.audio_ctrl_path.parent
                 if not parent.exists():
                     return
-                tmp = self.audio_ctrl_path.with_name(self.audio_ctrl_path.name + ".tmp")
+                tmp = self.audio_ctrl_path.with_name(f"{self.audio_ctrl_path.name}.{os.getpid()}.tmp")
                 tmp.write_text(f"analog_channel={self.settings.analog_channel}\nlip_sync_ms={self.settings.lip_sync_ms}\n")
                 os.replace(tmp, self.audio_ctrl_path)
             except OSError:
@@ -1990,7 +2027,7 @@ class Server(ThreadingHTTPServer):
     def audio_telemetry(self):
         try:
             data = json.loads(self.audio_telemetry_path.read_text())
-            if isinstance(data, dict) and "ts" in data and (time.time() - float(data["ts"])) <= 3.0:
+            if isinstance(data, dict) and "ts" in data and -3.0 <= (time.time() - float(data["ts"])) <= 3.0:
                 return data
         except (OSError, ValueError, TypeError):
             pass
@@ -2381,12 +2418,12 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError:
                         return self.reply(503, {'error': 'On-screen display write failed'})
                     state = self.server.switch_state(path)
-                if state is None or state['requested'] != (1 if want else 0):
-                    return self.reply(503, {'error': 'On-screen display readback failed'})
-                try:
-                    self.server.settings.save(osd=want)
-                except OSError:
-                    return self.reply(503, {'error': 'Could not persist on-screen display setting'})
+                    if state is None or state['requested'] != (1 if want else 0):
+                        return self.reply(503, {'error': 'On-screen display readback failed'})
+                    try:
+                        self.server.settings.save(osd=want)
+                    except OSError:
+                        return self.reply(503, {'error': 'Could not persist on-screen display setting'})
                 return self.reply(200, state)
             if self.path == '/api/video-cc':
                 if not isinstance(data, dict) or set(data) != {'mode'} or data['mode'] not in CC_MODES:
@@ -2405,12 +2442,12 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError:
                         return self.reply(503, {'error': 'Closed captions write failed'})
                     en = self.server.switch_state(self.server.video_cc_en_path)
-                if en is None or en['requested'] != want:
-                    return self.reply(503, {'error': 'Closed captions readback failed'})
-                try:
-                    self.server.settings.save(cc_mode=mode)
-                except OSError:
-                    return self.reply(503, {'error': 'Could not persist closed captions setting'})
+                    if en is None or en['requested'] != want:
+                        return self.reply(503, {'error': 'Closed captions readback failed'})
+                    try:
+                        self.server.settings.save(cc_mode=mode)
+                    except OSError:
+                        return self.reply(503, {'error': 'Could not persist closed captions setting'})
                 return self.reply(200, self.server.video_cc())
             if self.path == '/api/video-edge-mask':
                 if (not isinstance(data, dict) or set(data) != {'mode'} or
@@ -2425,32 +2462,33 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError:
                         return self.reply(503, {'error': 'Overscan edge mask write failed'})
                     state = self.server.edge_mask_state(self.server.video_edge_mask_path)
-                if state is None or state['requested'] != mode:
-                    return self.reply(503, {'error': 'Overscan edge mask readback failed'})
-                try:
-                    self.server.settings.save(edge_mask=mode)
-                except OSError:
-                    return self.reply(503, {'error': 'Could not persist overscan edge mask setting'})
+                    if state is None or state['requested'] != mode:
+                        return self.reply(503, {'error': 'Overscan edge mask readback failed'})
+                    try:
+                        self.server.settings.save(edge_mask=mode)
+                    except OSError:
+                        return self.reply(503, {'error': 'Could not persist overscan edge mask setting'})
                 return self.reply(200, state)
             if self.path == '/api/video-auto-squeeze':
                 if not isinstance(data, dict) or set(data) != {'enabled'} or type(data['enabled']) is not bool:
                     return self.reply(400, {'error': 'Expected a boolean enabled value'})
                 want = data['enabled']
-                try:
-                    self.server.settings.save(auto_squeeze=want)
-                except OSError:
-                    return self.reply(503, {'error': 'Could not persist Auto-Squeeze setting'})
-                if not want and self.server._wss_auto_engaged:
-                    restore_mode = 0 if self.server._wss_saved_zoom_mode is None else self.server._wss_saved_zoom_mode
-                    with self.server.video_zoom_lock:
+                with self.server.video_zoom_lock:
+                    try:
+                        self.server.settings.save(auto_squeeze=want)
+                    except OSError:
+                        return self.reply(503, {'error': 'Could not persist Auto-Squeeze setting'})
+                    self.server._wss_manual_override = False
+                    if not want and self.server._wss_auto_engaged:
+                        restore_mode = self.server.settings.zoom_mode if self.server._wss_saved_zoom_mode is None else self.server._wss_saved_zoom_mode
                         cur = self.server.zoom_state(self.server.video_zoom_path)
                         if cur is not None:
                             try:
                                 self.server.video_zoom_path.write_text(f"{restore_mode} {cur['vstart_requested']}\n")
                             except OSError:
                                 pass
-                    self.server._wss_auto_engaged = False
-                    self.server._wss_saved_zoom_mode = None
+                        self.server._wss_auto_engaged = False
+                        self.server._wss_saved_zoom_mode = None
                 return self.reply(200, self.server.video_wss() or {'valid': False, 'auto_squeeze': want, 'auto_engaged': False})
             if self.path == '/api/video-ire0-auto':
                 if not isinstance(data, dict) or set(data) != {'enabled'} or type(data['enabled']) is not bool:
@@ -2508,22 +2546,22 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError:
                         return self.reply(503, {'error': 'Noise reduction write failed'})
                     state = self.server.dnr_state(path)
-                if (state is None or state['y_requested'] != data['y_mode'] or
-                        state['c_requested'] != data['c_mode'] or
-                        state['dehalo_requested'] != dh_mode or
-                        state['rf_mtf_requested'] != mtf_mode or
-                        state['ire0_requested'] != ire0_mode):
-                    return self.reply(503, {'error': 'Noise reduction readback failed'})
-                try:
-                    save_dnr = dict(dnr_y=data['y_mode'], dnr_c=data['c_mode'],
-                                    dehalo=dh_mode, rf_mtf=mtf_mode, ire0=ire0_mode)
-                    if 'ire0_mode' in data:
-                        save_dnr['ire0_auto'] = False
-                        with self.server.video_health_lock:
-                            self.server.auto_ire0_ctrl.reset()
-                    self.server.settings.save(**save_dnr)
-                except OSError:
-                    return self.reply(503, {'error': 'Could not persist noise reduction'})
+                    if (state is None or state['y_requested'] != data['y_mode'] or
+                            state['c_requested'] != data['c_mode'] or
+                            state['dehalo_requested'] != dh_mode or
+                            state['rf_mtf_requested'] != mtf_mode or
+                            state['ire0_requested'] != ire0_mode):
+                        return self.reply(503, {'error': 'Noise reduction readback failed'})
+                    try:
+                        save_dnr = dict(dnr_y=data['y_mode'], dnr_c=data['c_mode'],
+                                        dehalo=dh_mode, rf_mtf=mtf_mode, ire0=ire0_mode)
+                        if 'ire0_mode' in data:
+                            save_dnr['ire0_auto'] = False
+                            with self.server.video_health_lock:
+                                self.server.auto_ire0_ctrl.reset()
+                        self.server.settings.save(**save_dnr)
+                    except OSError:
+                        return self.reply(503, {'error': 'Could not persist noise reduction'})
                 return self.reply(200, state)
             if self.path == '/api/video-cti':
                 if (not isinstance(data, dict) or set(data) != {'cti_mode'} or
@@ -2539,12 +2577,12 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError:
                         return self.reply(503, {'error': 'Chroma edge write failed'})
                     state = self.server.cti_state(path)
-                if state is None or state['requested'] != cti_m:
-                    return self.reply(503, {'error': 'Chroma edge readback failed'})
-                try:
-                    self.server.settings.save(cti=cti_m)
-                except OSError:
-                    return self.reply(503, {'error': 'Could not persist chroma edge setting'})
+                    if state is None or state['requested'] != cti_m:
+                        return self.reply(503, {'error': 'Chroma edge readback failed'})
+                    try:
+                        self.server.settings.save(cti=cti_m)
+                    except OSError:
+                        return self.reply(503, {'error': 'Could not persist chroma edge setting'})
                 return self.reply(200, state)
             if self.path == '/api/video-rf-eq':
                 if (not isinstance(data, dict) or set(data) != {'mode'} or
@@ -2588,12 +2626,12 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError:
                         return self.reply(503, {'error': 'FM bandwidth write failed'})
                     state = self.server.switch_state(path)
-                if state is None or state['requested'] != wb_m:
-                    return self.reply(503, {'error': 'FM bandwidth readback failed'})
-                try:
-                    self.server.settings.save(fm_wb=wb_m)
-                except OSError:
-                    return self.reply(503, {'error': 'Could not persist FM bandwidth setting'})
+                    if state is None or state['requested'] != wb_m:
+                        return self.reply(503, {'error': 'FM bandwidth readback failed'})
+                    try:
+                        self.server.settings.save(fm_wb=wb_m)
+                    except OSError:
+                        return self.reply(503, {'error': 'Could not persist FM bandwidth setting'})
                 return self.reply(200, state)
             if self.path == '/api/video-phase2':
                 flag_keys = ('rfsic', 'yc_align', 'asym_iq', 'cfl', 'b5_wiener')
@@ -2810,14 +2848,17 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError:
                         return self.reply(503, {'error': 'Display zoom write failed'})
                     state = self.server.zoom_state(path)
-                if state is None or state['mode_requested'] != mode or state['vstart_requested'] != vstart:
-                    return self.reply(503, {'error': 'Display zoom readback failed'})
-                try:
-                    self.server.settings.save(zoom_mode=mode, zoom_vstart=vstart)
-                except OSError:
-                    return self.reply(503, {'error': 'Could not persist display zoom setting'})
-                self.server._wss_auto_engaged = False
-                self.server._wss_saved_zoom_mode = None
+                    if state is None or state['mode_requested'] != mode or state['vstart_requested'] != vstart:
+                        return self.reply(503, {'error': 'Display zoom readback failed'})
+                    try:
+                        self.server.settings.save(zoom_mode=mode, zoom_vstart=vstart)
+                    except OSError:
+                        return self.reply(503, {'error': 'Could not persist display zoom setting'})
+                    self.server._wss_auto_engaged = False
+                    self.server._wss_saved_zoom_mode = None
+                    self.server._wss_squeeze_hits = 0
+                    wss_sq = bool(self.server._wss_last and self.server._wss_last.get('valid') and self.server._wss_last.get('is_squeeze'))
+                    self.server._wss_manual_override = bool(wss_sq and mode != 2)
                 return self.reply(200, state)
             if self.path == '/api/analog-channel':
                 if not isinstance(data, dict) or set(data) != {'analog_channel'} or data['analog_channel'] not in ANALOG_CHANNELS:

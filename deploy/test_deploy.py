@@ -31,6 +31,11 @@ class DeployTests(unittest.TestCase):
             self.assertNotIn(b"\r\n", raw, f"CRLF in {sh.name}")
             self.assertTrue(raw.startswith(b"#!/bin/sh\n"), f"Missing shebang in {sh.name}")
 
+        # web.sh must boot offline without waiting on DHCP and bind 0.0.0.0
+        web_sh = (REPO / "deploy" / "scripts" / "web.sh").read_text(encoding="utf-8")
+        self.assertNotIn("while :", web_sh)
+        self.assertIn("--bind 0.0.0.0", web_sh)
+
         # Verify default settings.json embedded in install.sh is valid JSON
         install_txt = (REPO / "deploy" / "scripts" / "install.sh").read_text(encoding="utf-8")
         start = install_txt.index("<<'JSON'\n") + len("<<'JSON'\n")

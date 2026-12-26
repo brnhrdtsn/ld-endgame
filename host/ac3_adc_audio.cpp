@@ -161,6 +161,7 @@ class BitstreamRing {
     static constexpr size_t kCapBursts = 12;     // 384 ms @ 48 kHz
     size_t prime_bursts_ = 2;                    // 64 ms startup cushion (+ lip-sync)
     size_t high_bursts_ = 5;                     // 160 ms trim guard
+    size_t pad_pause_bursts_ = 0;                // live delay-increase pause bursts
     std::array<ac3_rf::Iec61937Burst, kCapBursts> q_{};
     size_t rd_ = 0, count_ = 0;
     bool primed_ = false;
@@ -175,6 +176,17 @@ public:
         const long delta = std::lround(double(ms) / 32.0);
         prime_bursts_ = size_t(std::clamp<long>(2L + delta, 1L, 7L));
         high_bursts_  = std::min<size_t>(kCapBursts - 1, prime_bursts_ + 3);
+        if (primed_) {
+            if (count_ < prime_bursts_) {
+                pad_pause_bursts_ = prime_bursts_ - count_;
+            } else {
+                pad_pause_bursts_ = 0;
+                while (count_ > high_bursts_) {
+                    rd_ = (rd_ + 1) % kCapBursts;
+                    --count_;
+                }
+            }
+        }
     }
 
     size_t queued_frames() const {
@@ -201,7 +213,11 @@ public:
 
     audio_return::Sample pop() {
         if (pos_ >= ac3_rf::Iec61937Burst::kFramesPerBurst) {
-            if (primed_ && count_ > 0) {
+            if (pad_pause_bursts_ > 0) {
+                --pad_pause_bursts_;
+                ac3_rf::pack_iec61937_pause(current_);
+                ++pause_bursts;
+            } else if (primed_ && count_ > 0) {
                 current_ = q_[rd_];
                 rd_ = (rd_ + 1) % kCapBursts;
                 --count_;
@@ -416,6 +432,8 @@ int main(int argc, char** argv) {
         };
 
         auto progress = Clock::now();
+        uint64_t last_ev_ok_frames = 0;
+        auto last_ev_ok_time = Clock::now() - std::chrono::seconds(10);
         bool ready_written = stream_mode;
         while (!stopping && !reader.ended) {
             auto block = queue.next();
@@ -428,7 +446,14 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("ASH1 block validation");
             queue.release();
             const auto& st_ev = demod.stats();
-            const uint32_t ac3_flags = (st_ev.locked && st_ev.ac3_frames_ok >= 3) ? AdcTrackEvidence::kFlagAc3Locked : 0u;
+            const auto now_ev = Clock::now();
+            if (st_ev.ac3_frames_ok > last_ev_ok_frames) {
+                last_ev_ok_frames = st_ev.ac3_frames_ok;
+                last_ev_ok_time = now_ev;
+            }
+            const bool fresh_ac3 = st_ev.locked && st_ev.ac3_frames_ok >= 3 &&
+                                   (now_ev - last_ev_ok_time) <= std::chrono::milliseconds(1500);
+            const uint32_t ac3_flags = fresh_ac3 ? AdcTrackEvidence::kFlagAc3Locked : 0u;
             evidence.update(st_ev.ac3_frames_ok, ac3_flags);
             if (live_ctrl.poll()) {
                 if (bitstream_mode) bs_ring.set_lip_sync_ms(live_ctrl.lip_sync_ms);

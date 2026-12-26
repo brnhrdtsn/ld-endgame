@@ -1257,6 +1257,7 @@ static int ar_release(struct inode *inode, struct file *file)
 {
 	struct ar_device *d = file->private_data;
 	u32 status;
+	bool cleanup;
 
 	mutex_lock(&d->lock);
 	if (d->online) {
@@ -1271,7 +1272,14 @@ static int ar_release(struct inode *inode, struct file *file)
 		} /* Mute, never reset another endpoint. */
 	}
 	d->opened = false;
+	cleanup = !d->online;
 	mutex_unlock(&d->lock);
+	if (cleanup) {
+		iounmap(d->regs);
+		release_mem_region(d->region->start, resource_size(d->region));
+		put_device(d->dev);
+		kfree(d);
+	}
 	return 0;
 }
 
@@ -1458,13 +1466,10 @@ static int ar_probe(struct platform_device *pdev)
 	d->misc.mode = 0600;
 	d->online = true;
 	platform_set_drvdata(pdev, d);
-	ret = misc_register(&d->misc);
-	if (ret)
-		goto free_regs;
 	if (ar_optional_csr_present(d, VIDEO_RATE_OFFSET, VIDEO_RATE_KEY)) {
 		ret = sysfs_create_group(&d->dev->kobj, &video_group);
 		if (ret)
-			goto deregister_misc;
+			goto free_regs;
 		d->has_video_rate = true;
 	}
 	if (ar_optional_csr_present(d, RF_CORRECTION_OFFSET, RF_CORRECTION_KEY)) {
@@ -1553,9 +1558,15 @@ static int ar_probe(struct platform_device *pdev)
 			d->has_video_health = true;
 		}
 	}
+	ret = misc_register(&d->misc);
+	if (ret)
+		goto remove_video_health_group;
 	/* Retain struct/MMIO across detach if an open FD still references d. */
 	get_device(d->dev);
 	return 0;
+remove_video_health_group:
+	if (d->has_video_health)
+		sysfs_remove_group(&d->dev->kobj, &video_health_group);
 remove_video_cc_wss_group:
 	if (d->has_video_cc_wss)
 		sysfs_remove_group(&d->dev->kobj, &video_cc_wss_group);
@@ -1592,8 +1603,6 @@ remove_rf_correction_group:
 remove_video_group:
 	if (d->has_video_rate)
 		sysfs_remove_group(&d->dev->kobj, &video_group);
-deregister_misc:
-	misc_deregister(&d->misc);
 free_regs:
 	iounmap(d->regs);
 free_region:

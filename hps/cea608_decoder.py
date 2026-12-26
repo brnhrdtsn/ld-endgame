@@ -193,10 +193,15 @@ class Cea608Decoder:
                 self.displayed = _blank_memory()
                 self.non_displayed = _blank_memory()
                 self.rollup_base = 14
+                self.row = self.rollup_base
+                self.col = 0
+            elif n < self.rollup_rows:
+                # Shrinking roll-up window: clear rows above the new window top.
+                new_top = max(0, self.rollup_base - n + 1)
+                for r in range(0, new_top):
+                    self.displayed[r] = [(WHITE, " ") for _ in range(CC_COLS)]
             self.mode = "roll_up"
             self.rollup_rows = n
-            self.row = self.rollup_base
-            self.col = 0
         elif c2 == 0x29:  # RDC - Resume Direct Captioning (Paint-On)
             self.in_text_mode = False
             self.mode = "paint_on"
@@ -230,8 +235,6 @@ class Cea608Decoder:
 
         ts = time.monotonic() if now is None else now
         self.present = True
-        self.last_activity = ts
-        self.pairs_decoded += 1
 
         # Control code pair (0x10..0x1F)
         if 0x10 <= c1 <= 0x1F:
@@ -247,6 +250,10 @@ class Cea608Decoder:
                 return False
 
             base = c1 & 0xF7  # normalize channel bit to 0x10..0x17
+            # Text service commands (TR / RTD) switch away from caption channel; don't refresh caption activity.
+            if not (base in (0x14, 0x15) and c2 in (0x2A, 0x2B)):
+                self.last_activity = ts
+                self.pairs_decoded += 1
             # Preamble Address Code (PAC): c2 in 0x40..0x7F
             if 0x40 <= c2 <= 0x7F:
                 row_idx = _PAC_ROW_MAP.get((base & 0x07, (c2 >> 5) & 1))
@@ -297,9 +304,11 @@ class Cea608Decoder:
 
         # Printable character pair
         self._last_ctrl = None
-        if self.active_channel != want_ch:
+        if self.active_channel != want_ch or self.in_text_mode:
             return False
 
+        self.last_activity = ts
+        self.pairs_decoded += 1
         changed = False
         for c in (c1, c2):
             if 0x20 <= c <= 0x7F:

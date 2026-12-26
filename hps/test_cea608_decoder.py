@@ -117,6 +117,29 @@ class TestCea608Decoder(unittest.TestCase):
         self.assertTrue(dec.tick(False, now=16.0))
         self.assertEqual(dec.displayed_lines(), [])
 
+    def test_rollup_repeated_ru_shrink_and_cc2_does_not_defeat_stale(self):
+        dec = Cea608Decoder("cc1", stale_timeout_s=5.0)
+        # Enter RU4 and write 4 lines
+        dec.feed_pair(0, _odd(0x14), _odd(0x27), now=1.00)  # RU4
+        for idx, txt in enumerate(("L1", "L2", "L3", "L4")):
+            if idx > 0:
+                dec.feed_pair(0, _odd(0x14), _odd(0x2D), now=1.00 + idx * 0.1)  # CR
+            dec.feed_pair(0, _odd(ord(txt[0])), _odd(ord(txt[1])), now=1.02 + idx * 0.1)
+        # Repeated RU4 mid-line must NOT reset cursor to col 0
+        dec.feed_pair(0, _odd(0x14), _odd(0x27), now=1.50)
+        dec.feed_pair(0, _odd(ord("X")), _odd(0x00), now=1.52)
+        self.assertEqual(dec.displayed_lines(), ["L1", "L2", "L3", "L4X"])
+        # Shrinking RU4 -> RU2 must clear the top 2 stale rows above the 2-row window
+        dec.feed_pair(0, _odd(0x14), _odd(0x25), now=1.60)  # RU2
+        self.assertEqual(dec.displayed_lines(), ["L3", "L4X"])
+        # Activity on unselected CC2 or Text mode must NOT refresh CC1 stale timer
+        dec.feed_pair(0, _odd(0x1C), _odd(0x29), now=5.50)  # CC2 RDC
+        dec.feed_pair(0, _odd(ord("Z")), _odd(ord("Z")), now=5.60)
+        dec.feed_pair(0, _odd(0x14), _odd(0x2A), now=6.00)  # CC1 TR (Text mode)
+        dec.feed_pair(0, _odd(ord("T")), _odd(ord("X")), now=6.10)
+        self.assertTrue(dec.tick(True, now=7.00))
+        self.assertEqual(dec.displayed_lines(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

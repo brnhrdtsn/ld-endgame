@@ -158,6 +158,19 @@ class DiscHealthLoggerTests(unittest.TestCase):
         self.assertEqual(log.summary()["total_dropouts"], 5)
         self.assertEqual(log.summary()["samples"], 3)
 
+    def test_cav_frame_key_recorded_in_disc_health_exports(self):
+        log = DiscHealthLogger()
+        log.observe(
+            now=10.0,
+            wall_time=1700000000.0,
+            health=parse_video_health_sysfs("1 30 0 24 0 0 0"),
+            vbi={"chapter": 3, "cav_frame": 12345, "timecode": None},
+        )
+        rep = log.report_dict()
+        self.assertEqual(rep["samples"][0]["position"], "F12345")
+        self.assertEqual(rep["chapters"][0]["first_position"], "F12345")
+        self.assertIn("F12345", log.to_csv())
+
 
 if __name__ == "__main__":
     unittest.main()

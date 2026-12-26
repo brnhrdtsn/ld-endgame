@@ -226,10 +226,11 @@ class DiscHealthLogger:
             if vbi:
                 if vbi.get("chapter") is not None:
                     chapter = int(vbi["chapter"])
+                cav_frame = vbi.get("cav_frame") if vbi.get("cav_frame") is not None else vbi.get("frame")
                 if vbi.get("timecode"):
                     position = str(vbi["timecode"])
-                elif vbi.get("frame") is not None:
-                    position = f"F{int(vbi['frame']):05d}"
+                elif cav_frame is not None:
+                    position = f"F{int(cav_frame):05d}"
 
             if noise_ire is not None:
                 self._noise_sum += noise_ire

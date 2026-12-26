@@ -47,10 +47,12 @@ static int poll_vbi_cx_flag() {
     return -1; // VBI present (e.g. CAV frame only) without status code: keep current state
 }
 
-// The ADC runs continuously at 40 MHz. Its decoder produces 48 kHz stereo
-// even when video sync is missing. Use the existing polyphase interpolator
-// with the exact 160/147 source step for the board's 44.1 kHz HDMI clock.
+// The ADC runs continuously at 40 MHz. Its decoder produces exact 48 kHz stereo
+// even when video sync is missing. Advance using the exact FPGA 44.1 kHz PLL
+// step: (48,000 / 44,097.900390625) = (160 * 903168) / (147 * 903125) = 9,633,792 / 8,850,625.
 class LivePcm {
+    static constexpr uint64_t kStepNum = 9633792ULL;
+    static constexpr uint64_t kStepDen = 8850625ULL;
     using Return = audio_return::Writer<AudioReturnDevice>;
     analog_live::Resampler filter;
     analog_live::ValidHistory validity;
@@ -61,8 +63,8 @@ class LivePcm {
     AnalogAudioFirst<Return> output;
     std::array<audio_tbc::PCM,128> history{};
     std::array<audio_return::Sample,256> packet{};
-    uint64_t input = 0, position = 31, frames = 0;
-    unsigned remainder = 0, count = 0;
+    uint64_t input = 0, position = 31, frames = 0, frac_num = 0;
+    unsigned count = 0;
     static int16_t f2s16(float v) {
         long q = std::lround(double(v) * 32768.0);
         return int16_t(std::clamp(q, -32768L, 32767L));
@@ -94,9 +96,15 @@ public:
         history[i] = history[i+64] = {f2s16(fl), f2s16(fr),
                                      uint8_t(unsigned(lg) | (unsigned(rg)<<1))};
         validity.push(history[i].good);
-        if (input <= position+32) return;
-        uint64_t first = position-31;
-        auto pcm = filter.sample(remainder, history.data()+first%64, validity.mask());
+        if (input <= position+33) return;
+        uint64_t use_pos = position;
+        unsigned phase = unsigned((frac_num * 147ULL + kStepDen / 2ULL) / kStepDen);
+        if (phase >= 147u) {
+            phase -= 147u;
+            ++use_pos;
+        }
+        uint64_t first = use_pos-31;
+        auto pcm = filter.sample(phase, history.data()+first%64, validity.mask());
         auto out_s = delay.process({pcm.left, pcm.right, pcm.good});
         valid += out_s.good == 3;
         left_peak = std::max(left_peak, std::abs(int(out_s.left)));
@@ -108,9 +116,9 @@ public:
             output.pcm(frames-count, packet.data(), count);
             count = 0;
         }
-        remainder += 160;
-        position += remainder/147;
-        remainder %= 147;
+        frac_num += kStepNum;
+        position += frac_num / kStepDen;
+        frac_num %= kStepDen;
     }
 };
 

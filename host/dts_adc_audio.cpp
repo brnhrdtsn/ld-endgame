@@ -292,6 +292,13 @@ class DtsBitstreamOutput {
     using Stream = DtsReturnStream<audio_return::Writer<AudioReturnDevice>>;
     Stream stream_;
     std::ofstream* iec_dump_ = nullptr;
+    unsigned target_packets_ = 8;
+    unsigned pad_pause_bursts_ = 0;
+    unsigned drop_data_bursts_ = 0;
+
+    static unsigned packets_for_ms(int lip_sync_ms) {
+        return unsigned(std::clamp<long>(8L + std::lround(double(lip_sync_ms) * 44.1 / 256.0), 4L, 34L));
+    }
 
     static audio_stream::ReturnFormat format() {
         audio_stream::ReturnFormat f;
@@ -303,18 +310,7 @@ class DtsBitstreamOutput {
         return f;
     }
 
-public:
-    uint64_t data_bursts = 0;
-    uint64_t pause_bursts = 0;
-    uint64_t trimmed_bursts = 0;
-
-    DtsBitstreamOutput(audio_return::Writer<AudioReturnDevice>& sink, uint64_t epoch,
-                       std::ofstream* iec_dump = nullptr, int lip_sync_ms = 0)
-        : stream_(sink, epoch, format(),
-                  unsigned(std::clamp<long>(8L + std::lround(double(lip_sync_ms) * 44.1 / 256.0), 4L, 34L))),
-          iec_dump_(iec_dump) {}
-
-    void push_burst(const dts_ld::Iec61937DtsBurst& b, bool allow_trim = true) {
+    void emit_burst_raw(const dts_ld::Iec61937DtsBurst& b) {
         if (iec_dump_ && *iec_dump_) {
             for (const auto& s : b.frames) {
                 const uint16_t l = uint16_t(s.left);
@@ -326,12 +322,6 @@ public:
                 iec_dump_->write(bytes, 4);
             }
         }
-        // On a long live disc (-47.6 ppm clock difference -> 1 burst every ~4.1 min),
-        // shed one whole burst cleanly at a burst boundary if queue rises above high water.
-        if (allow_trim && stream_.queued_packets() >= 48) {
-            ++trimmed_bursts;
-            return;
-        }
         if (b.is_pause) ++pause_bursts;
         else ++data_bursts;
 
@@ -341,6 +331,52 @@ public:
             stream_.push_packet(b.frames.data() + off, n);
             off += n;
         }
+    }
+
+public:
+    uint64_t data_bursts = 0;
+    uint64_t pause_bursts = 0;
+    uint64_t trimmed_bursts = 0;
+
+    DtsBitstreamOutput(audio_return::Writer<AudioReturnDevice>& sink, uint64_t epoch,
+                       std::ofstream* iec_dump = nullptr, int lip_sync_ms = 0)
+        : stream_(sink, epoch, format(), packets_for_ms(lip_sync_ms)),
+          iec_dump_(iec_dump),
+          target_packets_(packets_for_ms(lip_sync_ms)) {}
+
+    void set_lip_sync_ms(int ms) {
+        const unsigned new_target = packets_for_ms(ms);
+        const int delta_pkts = int(new_target) - int(target_packets_);
+        target_packets_ = new_target;
+        if (delta_pkts > 0) {
+            drop_data_bursts_ = 0;
+            pad_pause_bursts_ = std::min<unsigned>(16u, pad_pause_bursts_ + unsigned((delta_pkts + 1) / 2));
+        } else if (delta_pkts < 0) {
+            pad_pause_bursts_ = 0;
+            drop_data_bursts_ = std::min<unsigned>(16u, drop_data_bursts_ + unsigned((-delta_pkts + 1) / 2));
+        }
+    }
+
+    void push_burst(const dts_ld::Iec61937DtsBurst& b, bool allow_trim = true) {
+        while (pad_pause_bursts_ > 0 && stream_.queued_packets() < 56) {
+            --pad_pause_bursts_;
+            dts_ld::Iec61937DtsBurst pause{};
+            dts_ld::pack_iec61937_dts_pause(pause, 512);
+            emit_burst_raw(pause);
+        }
+        if (drop_data_bursts_ > 0 && stream_.queued_packets() > 4) {
+            --drop_data_bursts_;
+            ++trimmed_bursts;
+            return;
+        }
+        // On a long live disc (-47.6 ppm clock difference -> 1 burst every ~4.1 min),
+        // shed one whole burst cleanly at a burst boundary if queue rises above high water.
+        const unsigned high_water = std::min<unsigned>(58u, std::max<unsigned>(48u, target_packets_ + 16u));
+        if (allow_trim && stream_.queued_packets() >= high_water) {
+            ++trimmed_bursts;
+            return;
+        }
+        emit_burst_raw(b);
     }
 
     void check_error() { stream_.check_error(); }
@@ -593,8 +629,12 @@ int main(int argc, char** argv) {
         std::array<unsigned char, 16384> data{};
         while (!reader.ended && !stopping) {
             evidence.update(pipe.qualified_blocks);
-            if (live_ctrl.poll() && !bitstream_mode && pipe.stereo_out) {
-                pipe.stereo_out->set_lip_sync_ms(live_ctrl.lip_sync_ms);
+            if (live_ctrl.poll()) {
+                if (bitstream_mode && pipe.bs_out) {
+                    pipe.bs_out->set_lip_sync_ms(live_ctrl.lip_sync_ms);
+                } else if (!bitstream_mode && pipe.stereo_out) {
+                    pipe.stereo_out->set_lip_sync_ms(live_ctrl.lip_sync_ms);
+                }
             }
             if (telemetry.enabled()) {
                 const auto& st = pipe.extractor.stats();

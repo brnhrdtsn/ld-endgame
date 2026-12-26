@@ -113,6 +113,8 @@ public:
         trans_phase_ = 0.0;
         snr_sig_ = 0.0f;
         snr_err_ = 0.0f;
+        erased_consec_ = 0;
+        syms_since_ac3_ok_ = 0;
 
         // Frame synchronizer state
         sync_matched_ = 0;
@@ -197,7 +199,11 @@ public:
     void push_symbol(uint8_t sym, uint64_t rf_index, bool rf_erased = false) {
         ++stats_.symbols;
         ++total_syms_;
+        if (syms_since_ac3_ok_ < 288000u) ++syms_since_ac3_ok_;
         handle_symbol(sym & 3u, rf_index, rf_erased);
+        if (syms_since_ac3_ok_ >= 144000u || (sync_lock_score_ == 0 && syms_since_ac3_ok_ >= 57600u)) {
+            stats_.locked = false;
+        }
     }
 
 private:
@@ -239,6 +245,8 @@ private:
     double trans_phase_ = 0.0;
     float snr_sig_ = 0.0f;
     float snr_err_ = 0.0f;
+    uint32_t erased_consec_ = 0;
+    uint32_t syms_since_ac3_ok_ = 0;
 
     // Frame sync state: 12-symbol header = [0,1,1,3, n3,n2,n1,n0, 0,0,0,0] + 148 payload symbols
     int sync_matched_ = 0;
@@ -435,6 +443,19 @@ private:
             // and propagate RF erasure flags to C1 so all-zero dropout blocks aren't
             // mistaken for valid zero RS codewords.
             bool rf_erased = (stats_.symbols > 64) && (snr_sig_ > 0.0f) && (major < 0.05f * snr_sig_);
+            if (rf_erased) {
+                if (erased_consec_ < 14400u) {
+                    ++erased_consec_;
+                } else {
+                    // Sustained >50 ms RF drop/disc swap: release stale AGC reference so quieter discs lock.
+                    snr_sig_ = major;
+                    snr_err_ = minor;
+                    erased_consec_ = 0;
+                    rf_erased = false;
+                }
+            } else {
+                erased_consec_ = 0;
+            }
             // Ideal transition is at phase = 0.5 (midpoint between sampling instants).
             if (!rf_erased && trans_count_ == 1) {
                 double err = 0.5 - trans_phase_;
@@ -687,6 +708,7 @@ private:
                         frame.crc_ok = validate_ac3_frame(frame.bytes);
                         if (frame.crc_ok) {
                             ++stats_.ac3_frames_ok;
+                            syms_since_ac3_ok_ = 0;
                             stats_.locked = true;
                         } else {
                             ++stats_.ac3_frames_bad_crc;

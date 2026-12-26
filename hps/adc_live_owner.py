@@ -102,7 +102,8 @@ class TrackProbe:
             self.no_fields = self.no_digital = self.no_ac3 = 0
             return False
         field_count = fields - old_fields
-        active_audio = digital_present or (source == 'ac3' and ac3_locked)
+        dts_present = source == 'dts' and sections > old_sections
+        active_audio = digital_present or dts_present or (source == 'ac3' and ac3_locked)
         self.no_fields = self.no_fields + 1 if field_count == 0 and not active_audio else 0
         if self.no_fields >= 3:
             self.reset_disc()
@@ -205,7 +206,7 @@ def main():
                     audio_tel = args.directory/'audio.telemetry'
                     ready.unlink(missing_ok=True)
                     audio_tel.unlink(missing_ok=True)
-                    tmp_ctrl = args.directory/'audio.ctrl.tmp'
+                    tmp_ctrl = args.directory/f'audio.ctrl.{os.getpid()}.tmp'
                     tmp_ctrl.write_text(f'analog_channel={analog_channel}\nlip_sync_ms={lip_sync_ms}\n')
                     os.replace(tmp_ctrl, audio_ctrl)
                     env = dict(os.environ, ENDGAME_RF_MODE='adc',
