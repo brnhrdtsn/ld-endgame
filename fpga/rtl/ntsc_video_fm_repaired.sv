@@ -8,6 +8,7 @@ module ntsc_video_fm_repaired #(parameter bit GUARDED_REPAIR=0,parameter bit REF
 )(
  input wire finish,repair_vertical,input wire[141:0] audio_sync_bus,
  input logic fast_clk,clk,reset,in_valid,in_good,
+ input logic core_cold_reset=1'b0,
  input logic rf_mtf_mode=1'b0,
  output logic rf_mtf_applied,
  input logic [23:0] rf_eq_ctrl_bus=24'd0,
@@ -83,9 +84,9 @@ assign repair_fault=repair_engine_fault||iir_fault;
    .snap_b_re(tel_b_re), .snap_b_im(tel_b_im)
   );
 
-  // A1: 7-Tap Complex RF Dispersion & Bounded MTF Equalizer (identity at reset / !eq_enable)
-  ntsc_rf_eq7 rf_eq7 (
-   .clk, .reset, .en,
+  // A1: 7-Tap Complex RF Dispersion & Bounded MTF Equalizer (identity at cold reset / !eq_enable)
+  ntsc_rf_eq7 #(.USE_COLD_RESET(1'b1)) rf_eq7 (
+   .clk, .reset, .cold_reset(core_cold_reset), .en,
    .eq_enable(rf_eq_ctrl_bus[16]),
    .tap_wr_en(rf_eq_ctrl_bus[22]),
    .tap_wr_idx(rf_eq_ctrl_bus[21:19]),

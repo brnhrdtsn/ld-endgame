@@ -304,7 +304,7 @@ module vbi_cc_wss_decoder (
        if (v_sub >= 5'd12 && v_sub <= 5'd19) v_acc <= v_acc + 13'(smp_q2);
        if (v_sub == 5'd31) begin
         if (v_avg <= WSS_REF0_MAX) begin
-         v_thr     <= (v_hi + v_avg) >>> 1;
+         v_thr     <= 10'((11'(v_hi) + 11'(v_avg)) >>> 1);
          v_acc     <= 13'sd0;
          v_sub     <= 5'd0;
          v_bit_idx <= 5'd0;
@@ -357,8 +357,8 @@ module vbi_cc_wss_decoder (
          c_gap_run <= 6'd0;
         end
         if (in_pixel == 10'd355) begin
-         if (c_cri_edges >= 4'd5 && (v_hi - v_lo) >= CC_PP_MIN) begin
-          v_thr     <= (v_hi + v_lo) >>> 1;
+         if (c_cri_edges >= 4'd5 && (11'(v_hi) - 11'(v_lo)) >= 11'(CC_PP_MIN)) begin
+          v_thr     <= 10'((11'(v_hi) + 11'(v_lo)) >>> 1);
           c_gap_run <= 6'd0;
           st        <= S_C_STRT;
          end else begin

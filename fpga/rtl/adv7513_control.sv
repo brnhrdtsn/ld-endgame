@@ -18,6 +18,7 @@ module adv7513_control #(
  input logic [1:0] audio_mode=(AUDIO_RATE_HZ==48000)?2'b01:2'b00,
  output logic [1:0] audio_mode_applied,
  output logic audio_mode_busy,
+ output logic audio_clk_48k,
  // Runtime HDMI AVI InfoFrame active-format aspect (0 = 4:3 pillarboxed, 1 = 16:9 full-frame).
  input logic video_aspect_wide=1'b0,
  output logic video_aspect_applied
@@ -115,6 +116,7 @@ module adv7513_control #(
    ready<=0;fault<=0;fault_code<=0;edid_start<=0;edid_byte_valid<=0;edid_byte<=0;
    active_mode<=(AUDIO_RATE_HZ==48000)?2'b01:2'b00;
    audio_mode_applied<=(AUDIO_RATE_HZ==48000)?2'b01:2'b00;
+   audio_clk_48k<=(AUDIO_RATE_HZ==48000)?1'b1:1'b0;
    audio_mode_busy<=0;reconfig_audio<=0;
    active_wide<=1'b0;video_aspect_applied<=1'b0;reconfig_avi<=1'b0;
   end else begin
@@ -150,7 +152,7 @@ module adv7513_control #(
       else begin edid_index<=edid_index+1'b1;state<=EDID_READ;end
     PARSE_WAIT:if(edid_done) begin
      if(!edid_valid || !edid_supported) fail(1);
-     else begin active_mode<=audio_mode;active_wide<=video_aspect_wide;reconfig_audio<=0;reconfig_avi<=0;audio_mode_busy<=0;config_index<=0;state<=CFG_WRITE;end
+     else begin active_mode<=audio_mode;audio_clk_48k<=audio_mode[0];active_wide<=video_aspect_wide;reconfig_audio<=0;reconfig_avi<=0;audio_mode_busy<=0;config_index<=0;state<=CFG_WRITE;end
     end
     CFG_WRITE:issue(0,7'h39,config_word[15:8],config_word[7:0],CFG_READ);
     CFG_READ:issue(1,7'h39,config_word[15:8],0,CFG_CHECK);
@@ -198,7 +200,7 @@ module adv7513_control #(
     AUDIO_MUTE:issue(0,7'h39,8'h44,8'h11,AUDIO_MUTE_READ);
     AUDIO_MUTE_READ:issue(1,7'h39,8'h44,0,AUDIO_MUTE_CHECK);
     AUDIO_MUTE_CHECK:if(read_data!=8'h11) fail(5);
-      else begin config_index<=6'd26;state<=CFG_WRITE;end
+      else begin audio_clk_48k<=active_mode[0];config_index<=6'd26;state<=CFG_WRITE;end
     FAIL_MUTE:begin timer<=0;issue(0,7'h39,8'ha1,8'h3c,RETRY);end
     RETRY:if(timer==RETRY_CYCLES-1) begin timer<=0;state<=POLL;end else timer<=timer+1'b1;
     default:fail(4);

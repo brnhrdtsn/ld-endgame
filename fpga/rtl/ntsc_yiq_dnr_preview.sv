@@ -166,7 +166,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
    else begin
     int val;
     val = (65536 + i) / (2 * i + 1);
-    shared_recip_rom[512 + i] = (val > 1023) ? 13'd1023 : {3'd0, val[9:0]};
+    shared_recip_rom[512 + i] = (val > 8191) ? 13'd8191 : val[12:0];
    end
   end
  end
@@ -944,7 +944,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
  logic signed [11:0] s4_cy, s4_ci, s4_cq, s4_y_out;
  logic signed [12:0] s4_yl_r;
  logic signed [9:0]  s4_b5_yh_c;
- logic [9:0] recip_q_d;
+ logic [12:0] recip_q_d;
 
  logic [18:0] b5_vloc_r, b5_diff_vn_r;
  logic [9:0]  b5_es_r, b5_diff_sh_r;
@@ -952,8 +952,8 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
  logic [8:0]  b5_vnorm9_r;
  logic        b5_high_snr_r;
  logic signed [14:0] b5_mul_a, b5_mul_a_d;
- logic signed [11:0] b5_mul_b, b5_mul_b_d;
- logic signed [26:0] b5_mul_p;
+ logic signed [14:0] b5_mul_b, b5_mul_b_d;
+ logic signed [29:0] b5_mul_p;
 
  // ---------------------------------------------------------------------------
  // 2D. 13-Tap Rim-Guided De-Halo + 13-Tap B4c Matched-LPF CfL Chroma-SR
@@ -1057,19 +1057,19 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
  logic signed [17:0] cfl2_pyi, cfl2_pyq;
  logic signed [12:0] cfl_sy, cfl_si, cfl_sq;
  logic [19:0] cfl_syy, cfl_sii, cfl_sqq;
- logic signed [19:0] cfl_syi, cfl_syq;
+ logic signed [20:0] cfl_syi, cfl_syq;
 
  logic cfl_active;
  logic [3:0] cfl_st; // 0..12
  logic signed [11:0] cfl_yhi_s, cfl_imin_s, cfl_imax_s, cfl_qmin_s, cfl_qmax_s;
  logic signed [12:0] cfl_sy_s, cfl_si_s, cfl_sq_s;
- logic signed [19:0] cfl_syi_s, cfl_syq_s;
+ logic signed [20:0] cfl_syi_s, cfl_syq_s;
  logic [14:0] cfl_vy_s, cfl_vi_s, cfl_vq_s;
  logic signed [15:0] cfl_covi_s, cfl_covq_s;
  logic [2:0]  cfl_dsh_r;
  logic [8:0]  cfl_dnorm9_r;
  logic [12:0] shared_rom_q, cfl_inv_d, cfl_inv_dd;
- logic signed [23:0] cfl_t13_r;
+ logic signed [24:0] cfl_t13_r;
  logic [2:0]  cfl_conf_r;
  logic [23:0] cfl_vv_hold, cfl_vv_th4, cfl_vv_th3;
  logic signed [9:0]  cfl_ai_r, cfl_aq_r;
@@ -1162,7 +1162,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
   end
   if (pipe_en_f) begin
    shared_rom_q <= shared_recip_rom[shared_rom_addr];
-   if (s4_v && s4_step == 4'd4)      recip_q_d <= shared_rom_q[9:0];
+   if (s4_v && s4_step == 4'd4)      recip_q_d <= shared_rom_q;
    if (cfl_active && cfl_st == 4'd4) cfl_inv_d <= shared_rom_q;
   end
  end
@@ -1837,10 +1837,10 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
      b5_acc_s2 <= b5_acc_s2 + {3'd0, s2_py[19:0]};
      if (s2_ph == 4'd8) begin
       b5_mul_a <= 15'(s2_pix_wh_v3);
-      b5_mul_b <= 12'(s2_pix_wh_v3);
+      b5_mul_b <= 15'(s2_pix_wh_v3);
      end else if (s2_ph == 4'd10) begin
       b5_mul_a <= 15'(s2_pix_wh_c);
-      b5_mul_b <= 12'(s2_pix_wh_c);
+      b5_mul_b <= 15'(s2_pix_wh_c);
      end else if (s2_ph == 4'd11) begin
       logic signed [12:0] yl_c;
       logic [11:0] yl_pos;
@@ -1848,7 +1848,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
       yl_c     = 13'(s2_pix_cy) - 13'(s2_pix_wh_c);
       yl_pos   = (yl_c > 13'sd0) ? ((yl_c > 13'sd2047) ? 12'd2047 : yl_c[11:0]) : 12'd0;
       b5_mul_a <= {10'd0, f_b5_slope} + 15'd1;
-      b5_mul_b <= $signed(yl_pos);
+      b5_mul_b <= $signed({3'd0, yl_pos});
      end
     end else begin
      b5_tot_s2  <= b5_acc_s2 + {3'd0, s2_py[19:0]} + {3'd0, b5_mul_p[19:0]};
@@ -1912,7 +1912,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
      end
      4'd1: begin
       b5_mul_a <= $signed({1'b0, f_b5_n2_base});
-      b5_mul_b <= $signed({2'd0, b5_es_r});
+      b5_mul_b <= $signed({5'd0, b5_es_r});
       if      (b5_vloc_r[18]) b5_vsh_r <= 4'd9;
       else if (b5_vloc_r[17]) b5_vsh_r <= 4'd8;
       else if (b5_vloc_r[16]) b5_vsh_r <= 4'd7;
@@ -1934,21 +1934,21 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
      4'd5: b5_diff_sh_r <= b5_sh_out[9:0]; // Exact same shared 19-bit shifter!
      4'd6: begin
       b5_mul_a <= $signed({5'd0, b5_diff_sh_r});
-      b5_mul_b <= $signed({2'd0, recip_q_d}); // M20K hard output register!
+      b5_mul_b <= $signed({2'd0, recip_q_d}); // 13-bit exact reciprocal from M20K
      end
      4'd9: begin
       logic [8:0] gq8_now;
       if (b5_vloc_r < 19'd2 || b5_diff_vn_r == 19'd0)            gq8_now = 9'd0;
-      else if (b5_high_snr_r || b5_mul_p[19:8] >= 12'd256)       gq8_now = 9'd256;
+      else if (b5_high_snr_r || b5_mul_p[22:8] >= 15'd256)       gq8_now = 9'd256;
       else                                                       gq8_now = b5_mul_p[16:8];
       b5_mul_a <= 15'(s4_b5_yh_c);
-      b5_mul_b <= $signed({3'd0, gq8_now});
+      b5_mul_b <= $signed({6'd0, gq8_now});
      end
      4'd10: s4_yl_r <= 13'(s4_cy) - 13'(s4_b5_yh_c);
      4'd12: begin
       logic signed [11:0] y_use;
       logic signed [13:0] b5_yh_cl;
-      b5_yh_cl = 14'((b5_mul_p + 27'sd128) >>> 8);
+      b5_yh_cl = 14'((b5_mul_p + 30'sd128) >>> 8);
       y_use    = (f_y_mode != 2'd0 && s4_lg) ? clamp12(14'(s4_yl_r) + b5_yh_cl) : s4_cy;
       s4_y_out <= y_use;
       if (s4_x == 10'd0) begin
@@ -2192,12 +2192,12 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
 
    if (cfl2_v) begin
     logic [19:0] syy_n, sii_n, sqq_n;
-    logic signed [19:0] syi_n, syq_n;
+    logic signed [20:0] syi_n, syq_n;
     syy_n = (cfl2_first ? 20'd0  : cfl_syy) + {2'd0, cfl2_pyy};
     sii_n = (cfl2_first ? 20'd0  : cfl_sii) + {2'd0, cfl2_pii};
     sqq_n = (cfl2_first ? 20'd0  : cfl_sqq) + {2'd0, cfl2_pqq};
-    syi_n = (cfl2_first ? 20'sd0 : cfl_syi) + 20'(cfl2_pyi);
-    syq_n = (cfl2_first ? 20'sd0 : cfl_syq) + 20'(cfl2_pyq);
+    syi_n = (cfl2_first ? 21'sd0 : cfl_syi) + 21'(cfl2_pyi);
+    syq_n = (cfl2_first ? 21'sd0 : cfl_syq) + 21'(cfl2_pyq);
     cfl_syy <= syy_n; cfl_sii <= sii_n; cfl_sqq <= sqq_n;
     cfl_syi <= syi_n; cfl_syq <= syq_n;
     if (cfl2_last) begin
@@ -2211,39 +2211,39 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
    end
 
    if (cfl_active) begin
-    logic signed [23:0] s24_in, diff24_s;
+    logic signed [24:0] s25_in, diff25_s;
     logic signed [15:0] cov_cur;
 
-    // Precompute 13*s24_in 1 cycle ahead so diff24_s is a SINGLE 24-bit subtractor!
+    // Precompute 13*s25_in 1 cycle ahead so diff25_s is a SINGLE 25-bit subtractor (no wrap at max 13*syy/syi!)
     case (cfl_st)
-     4'd0:    s24_in = $signed({4'd0, cfl_syy});
-     4'd1:    s24_in = $signed({4'd0, cfl_sii});
-     4'd2:    s24_in = $signed({4'd0, cfl_sqq});
-     4'd3:    s24_in = 24'(cfl_syi_s);
-     default: s24_in = 24'(cfl_syq_s);
+     4'd0:    s25_in = $signed({5'd0, cfl_syy});
+     4'd1:    s25_in = $signed({5'd0, cfl_sii});
+     4'd2:    s25_in = $signed({5'd0, cfl_sqq});
+     4'd3:    s25_in = 25'(cfl_syi_s);
+     default: s25_in = 25'(cfl_syq_s);
     endcase
-    if (cfl_st <= 4'd4) cfl_t13_r <= (s24_in <<< 3) + (s24_in <<< 2) + s24_in;
+    if (cfl_st <= 4'd4) cfl_t13_r <= (s25_in <<< 3) + (s25_in <<< 2) + s25_in;
 
-    diff24_s = cfl_t13_r - $signed(cfl_p[23:0]);
-    if ((diff24_s >>> 7) > 24'sd32767)       cov_cur = 16'sd32767;
-    else if ((diff24_s >>> 7) < -24'sd32768) cov_cur = -16'sd32768;
-    else                                     cov_cur = 16'(diff24_s >>> 7);
+    diff25_s = cfl_t13_r - 25'($signed(cfl_p[24:0]));
+    if ((diff25_s >>> 7) > 25'sd32767)       cov_cur = 16'sd32767;
+    else if ((diff25_s >>> 7) < -25'sd32768) cov_cur = -16'sd32768;
+    else                                     cov_cur = 16'(diff25_s >>> 7);
 
     case (cfl_st)
      4'd0: begin
       cfl_m_a <= 16'(cfl_si_s); cfl_m_b <= 16'(cfl_si_s);
      end
      4'd1: begin
-      logic [23:0] dv;
-      dv = diff24_s[23] ? 24'd0 : diff24_s[23:0];
-      cfl_vy_s <= (dv[23:7] > 17'd32767) ? 15'd32767 : dv[21:7];
+      logic [24:0] dv;
+      dv = diff25_s[24] ? 25'd0 : diff25_s[24:0];
+      cfl_vy_s <= (dv[24:7] > 18'd32767) ? 15'd32767 : dv[21:7];
       cfl_m_a  <= 16'(cfl_sq_s); cfl_m_b <= 16'(cfl_sq_s);
      end
      4'd2: begin
-      logic [23:0] dv;
+      logic [24:0] dv;
       logic [15:0] den_s;
-      dv = diff24_s[23] ? 24'd0 : diff24_s[23:0];
-      cfl_vi_s <= (dv[23:7] > 17'd32767) ? 15'd32767 : dv[21:7];
+      dv = diff25_s[24] ? 25'd0 : diff25_s[24:0];
+      cfl_vi_s <= (dv[24:7] > 18'd32767) ? 15'd32767 : dv[21:7];
       den_s = {1'b0, cfl_vy_s} + 16'd21;
       if      (den_s[15]) begin cfl_dsh_r <= 3'd7; cfl_dnorm9_r <= den_s[15:7]; end
       else if (den_s[14]) begin cfl_dsh_r <= 3'd6; cfl_dnorm9_r <= den_s[14:6]; end
@@ -2256,9 +2256,9 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
       cfl_m_a <= 16'(cfl_sy_s); cfl_m_b <= 16'(cfl_si_s);
      end
      4'd3: begin
-      logic [23:0] dv;
-      dv = diff24_s[23] ? 24'd0 : diff24_s[23:0];
-      cfl_vq_s <= (dv[23:7] > 17'd32767) ? 15'd32767 : dv[21:7];
+      logic [24:0] dv;
+      dv = diff25_s[24] ? 25'd0 : diff25_s[24:0];
+      cfl_vq_s <= (dv[24:7] > 18'd32767) ? 15'd32767 : dv[21:7];
       cfl_m_a  <= 16'(cfl_sy_s); cfl_m_b <= 16'(cfl_sq_s);
      end
      4'd4: begin

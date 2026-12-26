@@ -106,7 +106,7 @@ module efm_dma_endpoint #(parameter logic [31:0] IDENTIFIER=32'h45464d31)(
      if((!aw_pending||awready)&&(!w_pending||wready))state<=RESPONSE;
     end
     RESPONSE:if(bvalid&&bready)begin
-     if(bid!=0)begin fault<=1;fault_code<=3;stop_pending<=1;end
+     if(bid!=0)begin fault<=1;fault_code<=3;stop_pending<=1;state<=IDLE;active<=0;end
      else if(bresp!=0)begin fault<=1;fault_code<=2;stop_pending<=1;state<=IDLE;active<=0;end
      else if(halt)begin state<=IDLE;active<=0;end
      else begin

@@ -38,6 +38,7 @@ module tb_d1_wideband_iir_and_csr;
  logic cti_read = 1'b0, cti_write = 1'b0, vbi_read = 1'b0, vbi_write = 1'b0;
  logic [31:0] csr_wdata = 32'd0;
  wire [31:0] dnr_rdata, cti_rdata, vbi_rdata;
+ wire cti_waitreq;
  wire [1:0] y_req, c_req, dh_req, cti_req;
  wire mtf_req, ire0_req, deint_clr;
  wire [23:0] rf_eq_ctrl_bus;
@@ -50,7 +51,7 @@ module tb_d1_wideband_iir_and_csr;
   .rf_mtf_requested(mtf_req), .ire0_requested(ire0_req),
   .y_applied(2'd0), .c_applied(2'd0), .dehalo_applied(2'd0),
   .rf_mtf_applied(1'b0), .ire0_applied(1'b0),
-  .cti_read, .cti_write, .cti_readdata(cti_rdata),
+  .cti_read, .cti_write, .cti_readdata(cti_rdata), .cti_waitrequest(cti_waitreq),
   .cti_requested(cti_req), .cti_applied(cti_req),
   .rf_eq_ctrl_bus(rf_eq_ctrl_bus),
   .p2_ctrl_bus(p2_ctrl_bus)
@@ -193,20 +194,30 @@ module tb_d1_wideband_iir_and_csr;
   if ((cti_rdata & 32'hfffffff0) !== 32'h43540000)
    $fatal(1, "FAIL CSR 0x4354 signature corrupted after 0x5245 write: %h", cti_rdata);
 
-  // 2B: Verify back-to-back tap write + immediate commit on consecutive bus_clk cycles preserves ordering!
+  // 2B: Verify R-3 cti_waitrequest backpressure on back-to-back tap+tap+commit writes on bus_clk!
   begin
-   int wr_cyc, cm_cyc, cyc;
-   int wr_before, cm_before;
-   wr_cyc = -1; cm_cyc = -1; cyc = 0;
+   int wr_cyc, cm_cyc, cyc, wr_before, cm_before;
+   int wait_tap2, wait_cm;
+   wr_cyc = -1; cm_cyc = -1; wait_tap2 = 0; wait_cm = 0;
    wr_before = tap_wr_seen; cm_before = tap_commit_seen;
+   // Tap write #1 (accepted immediately)
+   @(negedge bus_clk);
+   csr_wdata = 32'h52500000 | (32'd4 << 17) | (32'd0 << 16) | (32'h0000_FFFF & 16'sd11111);
+   cti_write = 1'b1;
+   do @(posedge bus_clk); while (cti_waitreq);
+   // Back-to-back Tap write #2 (MUST observe cti_waitreq==1 until tap #1 ack returns!)
    @(negedge bus_clk);
    csr_wdata = 32'h52500000 | (32'd5 << 17) | (32'd0 << 16) | (32'h0000_FFFF & 16'sd12345);
    cti_write = 1'b1;
+   #1;
+   while (cti_waitreq) begin wait_tap2++; @(posedge bus_clk); #1; end
    @(posedge bus_clk);
-   // Immediate next bus_clk cycle: issue commit=1!
+   // Back-to-back Commit write (MUST observe cti_waitreq==1 until tap #2 ack returns!)
    @(negedge bus_clk);
    csr_wdata = 32'h52450007;
    cti_write = 1'b1;
+   #1;
+   while (cti_waitreq) begin wait_cm++; @(posedge bus_clk); #1; end
    @(posedge bus_clk);
    @(negedge bus_clk); cti_write = 1'b0;
    for (cyc = 0; cyc < 30; cyc++) begin
@@ -214,13 +225,13 @@ module tb_d1_wideband_iir_and_csr;
     if (rf_eq_ctrl_bus[22] && wr_cyc < 0) wr_cyc = cyc;
     if (rf_eq_ctrl_bus[23] && cm_cyc < 0) cm_cyc = cyc;
    end
-   if (tap_wr_seen != wr_before + 1 || tap_commit_seen != cm_before + 1 ||
-       last_tap_idx != 3'd5 || last_tap_data !== 16'sd12345 ||
-       wr_cyc < 0 || cm_cyc < 0 || !(wr_cyc < cm_cyc)) begin
-    $fatal(1, "FAIL CSR back-to-back tap+commit ordering: wr_cyc=%0d cm_cyc=%0d idx=%0d data=%0d",
-           wr_cyc, cm_cyc, last_tap_idx, last_tap_data);
+   if (wait_tap2 == 0 || wait_cm == 0 ||
+       tap_wr_seen != wr_before + 2 || tap_commit_seen != cm_before + 1 ||
+       last_tap_idx != 3'd5 || last_tap_data !== 16'sd12345) begin
+    $fatal(1, "FAIL R-3 CSR back-to-back waitrequest: wait_tap2=%0d wait_cm=%0d wr=%0d/%0d cm=%0d/%0d idx=%0d data=%0d",
+           wait_tap2, wait_cm, tap_wr_seen, wr_before + 2, tap_commit_seen, cm_before + 1, last_tap_idx, last_tap_data);
    end
-   $display("PASS [2B] Back-to-back tap+commit CDC ordering verified (tap @ cyc %0d < commit @ cyc %0d)!", wr_cyc, cm_cyc);
+   $display("PASS [2B/R-3] Back-to-back tap+tap+commit waitrequest verified (wait_tap2=%0d wait_cm=%0d, 0 dropped)!", wait_tap2, wait_cm);
   end
 
   // 2C: Verify ntsc_fm_iir_local wideband_applied updates immediately while idle (!fa && !ra && !oa)

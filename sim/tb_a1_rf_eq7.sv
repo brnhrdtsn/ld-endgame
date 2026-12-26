@@ -25,8 +25,9 @@ module tb_a1_rf_eq7;
  wire  out_valid, out_good, drain_idle;
  wire  signed [17:0] out_i, out_q;
  wire  [63:0] out_index;
+ logic cold_reset = 1'b1;
 
- ntsc_rf_eq7 dut_eq (.*);
+ ntsc_rf_eq7 #(.USE_COLD_RESET(1'b1)) dut_eq (.*);
 
  // DUT 2: ntsc_rf_burst_telemetry (using fast BURST_BATCH=8 for quick simulation!)
  wire [15:0] snap_seq;
@@ -154,9 +155,9 @@ module tb_a1_rf_eq7;
   // -------------------------------------------------------------------------
   // Test 1: Bit-exact identity passthrough when eq_enable == 0
   // -------------------------------------------------------------------------
-  reset = 1'b1; eq_enable = 1'b0; tel_sel_eq = 1'b0;
+  reset = 1'b1; cold_reset = 1'b1; eq_enable = 1'b0; tel_sel_eq = 1'b0;
   repeat (4) @(posedge clk);
-  @(negedge clk); reset = 1'b0;
+  @(negedge clk); reset = 1'b0; cold_reset = 1'b0;
   check_identity = 1'b1;
   cur_idx = 64'd100;
   for (int n = 0; n < 80; n++) begin
@@ -235,6 +236,44 @@ module tb_a1_rf_eq7;
    $fatal(1, "FAIL T3 post-EQ residual dPhi=%.2f deg (>3.0 deg)", meas_dphi);
   if (torn_snap_errs != 0)
    $fatal(1, "FAIL T3 non-atomic burst telemetry snapshot (%0d torn updates)", torn_snap_errs);
+
+  // R-7: Verify USE_COLD_RESET=1 preserves shadow taps across warm reset & swaps cleanly during continuous stream
+  begin
+   automatic int saw_half = 0, saw_unity = 0, saw_torn = 0;
+   automatic logic [63:0] sidx = 64'd50000;
+   @(negedge clk); reset = 1'b1; cold_reset = 1'b1; eq_enable = 1'b1;
+   repeat (4) @(posedge clk);
+   @(negedge clk); reset = 1'b0; cold_reset = 1'b0;
+   // Load 0.5x scale (hr[3] = 8192, all others 0) into shadow bank, then pulse WARM reset (cold_reset=0)!
+   for (int k = 0; k < 7; k++) write_tap(k[2:0], (k == 3) ? 16'sd8192 : 16'sd0, 16'sd0);
+   @(negedge clk); reset = 1'b1;
+   repeat (3) @(posedge clk);
+   @(negedge clk); reset = 1'b0;
+   repeat (2) @(posedge clk);
+   // Stream continuously (in_valid=1 on every cycle, advancing sidx whenever in_ready==1!):
+   // First 20 samples verify 0.5x shadow taps survived warm reset -> out_i == 5000;
+   // at sample 18 write shadow hr[3]=16384 and pulse tap_commit mid-stream -> clean 5000 -> 10000 transition!
+   for (int cyc = 0; cyc < 90; cyc++) begin
+    @(negedge clk);
+    in_valid = 1'b1; in_good = 1'b1; in_i = 18'sd10000; in_q = 18'sd0; in_index = sidx;
+    tap_wr_en = (cyc == 36); tap_wr_idx = 3'd3; tap_wr_imag = 1'b0; tap_wr_data = 16'sd16384;
+    tap_commit = (cyc == 40);
+    @(posedge clk); #1;
+    if (in_ready) sidx = sidx + 64'd1;
+    if (out_valid && out_good) begin
+     if (out_i == 18'sd5000) saw_half++;
+     else if (out_i == 18'sd10000) saw_unity++;
+     else saw_torn++;
+    end
+   end
+   @(negedge clk); in_valid = 1'b0; tap_wr_en = 1'b0; tap_commit = 1'b0;
+   repeat (10) @(posedge clk);
+   if (saw_half < 10 || saw_unity < 10 || saw_torn != 0)
+    $fatal(1, "FAIL R-7 warm-reset shadow preservation / streaming bank swap: half=%0d unity=%0d torn=%0d",
+           saw_half, saw_unity, saw_torn);
+   $display("PASS R-7: USE_COLD_RESET=1 preserved shadow taps across warm reset & swapped cleanly mid-stream (half=%0d, unity=%0d, torn=0)!",
+            saw_half, saw_unity);
+  end
 
   $display("PASS ALL A1 RF EQ7 + BURST TELEMETRY CHECKS (0 torn snapshots)");
   $finish;

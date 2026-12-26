@@ -466,6 +466,43 @@ module tb_ntsc_fm_analytic_conj;
     $fatal(1);
    end
    $display("PASS A3 ML-EWCD: 1/3/5-sample pits bridged (12/12, max_err=%.4f IRE), 12-sample scratch handed off (%0d low-pwr)", max_pit_err_ire, wide_low_pwr_cnt);
+
+   // 5B (R-11): Permanent >10 dB RF level drop MUST decay ewcd_typ_p after ~2048 samples and recover cur_anc!
+   begin
+    logic [36:0] typ_hi, typ_lo;
+    e_reset = 1; e_en = 1; e_in_valid = 0;
+    repeat (4) @(posedge clk);
+    @(negedge clk); e_reset = 0;
+    // Phase 1: 120 samples at high amplitude 30000
+    for (int n = 0; n < 120; n++) begin
+     automatic real ph = 6.283185307179586 * 8.60 * real'(n) / 40.0;
+     @(negedge clk);
+     e_in_valid = 1'b1; e_in_good = 1'b1;
+     e_in_i = 18'(int'($floor(30000.0 * $cos(ph))));
+     e_in_q = 18'(int'($floor(30000.0 * $sin(ph))));
+     e_in_index = 64'(n);
+     @(posedge clk);
+    end
+    typ_hi = dut_conj_ewcd.ewcd_typ_p;
+    // Phase 2: 2400 samples at low amplitude 6000 (>13 dB drop, still well above RF_POWER_MIN!)
+    for (int n = 120; n < 2520; n++) begin
+     automatic real ph = 6.283185307179586 * 8.60 * real'(n) / 40.0;
+     @(negedge clk);
+     e_in_valid = 1'b1; e_in_good = 1'b1;
+     e_in_i = 18'(int'($floor(6000.0 * $cos(ph))));
+     e_in_q = 18'(int'($floor(6000.0 * $sin(ph))));
+     e_in_index = 64'(n);
+     @(posedge clk);
+    end
+    typ_lo = dut_conj_ewcd.ewcd_typ_p;
+    @(negedge clk); e_in_valid = 1'b0;
+    repeat (20) @(posedge clk);
+    if (!(typ_lo < (typ_hi >> 2))) begin
+     $display("FAIL R-11 ewcd_typ_p failed to decay after sustained >13 dB RF drop: hi=%0d lo=%0d", typ_hi, typ_lo);
+     $fatal(1);
+    end
+    $display("PASS R-11: ewcd_typ_p decayed cleanly after bounded hold (hi=%0d -> lo=%0d)!", typ_hi, typ_lo);
+   end
   end
 
   $display("PASS ALL ANALYTIC65 + CONJ_PHASE CHECKS (analytic bit-exact samples=%0d)", a_checked);

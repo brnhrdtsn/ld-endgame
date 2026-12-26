@@ -29,6 +29,7 @@ module yiq_dnr_csr(
  input wire       ire0_applied = 1'b0,
  input wire cti_read = 1'b0, cti_write = 1'b0,
  output wire [31:0] cti_readdata,
+ output wire        cti_waitrequest,
  output logic [1:0] cti_requested,
  input wire [1:0] cti_applied = 2'd0,
  output wire [23:0] rf_eq_ctrl_bus,
@@ -179,14 +180,26 @@ module yiq_dnr_csr(
  end
 
  logic        commit_seen_core, tap_seen_core;
+ logic        commit_ack_tog_core, tap_ack_tog_core;
  logic [1:0]  tap_delay_core;
  logic        tap_wr_pulse_core, tap_commit_pulse_core;
  logic [19:0] tap_word_latched_core;
+
+ wire tap_ack_tog_bus, commit_ack_tog_bus;
+ ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) u_rfeq_tp_ack (.clk(bus_clk), .async_in(tap_ack_tog_core),    .sync_out(tap_ack_tog_bus));
+ ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) u_rfeq_cm_ack (.clk(bus_clk), .async_in(commit_ack_tog_core), .sync_out(commit_ack_tog_bus));
+
+ wire rfeq_tap_busy_bus    = rfeq_tap_pend_bus    || (rfeq_tap_tog_bus    != tap_ack_tog_bus);
+ wire rfeq_commit_busy_bus = rfeq_commit_pend_bus || (rfeq_commit_tog_bus != commit_ack_tog_bus);
+ assign cti_waitrequest    = cti_write && (valid_rfeq_tap || valid_rfeq_ctrl) &&
+                             (rfeq_tap_busy_bus || rfeq_commit_busy_bus);
 
  always_ff @(posedge core_clk) begin
   if (core_reset) begin
    commit_seen_core      <= 1'b0;
    tap_seen_core         <= 1'b0;
+   commit_ack_tog_core   <= 1'b0;
+   tap_ack_tog_core      <= 1'b0;
    tap_delay_core        <= 2'd0;
    tap_wr_pulse_core     <= 1'b0;
    tap_commit_pulse_core <= 1'b0;
@@ -199,6 +212,7 @@ module yiq_dnr_csr(
     if (tap_delay_core == 2'd1) begin
      tap_word_latched_core <= tap_word_core;
      tap_wr_pulse_core     <= 1'b1;
+     tap_ack_tog_core      <= tap_seen_core;
     end
    end else if (tap_tog_core != tap_seen_core) begin
     tap_seen_core  <= tap_tog_core;
@@ -208,6 +222,7 @@ module yiq_dnr_csr(
    if ((commit_tog_core != commit_seen_core) && (tap_delay_core == 2'd0) &&
        (tap_tog_core == tap_seen_core) && !tap_wr_pulse_core) begin
     commit_seen_core      <= commit_tog_core;
+    commit_ack_tog_core   <= commit_tog_core;
     tap_commit_pulse_core <= 1'b1;
    end
   end
@@ -240,8 +255,8 @@ module yiq_dnr_csr(
     // Launch tap toggle 1 bus cycle after tap_word_bus settles
     rfeq_tap_tog_bus  <= ~rfeq_tap_tog_bus;
     rfeq_tap_pend_bus <= 1'b0;
-   end else if (rfeq_commit_pend_bus) begin
-    // Launch commit toggle strictly after any pending tap toggle
+   end else if (rfeq_commit_pend_bus && !rfeq_tap_busy_bus) begin
+    // Launch commit toggle strictly after the preceding tap write is acknowledged by core_clk
     rfeq_commit_tog_bus  <= ~rfeq_commit_tog_bus;
     rfeq_commit_pend_bus <= 1'b0;
    end
@@ -249,12 +264,12 @@ module yiq_dnr_csr(
    if (valid_cti_write) req_bus[9:8] <= writedata[1:0];
    if (valid_p2_write)   p2_req_bus   <= {writedata[11:8], writedata[4:0]};
    if (valid_zoom_write) zoom_req_bus <= writedata[8:0];
-   if (valid_rfeq_ctrl) begin
+   if (valid_rfeq_ctrl && !cti_waitrequest) begin
     rfeq_en_bus <= writedata[0];
     fm_wb_bus   <= writedata[1];
     if (writedata[2]) rfeq_commit_pend_bus <= 1'b1;
    end
-   if (valid_rfeq_tap) begin
+   if (valid_rfeq_tap && !cti_waitrequest) begin
     rfeq_tap_word_bus <= writedata[19:0];
     rfeq_tap_pend_bus <= 1'b1;
    end

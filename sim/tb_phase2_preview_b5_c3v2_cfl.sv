@@ -40,6 +40,7 @@ module tb_phase2_preview_b5_c3v2_cfl;
  wire [29:0] out_ycbcr10;
  wire [9:0] out_x;
  wire [8:0] out_y;
+ int r9_neg_cov_errs = 0;
 
  ntsc_yiq_dnr_preview #(.USE_LINE_SETUP(0), .OUTPUT_YCBCR10(0)) dut (
   .clk, .fast_clk, .reset, .setup_75(1'b1),
@@ -491,6 +492,36 @@ module tb_phase2_preview_b5_c3v2_cfl;
    $display("PASS 2E CfL cfl_si_s pipeline integrity monitor: 0 overwrites across all pixels!");
   end
 
+  // =========================================================================
+  // TEST 6 (R-9 & R-10): CfL hot-chroma non-wrapping + B5 13-bit recip ROM!
+  // =========================================================================
+  begin
+   // R-10: verify shared_recip_rom[512 + 16] == 1986 (> 1023 old clamp!) and low-variance B5 uses it!
+   if (dut.shared_recip_rom[512 + 16] !== 13'd1986) begin
+    $display("FAIL R-10: shared_recip_rom[528]=%0d exp 1986", dut.shared_recip_rom[512 + 16]);
+    errors++;
+   end else begin
+    $display("PASS R-10: B5 13-bit shared_recip_rom[528]=%0d (exact low-variance Wiener gain)!", dut.shared_recip_rom[512 + 16]);
+   end
+   // R-9: extreme full-scale correlated Y/I/Q edge (Y=-2048->+2047, I=-2048->+2047) MUST produce positive covariance (no 20b/24b wrap!)
+   for (int r = 0; r < NROWS; r++) begin
+    for (int x = 0; x < 797; x++) begin
+     if (x == 200) begin
+      img_y[r][x] = -2048; img_i[r][x] = -2048; img_q[r][x] = -2048;
+     end else begin
+      img_y[r][x] =  2047; img_i[r][x] =  2047; img_q[r][x] =  2047;
+     end
+    end
+   end
+   run_field(64'd600, 2'd0, 2'd0, 2'd0, 2'd3, 1'b1, 1'b0, 4'd4, 1'b1, 1'b0);
+   if (r9_neg_cov_errs != 0) begin
+    $display("FAIL R-9: CfL covariance wrapped negative on full-scale positive-correlated impulse (%0d hits)!", r9_neg_cov_errs);
+    errors++;
+   end else begin
+    $display("PASS R-9: CfL 21b/25b covariance non-wrapping verified on full-scale impulse!");
+   end
+  end
+
   if (errors != 0) $fatal(1, "FAILED with %0d errors", errors);
   $display("PASS ALL PHASE 2 PREVIEW (C3v2 + B4c CfL + B5 f^2-WIENER) CHECKS!");
   $finish;
@@ -507,6 +538,8 @@ module tb_phase2_preview_b5_c3v2_cfl;
    if (dut.cfl2_v && dut.cfl2_last) mon_cfl_si_snap <= dut.cfl_si;
    mon_cfl_st2_d1 <= dut.cfl_active && (dut.cfl_st == 4'd2);
    if (mon_cfl_st2_d1 && dut.cfl_m_b !== 16'(mon_cfl_si_snap)) cfl_si_cov_errs++;
+   if (dut.cfl_active && dut.cfl_st == 4'd5 && dut.cfl_covi_s < 0 && dut.f_cfl_en && dut.f_cti_mode == 2'd3)
+    r9_neg_cov_errs++;
   end
  end
 endmodule

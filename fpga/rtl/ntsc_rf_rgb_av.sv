@@ -105,7 +105,7 @@ wire repair_vertical;wire d_video,d_conditioning,d_fm;
  end
  if(FM_REPAIR) begin: repaired
  ntsc_video_fm_repaired #(.GUARDED_REPAIR(GUARDED_REPAIR),.REFERENCE_POLICY(REFERENCE_POLICY),.ANALYTIC_CONJ(USE_ANALYTIC_CONJ),.HILBERT_FILE(HILBERT_FILE),.LOWPASS_FILE(LOWPASS_FILE),.CENTERED_Q4(RF_FILTER),.RF_POWER_MIN(RF_POWER_MIN)) fm(.fast_clk(sync_fast_clk),.finish(finish&&d_conditioning&&!rf_valid),.repair_vertical,.audio_sync_bus,.drain_idle(d_fm),
-  .clk,.reset,.rf_mtf_mode,.rf_mtf_applied,.rf_eq_ctrl_bus,.rfsic_en,.rf_eq_tel_bus,.rfsic_active,.rfsic_status,.in_valid(rf_valid),.in_ready(rf_ready),.in_good(rf_good),.in_sample(rf_sample),.in_index(rf_index),
+  .clk,.reset,.core_cold_reset,.rf_mtf_mode,.rf_mtf_applied,.rf_eq_ctrl_bus,.rfsic_en,.rf_eq_tel_bus,.rfsic_active,.rfsic_status,.in_valid(rf_valid),.in_ready(rf_ready),.in_good(rf_good),.in_sample(rf_sample),.in_index(rf_index),
   .out_valid(fm_valid),.out_ready(fm_ready),.out_good(fm_good),.out_sample(fm_sample),.out_index(fm_index),
   .out_original_good(),.out_repaired(),.rf_power,.burst_rf_valid,.burst_rf_good,.burst_rf_supported,.burst_rf_sample,.burst_rf_index,
   .fm_rep_valid,.fm_rep_group,

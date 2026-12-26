@@ -586,6 +586,23 @@ try {
                 Top    = 'tb_vbi_cc_wss_and_mask'
                 Args   = @()
                 Marker = 'PASS ALL VBI CC/WSS + BOTTOM CC OSD + OVERSCAN MASK CHECKS!'
+            },
+            @{
+                Name   = 'audit_p2_rtl_fixes'
+                Files  = @(
+                    '../../../fpga/rtl/rf_native_mac.v',
+                    '../../../fpga/rtl/reconstructed_pixel.sv',
+                    '../../../fpga/rtl/scale_rgb4_pairs.sv',
+                    '../../../fpga/rtl/ycbcr10_to_rgb8_dither.sv',
+                    '../../../fpga/rtl/neural_cached_raster.sv',
+                    '../../../fpga/rtl/audio_video_events.sv',
+                    '../../../fpga/qsys/analog_writer/analog_timed_return_bridge_10/efm_clock_recovery.sv',
+                    '../../../fpga/qsys/analog_writer/analog_timed_return_bridge_10/efm_dma_endpoint.sv',
+                    '../../../sim/tb_audit_p2_rtl_fixes.sv'
+                )
+                Top    = 'tb_audit_p2_rtl_fixes'
+                Args   = @('-L', 'tennm_ver')
+                Marker = 'PASS ALL AUDIT PHASE 2 RTL FIXES (R-1, R-2, R-12, R-13, R-14)!'
             }
         )
         foreach ($suite in $prodSuites) {

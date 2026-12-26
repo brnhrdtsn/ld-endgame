@@ -4,8 +4,11 @@
 // Uses 8 rf_native_mac DSPs (4 for I_out, 4 for Q_out), 0 M20Ks, ~200 ALMs, 0 240 MHz logic.
 // Coefficients are signed 16-bit Q14 (16384 = 1.0). Reset / !eq_enable loads bit-exact identity
 // (hr[3]=16384, all others 0) so toggling eq_enable live has zero sample jump or index discontinuity.
-module ntsc_rf_eq7 (
+module ntsc_rf_eq7 #(
+ parameter bit USE_COLD_RESET = 1'b0
+)(
  input  logic        clk, reset, en,
+ input  logic        cold_reset = 1'b0,
  input  logic        eq_enable,
  input  logic        tap_wr_en,
  input  logic [2:0]  tap_wr_idx,  // 0..6
@@ -121,8 +124,10 @@ module ntsc_rf_eq7 (
   end
  end
 
- wire load_act_id = reset || (!busy && !eq_enable);
- wire load_act_sh = !reset && !busy && eq_enable && (!en_active || commit_pending);
+ wire sh_rst      = USE_COLD_RESET ? cold_reset : reset;
+ wire swap_ok     = !reset && ((busy && en) || (!busy && !(en && in_valid)));
+ wire load_act_id = reset || (swap_ok && !eq_enable);
+ wire load_act_sh = swap_ok && eq_enable && (!en_active || commit_pending);
 
  always_ff @(posedge clk) begin
   if (load_act_id) begin
@@ -139,11 +144,19 @@ module ntsc_rf_eq7 (
  end
 
  always_ff @(posedge clk) begin
-  if (reset) begin
+  if (sh_rst) begin
    for (int k = 0; k < TAPS; k++) begin
     sh_r[k]  <= (k == DELAY) ? 16'sd16384 : 16'sd0;
     sh_i[k]  <= 16'sd0;
    end
+  end else if (!reset && tap_wr_en && tap_wr_idx < TAPS[2:0]) begin
+   if (tap_wr_imag) sh_i[tap_wr_idx] <= tap_wr_data;
+   else             sh_r[tap_wr_idx] <= tap_wr_data;
+  end
+ end
+
+ always_ff @(posedge clk) begin
+  if (reset) begin
    commit_pending <= 1'b0;
    en_active      <= 1'b0;
    have_input <= 1'b0;
@@ -152,15 +165,11 @@ module ntsc_rf_eq7 (
    good_hist <= '0;
    valid_q <= 1'b0; good_q <= 1'b0;
   end else begin
-   // Shadow tap writes & commit latch run unconditionally even while pipeline is stalled
-   if (tap_wr_en && tap_wr_idx < TAPS[2:0]) begin
-    if (tap_wr_imag) sh_i[tap_wr_idx] <= tap_wr_data;
-    else             sh_r[tap_wr_idx] <= tap_wr_data;
-   end
+   // Commit latch runs unconditionally even while pipeline is stalled
    if (tap_commit) commit_pending <= 1'b1;
 
-   // Atomic bank swap & enable update only between samples (!busy)
-   if (!busy) begin
+   // Atomic bank swap & enable update strictly at sample boundaries (never mid-sample!)
+   if (swap_ok) begin
     en_active <= eq_enable;
     if (!eq_enable || !en_active || commit_pending) commit_pending <= 1'b0;
    end

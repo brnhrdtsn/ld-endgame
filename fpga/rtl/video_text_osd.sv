@@ -72,11 +72,12 @@ module video_text_osd #(
  // 1. Bus-domain CSR (100 MHz hps_clk) + safe 1-bit CDC into/from pixel_clk
  // -------------------------------------------------------------------------
  logic osd_en_bus, cc_en_bus, hps_ready_bus;
- logic [1:0] edge_mask_bus;
+ logic [1:0] edge_mask_bus, edge_mask_gray_bus;
  wire osd_en_pix, osd_applied_bus, cc_en_pix, cc_applied_bus, hps_ready_pix, zoom_wide_pix;
+ wire [1:0] edge_mask_gray_pix, edge_mask_gray_applied_bus;
  wire [1:0] edge_mask_pix, edge_mask_applied_bus;
  logic osd_en_frame, cc_en_frame, hps_ready_frame, zoom_wide_frame;
- logic [1:0] edge_mask_frame;
+ logic [1:0] edge_mask_frame, edge_mask_gray_frame;
 
  wire full_write = csr_write && !csr_read && (csr_byteenable == 4'hF);
  wire ctrl_write = full_write && (csr_writedata[31:16] == 16'h4F53);
@@ -87,12 +88,14 @@ module video_text_osd #(
    osd_en_bus <= 1'b0;
    cc_en_bus <= 1'b0;
    edge_mask_bus <= 2'd0;
+   edge_mask_gray_bus <= 2'd0;
    hps_ready_bus <= 1'b0;
   end else begin
    if (ctrl_write) begin
-    osd_en_bus    <= csr_writedata[0];
-    cc_en_bus     <= csr_writedata[1];
-    edge_mask_bus <= csr_writedata[3:2];
+    osd_en_bus         <= csr_writedata[0];
+    cc_en_bus          <= csr_writedata[1];
+    edge_mask_bus      <= csr_writedata[3:2];
+    edge_mask_gray_bus <= {csr_writedata[3], csr_writedata[3] ^ csr_writedata[2]};
    end
    if (ENABLE_IDLE_TEXT && cell_write && (csr_writedata[18:10] == READY_COMMIT_ADDR))
     hps_ready_bus <= 1'b1;
@@ -116,12 +119,14 @@ module video_text_osd #(
  );
  for (genvar m = 0; m < 2; m++) begin : mask_cdc
   ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) m_req_cdc (
-   .clk(pixel_clk), .async_in(edge_mask_bus[m]), .sync_out(edge_mask_pix[m])
+   .clk(pixel_clk), .async_in(edge_mask_gray_bus[m]), .sync_out(edge_mask_gray_pix[m])
   );
   ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) m_app_cdc (
-   .clk(bus_clk), .async_in(edge_mask_frame[m]), .sync_out(edge_mask_applied_bus[m])
+   .clk(bus_clk), .async_in(edge_mask_gray_frame[m]), .sync_out(edge_mask_gray_applied_bus[m])
   );
  end
+ assign edge_mask_pix         = {edge_mask_gray_pix[1],         edge_mask_gray_pix[1]         ^ edge_mask_gray_pix[0]};
+ assign edge_mask_applied_bus = {edge_mask_gray_applied_bus[1], edge_mask_gray_applied_bus[1] ^ edge_mask_gray_applied_bus[0]};
  ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(0)) zw_cdc (
   .clk(pixel_clk), .async_in(zoom_wide), .sync_out(zoom_wide_pix)
  );
@@ -156,7 +161,7 @@ module video_text_osd #(
                       ((px_y < {6'd0, mask_vy}) || (px_y >= (11'd720 - {6'd0, mask_vy})) ||
                        (px_x < (pic_x_lo + {6'd0, mask_hx})) || (px_x >= (pic_x_hi - {6'd0, mask_hx})));
 
- wire in_osd_0 = osd_en_now && de &&
+ wire in_osd_0 = osd_en_now && !choose_idle && de &&
                  (px_x >= 11'(OSD_X0)) && (px_x < 11'(OSD_X0 + OSD_W)) &&
                  (px_y >= 11'(OSD_Y0)) && (px_y < 11'(OSD_Y0 + OSD_H));
  wire in_cc_0  = cc_en_now && !choose_idle && de &&
@@ -306,6 +311,7 @@ module video_text_osd #(
    osd_en_frame <= 1'b0;
    cc_en_frame <= 1'b0;
    edge_mask_frame <= 2'd0;
+   edge_mask_gray_frame <= 2'd0;
    zoom_wide_frame <= 1'b0;
    hps_ready_frame <= 1'b0;
    idle_r <= ENABLE_IDLE_TEXT;
@@ -324,10 +330,11 @@ module video_text_osd #(
    idle_active <= ENABLE_IDLE_TEXT;
   end else begin
    if (frame_start) begin
-    osd_en_frame    <= osd_en_pix;
-    cc_en_frame     <= cc_en_pix;
-    edge_mask_frame <= edge_mask_pix;
-    zoom_wide_frame <= zoom_wide_pix;
+    osd_en_frame         <= osd_en_pix;
+    cc_en_frame          <= cc_en_pix;
+    edge_mask_frame      <= edge_mask_pix;
+    edge_mask_gray_frame <= {edge_mask_pix[1], edge_mask_pix[1] ^ edge_mask_pix[0]};
+    zoom_wide_frame      <= zoom_wide_pix;
     if (ENABLE_IDLE_TEXT) begin
      hps_ready_frame <= hps_ready_pix;
      idle_r <= choose_idle;

@@ -48,6 +48,7 @@ module neural_cached_raster #(
  // Adopt 5 blank lines before active video to prime four filtered rows in all 3 modes.
  wire adopt=h==0&&v==ADOPT_V&&pending&&!event_overflow;
  logic [8:0] make_row;logic [9:0] load_x,loaded_x;logic load_active,load_done;logic [10:0] hx;
+ logic retire_pend;logic [7:0] retire_row_r;
  localparam IDLE=0,FILTER=1,FINISH=2;
  logic [1:0] state;logic source_good;
  logic signed [9:0] ybase;logic [1:0] yphase;
@@ -64,7 +65,7 @@ module neural_cached_raster #(
  wire [8:0] pend_row_start = (pending_zoom_mode == 2'd1) ? {pend_need_lo[8:3], 3'b000} : 9'd0;
  wire skip_row = crop_v && ((make_row < need_lo) || (make_row > need_hi));
  wire [9:0] prime_end = {1'b0, need_lo} + 10'd5;
- wire space=({1'b0,make_row}<prime_end)||(v<720&&$signed({2'b0,make_row})-11'sd5<oldest_needed);
+ wire space=!visible||(v>=10'd720&&v<ADOPT_V)||({1'b0,make_row}<prime_end)||(v<720&&$signed({2'b0,make_row})-11'sd5<oldest_needed);
  wire row_match=grant_present[make_row[2:1]]&&grant_epoch[make_row[2:1]]==epoch&&grant_row[make_row[2:1]]==make_row[8:1];
  assign cache_read=!reset&&load_active;
  assign cache_slot=make_row[2:1];assign cache_x=load_x;
@@ -260,6 +261,7 @@ module neural_cached_raster #(
    pending_epoch<=0;pending_field<=0;pending_parity<=0;pending_weave<=0;
    grant_present<=0;grant_good<=0;row_valid<=0;state<=IDLE;make_row<=480;
    load_x<=0;loaded_x<=0;load_active<=1'b0;load_done<=1'b0;hx<=0;base<=16;phase<=8'd11;source_good<=0;
+   retire_pend<=1'b0;retire_row_r<=8'd0;
    event_valid<=0;event_data<=0;event_overflow<=0;row_underflows<=0;frames_repeated<=0;signal_lost<=1;video_pixel_flags<=0;
    for(integer s=0;s<4;s++)begin grant_epoch[s]<=0;grant_row[s]<=0;row_tag[s]<=0;end
   end else begin
@@ -303,7 +305,7 @@ module neural_cached_raster #(
      active<=1'b1;
      visible<=(!have_field||pending_field!=field_id||age+1<STALE_FRAMES);
      signal_lost<=!(!have_field||pending_field!=field_id||age+1<STALE_FRAMES);
-     row_valid<=0;state<=IDLE;load_active<=1'b0;load_done<=1'b0;loaded_x<=10'd0;
+     row_valid<=0;state<=IDLE;load_active<=1'b0;load_done<=1'b0;loaded_x<=10'd0;retire_pend<=1'b0;
      zoom_mode_f<=pending_zoom_mode;zoom_vstart_f<=pending_zoom_vstart;
      zoom_applied<={pending_zoom_mode,pending_zoom_vstart};
      pending<=0;epoch<=pending_epoch;field_id<=pending_field;parity<=pending_parity;weave<=pending_weave;have_field<=1;
@@ -312,41 +314,52 @@ module neural_cached_raster #(
      make_row<=pend_row_start;event_valid<=1;event_data<={2'b01,pending_epoch,8'd0};
     end else if(!active||make_row>=make_row_end)begin
      active<=1'b0;visible<=1'b0;signal_lost<=1'b1;
-     row_valid<=0;make_row<=make_row_end;state<=IDLE;load_active<=1'b0;load_done<=1'b0;loaded_x<=10'd0;
+     row_valid<=0;make_row<=make_row_end;state<=IDLE;load_active<=1'b0;load_done<=1'b0;loaded_x<=10'd0;retire_pend<=1'b0;
     end else begin
      // Keep active=1 while tail rows finish retiring so neural_memory_output never deadlocks.
      visible<=1'b0;
     end
-   end else case(state)
-    IDLE:if(active&&make_row<make_row_end&&row_match&&!event_overflow)begin
-     if(skip_row)begin
-      if(!(h==12'd0&&v==10'd720)&&event_ready)begin
-       if(make_row[0])begin event_valid<=1;event_data<={2'b10,epoch,make_row[8:1]};end
-       make_row<=make_row+1'b1;
-      end
-     end else if(space)begin
-      state<=FILTER;load_active<=1'b1;load_done<=1'b0;load_x<=10'd0;loaded_x<=10'd0;
-      hx<=11'd0;base<=10'd16;phase<=wide_h?8'd28:8'd11;
-      source_good<=grant_good[make_row[2:1]];
-     end
+   end else begin
+    if(retire_pend&&!(h==12'd0&&v==10'd720)&&event_ready)begin
+     event_valid<=1'b1;event_data<={2'b10,epoch,retire_row_r};retire_pend<=1'b0;
     end
-    FILTER:if(can_filter)begin
-     if(hx==hx_last)state<=FINISH;else begin
-      hx<=hx+11'd1;
-      if(wide_h)begin
-       if(phase>=8'd71)begin phase<=phase-8'd71;base<=base+10'd1;end else phase<=phase+8'd105;
-      end else begin
-       if(phase>=8'd9)begin phase<=phase-8'd9;base<=base+10'd1;end else phase<=phase+8'd35;
+    case(state)
+     IDLE:if(active&&make_row<make_row_end&&row_match&&!event_overflow&&!retire_pend)begin
+      if(skip_row)begin
+       if(!(h==12'd0&&v==10'd720)&&event_ready)begin
+        if(make_row[0])begin event_valid<=1;event_data<={2'b10,epoch,make_row[8:1]};end
+        make_row<=make_row+1'b1;
+       end
+      end else if(space)begin
+       state<=FILTER;load_active<=1'b1;load_done<=1'b0;load_x<=10'd0;loaded_x<=10'd0;
+       hx<=11'd0;base<=10'd16;phase<=wide_h?8'd28:8'd11;
+       source_good<=grant_good[make_row[2:1]];
       end
      end
-    end
-    FINISH:if(hdone&&hx_pipe[3]==hx_last&&load_done)begin
-     row_tag[mod5_9(make_row)]<=make_row;row_valid[mod5_9(make_row)]<=1;
-     if(make_row[0])begin event_valid<=1;event_data<={2'b10,epoch,make_row[8:1]};end
-     make_row<=make_row+1'b1;state<=IDLE;
-    end
-    default:state<=IDLE;
-   endcase
+     FILTER:if(can_filter)begin
+      if(hx==hx_last)state<=FINISH;else begin
+       hx<=hx+11'd1;
+       if(wide_h)begin
+        if(phase>=8'd71)begin phase<=phase-8'd71;base<=base+10'd1;end else phase<=phase+8'd105;
+       end else begin
+        if(phase>=8'd9)begin phase<=phase-8'd9;base<=base+10'd1;end else phase<=phase+8'd35;
+       end
+      end
+     end
+     FINISH:if(hdone&&hx_pipe[3]==hx_last&&load_done)begin
+      row_tag[mod5_9(make_row)]<=make_row;row_valid[mod5_9(make_row)]<=1;
+      if(make_row[0])begin
+       if(!(h==12'd0&&v==10'd720)&&event_ready&&!retire_pend)begin
+        event_valid<=1;event_data<={2'b10,epoch,make_row[8:1]};
+       end else begin
+        retire_pend<=1'b1;retire_row_r<=make_row[8:1];
+       end
+      end
+      make_row<=make_row+1'b1;state<=IDLE;
+     end
+     default:state<=IDLE;
+    endcase
+   end
   end
  end
 endmodule

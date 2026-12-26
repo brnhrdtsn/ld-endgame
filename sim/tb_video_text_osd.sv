@@ -395,6 +395,52 @@ module tb_video_text_osd;
     $display("ERR expected 3 active frames before idle re-entry, got %0d", idle_video_seen);
     errors++;
    end
+
+   //    d) R-15: Enable status OSD while idle_active==1 -> status OSD box (16..79, 20..51) MUST remain pure idle black!
+   //       Also verify Gray-coded edge_mask_bus -> edge_mask_applied_bus for all 4 values (0, 1, 2, 3).
+   begin
+    integer osd_bleed_hits;
+    osd_bleed_hits = 0;
+    write_idle_cell(2'd0, 6'd0, 1'b1, 2'd1, 7'h49); // 'I' green + bg_en=1 at (16..31, 20..51)
+    for (int m = 0; m < 4; m++) begin
+     @(negedge bus_clk);
+     idle_csr_write = 1'b1; idle_csr_wdata = 32'h4F530001 | (m << 2); // osd_en=1, edge_mask=m
+     @(posedge bus_clk); #1;
+     idle_csr_write = 1'b0;
+     repeat (10) @(posedge pixel_clk);
+     // Run 1 idle frame (idle_sig_lost is already 1 and idle_r==1 from step c!)
+     for (int y = 0; y < V_TOT; y++) begin
+      for (int x = 0; x < H_TOT; x++) begin
+       @(negedge pixel_clk);
+       de          = (x < H_ACT) && (y < V_ACT);
+       frame_start = (x == 0) && (y == 0);
+       hsync_n     = !(x >= H_ACT + 4 && x < H_ACT + 12);
+       vsync_n     = !(y >= V_ACT + 1 && y < V_ACT + 3);
+       rgb         = de ? 24'h9050D0 : 24'h101010;
+       @(posedge pixel_clk);
+       #1;
+       exp_flg_d[2] = exp_flg_d[1]; exp_flg_d[1] = exp_flg_d[0]; exp_flg_d[0] = {frame_start, vsync_n, hsync_n, de};
+       exp_x_d[2]   = exp_x_d[1];   exp_x_d[1]   = exp_x_d[0];   exp_x_d[0]   = x;
+       exp_y_d[2]   = exp_y_d[1];   exp_y_d[1]   = exp_y_d[0];   exp_y_d[0]   = y;
+       if (exp_flg_d[2][0] && exp_x_d[2] >= 16 && exp_x_d[2] < 80 && exp_y_d[2] >= 20 && exp_y_d[2] < 52) begin
+        if (idle_out_rgb !== 24'h101010) osd_bleed_hits++;
+       end
+      end
+     end
+     repeat (10) @(posedge bus_clk);
+     if (idle_csr_rd[7:6] !== m[1:0]) begin
+      $display("ERR R-15 Gray-coded edge_mask_applied mismatch: got=%0d exp=%0d (csr=%h)",
+               idle_csr_rd[7:6], m, idle_csr_rd);
+      errors++;
+     end
+    end
+    if (osd_bleed_hits != 0) begin
+     $display("ERR R-15 status OSD bled onto idle screen (%0d pixels)!", osd_bleed_hits);
+     errors++;
+    end else begin
+     $display("PASS R-15: status OSD suppressed during idle + Gray-coded edge_mask 0..3 verified!");
+    end
+   end
   end
 
   if (errors == 0) begin

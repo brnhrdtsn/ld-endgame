@@ -483,6 +483,59 @@ module tb_vbi_cc_wss_and_mask;
    end
   end
 
+  // R-6: Verify >100 IRE bright WSS (115/15 IRE -> v_hi+v_lo=+520 > +511) & wide-swing CC (+100/-30 IRE -> v_hi-v_lo=+520 > +511)
+  begin : test_r6_vbi_overflow
+   logic [13:0] d14;
+   logic [5:0]  crc6;
+   logic [19:0] bits20;
+   logic [15:0] cc_pay;
+   d14    = 14'h2A55;
+   crc6   = compute_wss_crc6(d14);
+   bits20 = {crc6, d14};
+   cc_pay = {odd_par(7'h5A), odd_par(7'h41)}; // "AZ"
+   // Bright WSS: high=115 IRE (+460 Q2), low=15 IRE (+60 Q2) -> sum=+520 (wrapped in 10-bit!)
+   for (int x = 0; x < 910; x++) begin
+    automatic int rel = x - 160;
+    automatic real ire = 15.0;
+    if (rel >= 0 && rel < 32) ire = 115.0;
+    else if (rel >= 32 && rel < 64) ire = 15.0;
+    else if (rel >= 64 && rel < 64 + 20 * 32) ire = bits20[(rel - 64) / 32] ? 115.0 : 15.0;
+    in_valid <= 1'b1; in_good <= 1'b1; in_known <= 1'b1; in_parity <= 1'b0; in_repaired <= 1'b0;
+    in_slot <= 9'd19; in_pixel <= x[9:0]; in_sample <= 24'(int'(ire * 4096.0));
+    @(posedge core_clk);
+   end
+   in_valid <= 1'b0; @(posedge core_clk);
+   vbi_csr_read(1'b0, 5'd18, rd);
+   if (rd[23:20] !== 4'h5 || rd[19] !== 1'b1 || rd[13:0] !== d14) begin
+    $display("ERR R-6 bright WSS (>100 IRE) failed: got=%06x exp data=%04x", rd, d14);
+    errors++;
+   end
+   // Wide-swing CC: CRI swings -30..+100 IRE (-120..+400 Q2 -> v_hi-v_lo=+520, wrapped in 10-bit!)
+   for (int x = 0; x < 910; x++) begin
+    automatic real rel = real'(x) - 152.0;
+    automatic real ire = -30.0;
+    if (rel >= 0.0 && rel < 7.0 * 28.4375)
+     ire = 35.0 - 65.0 * $cos(2.0 * 3.1415926535 * rel / 28.4375);
+    else if (rel >= 7.0 * 28.4375 && rel < 9.0 * 28.4375)
+     ire = -30.0;
+    else if (rel >= 9.0 * 28.4375 && rel < 10.0 * 28.4375)
+     ire = 100.0;
+    else if (rel >= 10.0 * 28.4375 && rel < 26.0 * 28.4375) begin
+     automatic int bi = int'($floor((rel - 10.0 * 28.4375) / 28.4375));
+     ire = cc_pay[bi] ? 100.0 : -30.0;
+    end
+    in_valid <= 1'b1; in_good <= 1'b1; in_known <= 1'b1; in_parity <= 1'b0; in_repaired <= 1'b0;
+    in_slot <= 9'd20; in_pixel <= x[9:0]; in_sample <= 24'(int'(ire * 4096.0));
+    @(posedge core_clk);
+   end
+   in_valid <= 1'b0; @(posedge core_clk);
+   vbi_csr_read(1'b1, 5'd17, rd);
+   if (rd[23:20] !== 4'hC || rd[15:0] !== cc_pay) begin
+    $display("ERR R-6 wide-swing CC (+100/-30 IRE) failed: got=%06x exp=%04x", rd, cc_pay);
+    errors++;
+   end
+  end
+
   if (errors == 0) begin
    $display("PASS ALL VBI CC/WSS + BOTTOM CC OSD + OVERSCAN MASK CHECKS!");
   end else begin

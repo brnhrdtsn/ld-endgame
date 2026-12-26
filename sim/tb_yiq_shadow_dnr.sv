@@ -105,7 +105,7 @@ module tb_yiq_shadow_dnr;
   int idx;
   idx = den >> 1;
   if (idx <= 0) recip_ref = 0;
-  else recip_ref = iclamp((65536 + idx) / (2 * idx + 1), 0, 1023);
+  else recip_ref = iclamp((65536 + idx) / (2 * idx + 1), 0, 8191);
  endfunction
 
  function automatic int bayer4x4_ref(input int y2, input int x2);

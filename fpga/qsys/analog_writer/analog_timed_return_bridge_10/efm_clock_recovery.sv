@@ -12,9 +12,9 @@ module efm_clock_recovery(input logic clk,reset,in_valid,input logic signed [15:
  logic signed [31:0] reference_time,interval,period,phase,next_time,error,phase_next,period_next,adjustment;
  logic signed [3:0] hysteresis,next_hysteresis;
  logic [3:0] ticks;logic [6:0] iterations;
- (* ramstyle = "M20K, no_rw_check" *) logic [33:0] queue_nd[0:3];
- (* ramstyle = "M20K, no_rw_check" *) logic [79:0] queue_gs[0:3];
- logic [1:0] read_ptr,write_ptr;logic [2:0] queued;
+ (* ramstyle = "M20K, no_rw_check" *) logic [33:0] queue_nd[0:7];
+ (* ramstyle = "M20K, no_rw_check" *) logic [79:0] queue_gs[0:7];
+ logic [2:0] read_ptr,write_ptr;logic [2:0] queued;
  wire push=in_valid&&(previous[15]!=in_sample[15]);wire pop=state==IDLE&&queued!=0;
  logic [63:0] edge_source;logic [3:0] edge_fraction;
  assign idle=!reset&&!fault&&state==IDLE&&queued==0&&!in_valid&&!out_valid&&!out_break;

@@ -13,7 +13,7 @@ module tb_adv7513_audio_mode;
  reg [3:0] csr_be = 4'hF;
  wire [31:0] csr_rdata;
  wire [1:0] mode_ctrl, mode_applied;
- wire mode_busy;
+ wire mode_busy, audio_clk_48k;
  reg wide_req = 0;
  wire wide_app;
 
@@ -48,6 +48,7 @@ module tb_adv7513_audio_mode;
   .start, .read_cmd, .address, .reg_address, .write_data,
   .done, .bus_error, .read_data, .ready, .fault, .fault_code,
   .audio_mode(mode_ctrl), .audio_mode_applied(mode_applied), .audio_mode_busy(mode_busy),
+  .audio_clk_48k(audio_clk_48k),
   .video_aspect_wide(wide_req), .video_aspect_applied(wide_app)
  );
 
@@ -74,9 +75,19 @@ module tb_adv7513_audio_mode;
  endtask
 
  // Monitor that 0x44=0x11 mute precedes any 0x12/0x15/0x03 change during runtime switch
+ // and that audio_clk_48k (R-8) ONLY toggles while ADV7513 is muted (0x44 == 0x11)!
  reg saw_mute_on_switch = 0;
+ reg prev_audio_clk_48k = 0;
  always @(posedge ctrl_clk) begin
-  if (dut.state == dut.AUDIO_MUTE_CHECK && read_data == 8'h11) saw_mute_on_switch <= 1;
+  if (ctrl_reset) begin
+   prev_audio_clk_48k <= 0;
+  end else begin
+   if (dut.state == dut.AUDIO_MUTE_CHECK && read_data == 8'h11) saw_mute_on_switch <= 1;
+   if (ready && (audio_clk_48k !== prev_audio_clk_48k) && (sink.registers[8'h44] !== 8'h11))
+    $fatal(1, "FAIL R-8: audio_clk_48k toggled (%b->%b) while ADV7513 unmuted (0x44=%h)!",
+           prev_audio_clk_48k, audio_clk_48k, sink.registers[8'h44]);
+   prev_audio_clk_48k <= audio_clk_48k;
+  end
  end
 
  initial begin
@@ -136,6 +147,7 @@ module tb_adv7513_audio_mode;
   write_csr(32'h414D0003);
   wait_applied(2'b11);
   if (!saw_mute_on_switch) $fatal(1, "Missing 0x44=0x11 audio mute before mode 3 switch");
+  if (audio_clk_48k !== 1'b1) $fatal(1, "FAIL R-8: audio_clk_48k did not assert for 48 kHz mode 3");
   if (sink.registers[8'h03] !== 8'h00 || sink.registers[8'h12] !== 8'h80 ||
       sink.registers[8'h15] !== 8'h20 || sink.registers[8'h73] !== 8'h00 ||
       sink.registers[8'h0c] !== 8'h84 || sink.registers[8'h44] !== 8'h79)
@@ -148,6 +160,7 @@ module tb_adv7513_audio_mode;
   write_csr(32'h414D0002);
   wait_applied(2'b10);
   if (!saw_mute_on_switch) $fatal(1, "Missing 0x44=0x11 audio mute before mode 2 switch");
+  if (audio_clk_48k !== 1'b0) $fatal(1, "FAIL R-8: audio_clk_48k did not clear for 44.1 kHz mode 2");
   if (sink.registers[8'h03] !== 8'h80 || sink.registers[8'h12] !== 8'h80 ||
       sink.registers[8'h15] !== 8'h00 || sink.registers[8'h73] !== 8'h00 ||
       sink.registers[8'h44] !== 8'h79)

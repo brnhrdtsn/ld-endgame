@@ -328,10 +328,10 @@ for (genvar d = 0; d < 14; d++) begin: diag_cdc
  ipm_cdc_1clk_sync #(.NUM_STAGES(3),.INITIAL_VALUE(0)) sync_u(
   .clk(hps_clk),.async_in(diag_async[d]),.sync_out(diag_sync[d]));
 end
-wire [31:0] source_csr_data,dnr_csr_data,cti_csr_data,audio_mode_csr_data,vbi_csr_data,audio_return_data;wire audio_return_wait;
+wire [31:0] source_csr_data,dnr_csr_data,cti_csr_data,audio_mode_csr_data,vbi_csr_data,audio_return_data;wire audio_return_wait,cti_csr_wait;
 wire [31:0] diag_csr_data = {16'h5244, diag_sync[13:2], loader_fault, loader_quarantine, diag_sync[1:0]};
 assign audio_csr_readdata=source_csr_select?source_csr_data:dnr_csr_select?dnr_csr_data:cti_csr_select?cti_csr_data:audio_mode_csr_select?audio_mode_csr_data:diag_csr_select?diag_csr_data:vbi_csr_select?vbi_csr_data:osd_csr_select?osd_csr_data:audio_return_data;
-assign audio_csr_waitrequest=(source_csr_select||dnr_csr_select||cti_csr_select||audio_mode_csr_select||diag_csr_select||vbi_csr_select||osd_csr_select)?1'b0:audio_return_wait;
+assign audio_csr_waitrequest=cti_csr_select?cti_csr_wait:(source_csr_select||dnr_csr_select||audio_mode_csr_select||diag_csr_select||vbi_csr_select||osd_csr_select)?1'b0:audio_return_wait;
 rf_source_csr source_csr(.bus_clk(hps_clk),.bus_reset(source_bus_reset),.core_clk(clk),.core_reset,
  .read(audio_csr_read&&source_csr_select),.write(audio_csr_write&&source_csr_select),
  .writedata(audio_csr_writedata),.byteenable(audio_csr_byteenable),.readdata(source_csr_data),
@@ -341,7 +341,7 @@ yiq_dnr_csr dnr_csr(.bus_clk(hps_clk),.bus_reset(source_bus_reset),.core_clk(clk
  .writedata(audio_csr_writedata),.byteenable(audio_csr_byteenable),.readdata(dnr_csr_data),
  .y_requested(dnr_y_requested),.c_requested(dnr_c_requested),.dehalo_requested(dehalo_requested),.rf_mtf_requested(rf_mtf_requested),.ire0_requested(ire0_requested),
  .y_applied(dnr_y_applied),.c_applied(dnr_c_applied),.dehalo_applied(dehalo_applied),.rf_mtf_applied(rf_mtf_applied),.ire0_applied(ire0_applied),
- .cti_read(audio_csr_read&&cti_csr_select),.cti_write(audio_csr_write&&cti_csr_select),.cti_readdata(cti_csr_data),
+ .cti_read(audio_csr_read&&cti_csr_select),.cti_write(audio_csr_write&&cti_csr_select),.cti_readdata(cti_csr_data),.cti_waitrequest(cti_csr_wait),
  .cti_requested(cti_requested),.cti_applied(cti_applied),.rf_eq_ctrl_bus(rf_eq_ctrl_bus),.p2_ctrl_bus(p2_ctrl_bus),.zoom_ctrl_bus(zoom_ctrl_bus));
 wire audio_mode_ctrl_reset;
 reset_sync audio_mode_ctrl_init(.clk(CLOCK2_50),.async_reset(reset),.reset(audio_mode_ctrl_reset));

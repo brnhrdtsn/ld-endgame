@@ -156,6 +156,42 @@ module tb_ntsc_sync_holdover;
    in_strobe = 0; @(negedge clk);
    if (line_locked)
     $fatal(1, "Case E genuine phase shift failed to unlock!");
+   // Case F (R-4 & R-5): Reset clears have_period/trusted_period/previous_estimated + dropped post-EQ pulse 16 & 17 bridged!
+   @(negedge clk); reset = 1'b1; in_strobe = 1'b0;
+   @(posedge clk); #1;
+   if (dut.have_period !== 1'b0 || dut.trusted_period !== 12'd2542 || dut.previous_estimated !== 1'b0)
+    $fatal(1, "FAIL R-5: reset did not clear have_period=%b trusted_period=%0d prev_est=%b",
+           dut.have_period, dut.trusted_period, dut.previous_estimated);
+   fresh(64'd500000);
+   send_h_lines(253, 2353);
+   send_clean_vtrain(exp_start);
+   if (!parity_known || field_parity !== 1'b0) $fatal(1, "R-4 setup field0 failed");
+   send_h_lines(254, 1082);
+   send_clean_vtrain(exp_start);
+   if (!parity_known || field_parity !== 1'b1) $fatal(1, "R-4 setup field1 failed");
+   saved = fields;
+   send_h_lines(253, 2353);
+   exp_start = in_index;
+   for (int j = 0; j < 18; j++) begin
+    if (j == 16) begin flat(1270); end // drop post-EQ pulse 16 cleanly!
+    else if (j >= 6 && j < 12) begin pulse(1074); flat(196); end
+    else                       begin pulse(85);   flat(1185); end
+   end
+   if (fields != saved + 1 || !parity_known || field_parity !== 1'b0 || field_start !== exp_start)
+    $fatal(1, "FAIL R-4: dropped post-EQ pulse 16 broke VSYNC lock (fields=%0d/%0d)", fields, saved + 1);
+   saved = fields;
+   send_h_lines(254, 1082);
+   exp_start = in_index;
+   for (int j = 0; j < 18; j++) begin
+    if (j == 17) begin flat(2541); end // Field 1 (par=1): drop final post-EQ #17 -> 1.5H (3812) to first post-VBI HSYNC!
+    else if (j >= 6 && j < 12) begin pulse(1074); flat(196); end
+    else                       begin pulse(85);   flat(1185); end
+   end
+   pulse(188); flat(10); // First post-VBI HSYNC lands at 1.5H after post-EQ #16 -> triggers v_bridged_last_eq!
+   if (fields != saved + 1 || !parity_known || field_parity !== 1'b1 || field_start !== exp_start)
+    $fatal(1, "FAIL R-4: dropped post-EQ pulse 17 (par=1) broke VSYNC lock (fields=%0d/%0d)", fields, saved + 1);
+   $display("PASS: R-4 dropped post-EQ pulse 16 & 17 bridged + R-5 reset cleared period state");
+
    $display("PASS: Case D mid-line HSYNC noise rejection + Case E genuine phase-shift unlock");
   end
   $display("PASS: bounded sync holdover, recovery, budget, idle, discontinuity, pulse/field rejection, timeout, and Fix #3 VSYNC specks");

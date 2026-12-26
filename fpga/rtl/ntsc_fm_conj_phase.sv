@@ -45,6 +45,7 @@ module ntsc_fm_conj_phase #(
  logic [3:0]         idx_wp, idx_rp;
  logic [36:0]        ewcd_typ_p;
  logic [5:0]         ewcd_warm;
+ logic [11:0]        ewcd_hold_cnt;
 
  // Stage 0: power + complex conjugate product (37-bit signed R, X)
  (* multstyle = "dsp" *) logic signed [36:0] s0_r, s0_x;
@@ -305,7 +306,7 @@ module ntsc_fm_conj_phase #(
   if (reset) begin
    prev_valid <= 0; prev_ok <= 0; prev_supp <= 0;
    prev_i <= 0; prev_q <= 0; prev_power <= 0;
-   ewcd_typ_p <= 37'd0; ewcd_warm <= 6'd0;
+   ewcd_typ_p <= 37'd0; ewcd_warm <= 6'd0; ewcd_hold_cnt <= 12'd0;
    idx_wp <= 4'd0; idx_rp <= 4'd0; pipe_meta_wp <= 3'd0;
    for (int k = 0; k < 12; k++) begin
     h_v[k] <= 0; h_ok[k] <= 0; h_anc[k] <= 0; h_supp[k] <= 0;
@@ -340,7 +341,13 @@ module ntsc_fm_conj_phase #(
       end else begin
        if (ewcd_warm < 6'd32) ewcd_warm <= ewcd_warm + 6'd1;
        if (cur_power >= (ewcd_typ_p >> 2)) begin
-        ewcd_typ_p <= ewcd_typ_p - (ewcd_typ_p >> 6) + (cur_power >> 6);
+        ewcd_typ_p    <= ewcd_typ_p - (ewcd_typ_p >> 6) + (cur_power >> 6);
+        ewcd_hold_cnt <= 12'd0;
+       end else if (ewcd_hold_cnt >= 12'd2048) begin
+        // Bounded hold (~51 us @ 40 MSPS): allow tracker to decay if RF level drops >6 dB permanently
+        ewcd_typ_p    <= ewcd_typ_p - (ewcd_typ_p >> 6) + (cur_power >> 6);
+       end else begin
+        ewcd_hold_cnt <= ewcd_hold_cnt + 12'd1;
        end
       end
      end

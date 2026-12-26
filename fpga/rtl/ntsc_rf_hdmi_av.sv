@@ -122,11 +122,12 @@ module ntsc_rf_hdmi_av #(
  ipm_cdc_1clk_sync #(.NUM_STAGES(3),.INITIAL_VALUE(0)) avi_wide_app_cdc(
   .clk(clk),.async_in(avi_wide_applied),.sync_out(avi_wide_core));
  assign ped_word = {ped_word_pipe[23:1], avi_wide_core};
+ wire audio_clk_sel_48k;
  adv7513_control #(.POLL_CYCLES(POLL_CYCLES),.RETRY_CYCLES(RETRY_CYCLES),.EDID_POLLS(EDID_POLLS),
   .REQUIRE_MONITOR_SENSE(REQUIRE_MONITOR_SENSE),.AUDIO_ENABLE(1),.AUDIO_RATE_HZ(44100)) control(
   .clk(CLOCK2_50),.reset(control_reset),.irq_n(HDMI_TX_INT),.start(h_start),.read_cmd(h_read),.address(h_address),.reg_address(h_reg),.write_data(h_data),
   .done(h_done),.bus_error(h_error),.read_data(h_result),.ready(status_ready),.fault(status_fault),.fault_code(status_code),
-  .audio_mode(audio_mode_req),.audio_mode_applied,.audio_mode_busy,
+  .audio_mode(audio_mode_req),.audio_mode_applied,.audio_mode_busy,.audio_clk_48k(audio_clk_sel_48k),
   .video_aspect_wide(zoom_wide_ctrl),.video_aspect_applied(avi_wide_applied));
  // Pixel PLL loss is not a safe reason to flush outstanding AXI transactions.
  // Quarantine the memory path via readiness; coordinated cold reset recovers.
@@ -157,7 +158,7 @@ module ntsc_rf_hdmi_av #(
  wire audio_clk_44k,audio_locked_44k,audio_clk_48k,audio_locked_48k,audio_clk,audio_locked,audio_reset;
  audio_pll audio_clock(.refclk(CLOCK2_50),.rst(cold_reset),.locked(audio_locked_44k),.outclk_0(audio_clk_44k));
  audio_pll_48k audio_clock_48k(.refclk(CLOCK2_50),.rst(cold_reset),.locked(audio_locked_48k),.outclk_0(audio_clk_48k));
- audio_clk_mux audio_mux(.inclk0x(audio_clk_44k),.inclk1x(audio_clk_48k),.clkselect(audio_mode_req[0]),.outclk(audio_clk));
+ audio_clk_mux audio_mux(.inclk0x(audio_clk_44k),.inclk1x(audio_clk_48k),.clkselect(audio_clk_sel_48k),.outclk(audio_clk));
  assign audio_locked=audio_locked_44k&&audio_locked_48k;
  reset_sync audio_init(.clk(audio_clk),.async_reset(cold_reset||!audio_locked),.reset(audio_reset));
  assign HDMI_MCLK=audio_clk;

@@ -67,6 +67,7 @@ module ntsc_sync #(
     wire [TRAIN_BITS-1:0] spacing = low_start[TRAIN_BITS-1:0] - last_pulse;
     wire half_line_spacing = spacing >= 1211 && spacing <= 1331;
     wire full_line_spacing = spacing >= 2422 && spacing <= 2662;
+    wire three_half_spacing = spacing >= 3633 && spacing <= 3993;
     // Exact unsigned interval rewrite. h_delta already exists for H qualification.
     // A relative start in 12..120 implies h_delta=trusted_period+distance<8192.
     wire [12:0] relative_start = h_delta[12:0]-{1'b0,trusted_period};
@@ -177,9 +178,10 @@ module ntsc_sync #(
         half_line_spacing && line_locked && parity_known && candidate_known && candidate_window &&
         (candidate_parity == field_parity) && !v_skip_used;
     wire v_bridged_skip = (SHORT_GAP_SAMPLES > 0) && (position != 0) && expected_vertical_base &&
-        !v_skip_used && full_line_spacing && (position <= 5'd15) && (kind == expected_skip);
-    wire v_bridged_last_eq = (SHORT_GAP_SAMPLES > 0) && (position == 5'd16) && expected_vertical_base &&
-        !v_skip_used && (kind == 2'd1) && full_line_spacing;
+        !v_skip_used && full_line_spacing && (position <= 5'd16) && (kind == expected_skip);
+    wire v_bridged_last_eq = (SHORT_GAP_SAMPLES > 0) && (position == 5'd17) && expected_vertical_base &&
+        !v_skip_used && (kind == 2'd1) &&
+        (candidate_parity ? three_half_spacing : full_line_spacing);
     // Reject mid-line spurious H-width RF dropouts (< 1 line after last_h) while firmly
     // line-locked inside active picture (lines 20..250, where no half-line pulses exist).
     // Preserves last_h/line_locked so the real HSYNC at multiple==1 locks with 0 dropped lines,
@@ -204,6 +206,9 @@ module ntsc_sync #(
             low <= 0;
             have_index <= 0;
             have_h <= 0;
+            have_period <= 1'b0;
+            trusted_period <= 12'd2542;
+            previous_estimated <= 1'b0;
             h_age <= 0;
             last_pulse <= 0;
             position <= 0;
@@ -246,7 +251,7 @@ module ntsc_sync #(
             previous_index <= in_index;
             if (have_h) h_age <= h_age_now;
             // Timeouts count samples, never idle fabric clocks.
-            if (position != 0 && train_age > 4000) begin position <= 0; v_skip_used <= 0; end
+            if (position != 0 && train_age > 4200) begin position <= 0; v_skip_used <= 0; end
             if (position == 0 && have_h && h_over_11000) begin
                 line_locked <= 0;
                 line_run <= 0;
