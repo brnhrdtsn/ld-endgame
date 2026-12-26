@@ -302,6 +302,40 @@ void test_writer_fail_closed() {
     std::cout << "[PASS] Fail-closed audio_return::Writer::begin word-27 check (0x414D000A)\n";
 }
 
+void test_legacy_14bit_fsize_quirk(const std::vector<std::vector<uint8_t>>& truth) {
+    // Legacy 1997-1999 14-bit DTS LaserDiscs (FSIZE+1 = 2013 or 2048 stored in header for a
+    // 1024-word / 1792-byte repacked 512-sample frame) must lock, extract, pack IEC 61937-5,
+    // and decode 5.1->2.0 PCM cleanly without rejecting needed_words > stride_words.
+    assert(truth.size() >= 6);
+    std::vector<int16_t> pcm;
+    for (size_t f = 0; f < 6; ++f) {
+        auto patched = truth[f];
+        assert(patched.size() == 1792);
+        const uint16_t quirk_fsize_m1 = (f < 3) ? 2012u : 2047u; // FSIZE+1 = 2013 and 2048
+        patched[5] = uint8_t((patched[5] & 0xFCu) | ((quirk_fsize_m1 >> 12) & 0x03u));
+        patched[6] = uint8_t((quirk_fsize_m1 >> 4) & 0xFFu);
+        patched[7] = uint8_t((patched[7] & 0x0Fu) | ((quirk_fsize_m1 & 0x0Fu) << 4));
+        auto words = dts_ld::pack_bytes_to_14bit_le(patched.data(), patched.size(), 1024);
+        pcm.insert(pcm.end(), words.begin(), words.end());
+    }
+
+    std::vector<dts_ld::DtsCoreFrame> got;
+    dts_ld::DtsStreamExtractor ext([&](const dts_ld::DtsCoreFrame& fr) { got.push_back(fr); });
+    ext.push_efm_samples(pcm.data(), nullptr, pcm.size() / 2);
+    assert(ext.stats().locked && got.size() == 6);
+
+    dts_ld::DtsPcmDecoder dec(false, false);
+    dts_ld::Iec61937DtsBurst burst;
+    dts_ld::StereoPcmFrame out_pcm;
+    for (size_t i = 0; i < got.size(); ++i) {
+        assert(got[i].valid && got[i].core_bytes.size() == 1792);
+        dts_ld::pack_iec61937_dts(got[i], burst);
+        assert(!burst.is_pause && burst.frames.size() == 512);
+        assert(dec.decode(got[i], out_pcm) && out_pcm.valid && out_pcm.pcm_samples == 512);
+    }
+    std::cout << "[PASS] Legacy 1997-1999 14-bit DTS-LD FSIZE quirk (2013/2048 -> 1792 clamp + IEC + libdca)\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -324,6 +358,7 @@ int main(int argc, char** argv) {
     test_negative_controls();
     test_circ_errors_and_dropout_flywheel(truth);
     test_writer_fail_closed();
+    test_legacy_14bit_fsize_quirk(truth);
 
     std::cout << "ALL DTS-LD SYNC + REPACK + IEC 61937-5 + LIBDCA 5.1->2.0 TESTS PASS\n";
     return 0;

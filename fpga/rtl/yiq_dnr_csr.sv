@@ -165,7 +165,7 @@ module yiq_dnr_csr(
 
  // Phase 1 A1/D1 bus_clk -> core_clk CDC (100% ipm_cdc_1clk_sync -> 0 High DRC!)
  logic        rfeq_en_bus, fm_wb_bus;
- logic        rfeq_commit_tog_bus, rfeq_commit_pend_bus, rfeq_tap_tog_bus, rfeq_tap_pend_bus;
+ logic        rfeq_commit_tog_bus = 1'b0, rfeq_commit_pend_bus, rfeq_tap_tog_bus = 1'b0, rfeq_tap_pend_bus;
  logic [19:0] rfeq_tap_word_bus; // {idx[2:0], imag, data[15:0]}
 
  wire        rfeq_en_sync, fm_wb_sync, commit_tog_core, tap_tog_core;
@@ -245,9 +245,7 @@ module yiq_dnr_csr(
    zoom_req_bus        <= ZOOM_INIT;
    rfeq_en_bus         <= 1'b0;
    fm_wb_bus           <= 1'b0;
-   rfeq_commit_tog_bus  <= 1'b0;
    rfeq_commit_pend_bus <= 1'b0;
-   rfeq_tap_tog_bus     <= 1'b0;
    rfeq_tap_pend_bus    <= 1'b0;
    rfeq_tap_word_bus    <= 20'd0;
   end else begin

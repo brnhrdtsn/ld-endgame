@@ -13,8 +13,17 @@ class WebTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = Path(self.tmp.name) / "settings.json"
+        self.sysfs_dir = Path(self.tmp.name) / "sysfs"
+        self.sysfs_dir.mkdir(parents=True, exist_ok=True)
         self.settings = Settings(self.path)
-        self.server = Server(("127.0.0.1", 0), self.settings)
+        self.server = Server(
+            ("127.0.0.1", 0),
+            self.settings,
+            sysfs_dir=self.sysfs_dir,
+            persona_firmware_dir=Path(self.tmp.name) / "fw",
+            persona_file=Path(self.tmp.name) / "state" / "persona",
+            persona_active_file=Path(self.tmp.name) / "run" / "persona",
+        )
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
@@ -1307,9 +1316,9 @@ class WebTests(unittest.TestCase):
             self.assertEqual(self.server.disc_health.summary()["samples"], 1)
 
             # 3. Idle-only OSD refresh must skip redundant MMIO writes when web IP is unchanged
-            self.server.push_osd_cells(force=True, web_address="192.168.1.150:8080", idle_only=True)
+            self.server.push_osd_cells(force=True, web_address="192.168.1.42:8080", idle_only=True)
             n0 = len(osd_writes)
-            self.server.push_osd_cells(force=False, web_address="192.168.1.150:8080", idle_only=True)
+            self.server.push_osd_cells(force=False, web_address="192.168.1.42:8080", idle_only=True)
             self.assertEqual(len(osd_writes), n0)
             self.server.push_osd_cells(force=False, web_address="192.168.1.151:8080", idle_only=True)
             self.assertEqual(len(osd_writes), n0 + 1)
@@ -1426,5 +1435,133 @@ class WebTests(unittest.TestCase):
         st2 = json.loads(body)
         self.assertEqual(st2["video_deint"]["mode"], "bwdif")
         self.assertEqual(st2["video_deint"]["bwdif_fallbacks"], 9)
+
+    def test_stage_a_audit_regressions(self):
+        from hps.adc_live_owner import TrackProbe
+        from hps.cea608_decoder import Cea608Decoder
+        from hps.disc_health import DiscHealthLogger
+        from hps.rf_eq_solver import RfEqAutoController, parse_video_rf_eq_sysfs
+        from hps.web_assets import JS, PAGE
+
+        tmp = Path(self.tmp.name)
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": self.server.token}
+
+        # 1. #video-rate wrapped in #rate-setting hidden and disabled by default in PAGE
+        self.assertIn('<div id="rate-setting" hidden>', PAGE)
+        self.assertIn('<div id="osd-setting" hidden>', PAGE)
+        self.assertIn("el('video-section').hidden=!s.video_rate&&!s.video_zoom&&!s.video_edge_mask;", JS)
+        self.assertIn("if(lastCti&&!ctiBusy&&!presetBusy)showCti(lastCti);", JS)
+
+        # 2. DiscHealthLogger excludes pre-play and paused idle time from duration_s & avg_dropouts_per_sec
+        dh = DiscHealthLogger()
+        dh.reset(now=100.0, wall_time=1000.0)
+        dh.pause_idle({"do_runs": 10}, now=700.0)  # 600 s idle before disc play
+        dh.observe(now=701.0, wall_time=1601.0, health={"do_runs": 10, "do_sev": 0, "ped_valid": True, "ped_min_ire": 7.5})
+        dh.observe(now=703.0, wall_time=1603.0, health={"do_runs": 40, "do_sev": 3, "ped_valid": True, "ped_min_ire": 7.5})
+        s_dh = dh.summary()
+        self.assertAlmostEqual(s_dh["duration_s"], 3.0, places=1)
+        self.assertGreater(s_dh["avg_dropouts_per_sec"], 8.0)
+
+        # 3. RfEqAutoController unlocks and returns "0" when tel.seq freezes (player stopped) even if tel.valid=True
+        ctrl = RfEqAutoController(loss_timeout_polls=3)
+        t_live = parse_video_rf_eq_sysfs("1 1 50 20000 500000 10000 3000 3000")
+        self.assertIsNotNone(ctrl.step(t_live))
+        self.assertTrue(ctrl.locked)
+        res = None
+        for _ in range(3):
+            res = ctrl.step(t_live)  # same seq=50 frozen!
+        self.assertEqual(res, "0")
+        self.assertFalse(ctrl.locked)
+
+        # 4. CEA-608 _last_ctrl expires after >0.25 s across hardware-stripped nulls
+        def odd_p(b):
+            return b | (0x00 if (bin(b & 0x7F).count("1") & 1) else 0x80)
+        dec = Cea608Decoder(channel="cc1")
+        dec.feed_pair(0, odd_p(0x14), odd_p(0x25), now=1.00)  # RU2
+        dec.feed_pair(0, odd_p(0x41), odd_p(0x42), now=1.05)  # "AB"
+        dec.feed_pair(0, odd_p(0x14), odd_p(0x2D), now=1.10)  # CR #1 (copy 2 lost to dropout)
+        row_after_cr1 = dec.displayed[13][0][1]
+        self.assertEqual(row_after_cr1, "A")
+        dec.feed_pair(0, odd_p(0x43), odd_p(0x44), now=2.00)  # "CD" 0.9 s later
+        dec.feed_pair(0, odd_p(0x14), odd_p(0x2D), now=2.10)  # Intentional CR #2 >0.25 s later MUST NOT be dropped!
+        self.assertEqual(dec.displayed[13][0][1], "C")
+
+        # 5. TrackProbe inhibits fast-reject during VBI Lead-In and CAV Still, and restarts ac3 on disc stop
+        vbi_f = tmp / "vbi_probe"
+        ev_f = tmp / "ev_probe"
+        # Lead-in VBI (0x88FFFF) inhibits fast EFM reject
+        vbi_f.write_text("0001 3f 88ffff 88ffff 000000 000000 000000 000000\n")
+        tp = TrackProbe(session=99, vbi_path=vbi_f)
+        tp.ac3_checked = True
+        ev_f.write_text(f"99 1 40 0 {TrackProbe.FLAG_EFM_ABSENT}\n")
+        self.assertFalse(tp.switch(ev_f, "digital", "auto"))
+        self.assertIsNone(tp.selected)
+        # CAV Still (same frame F12345 twice) inhibits fast AC-3 reject
+        vbi_f.write_text("0002 3f 000000 f12345 f12345 000000 f12345 f12345\n")
+        tp_cav = TrackProbe(session=100, vbi_path=vbi_f)
+        ev_f.write_text(f"100 1 20 0 {TrackProbe.FLAG_AC3_ABSENT}\n")
+        tp_cav._vbi_inhibits_fast_reject()  # prime first observation of frame 12345
+        self.assertFalse(tp_cav.switch(ev_f, "ac3", "auto"))
+        self.assertFalse(tp_cav.ac3_checked)
+        # Active programme VBI (CLV) allows fast reject, and stopping after active fields restarts ac3-adc
+        vbi_f.write_text("0003 3f 8dc000 f0dd01 80e234 000000 000000 000000\n")
+        tp_stop = TrackProbe(session=101, vbi_path=vbi_f)
+        ev_f.write_text(f"101 1 50 10 {TrackProbe.FLAG_AC3_LOCKED}\n")
+        self.assertFalse(tp_stop.switch(ev_f, "ac3", "auto"))
+        self.assertEqual(tp_stop.selected, "ac3")
+        # 3 polls with 0 new fields and ac3_locked=0 -> restarts ac3-adc (returns True)
+        for s_idx in (2, 3, 4):
+            ev_f.write_text(f"101 {s_idx} 50 10 0\n")
+            switched = tp_stop.switch(ev_f, "ac3", "auto")
+        self.assertTrue(switched)
+        self.assertIsNone(tp_stop.selected)
+
+        # 6. Idle video_deint (active=0) masks frozen VBI / WSS / video_health / video_rf_eq in /api/status
+        snap = self.sysfs_dir / "video_snapshot"
+        snap.write_text(
+            "video_deint=0 0 0 0 0\n"
+            "vbi=0010 3f 8dc000 f0dd01 80e234 000000 000000 000000\n"
+            "video_wss=1 5 0001\n"
+            "video_health=1 7 10 10 0 0 3\n"
+            "video_rf_eq=1 1 12 10000 5000 15000 4000 0\n",
+            encoding="utf-8",
+        )
+        st_idle = json.loads(self.request("GET", "/api/status")[1])
+        self.assertFalse(st_idle["vbi"]["present"])
+        self.assertFalse(st_idle["video_wss"]["valid"])
+        self.assertFalse(st_idle["video_health"]["ped_valid"])
+        self.assertFalse(st_idle["video_rf_eq"]["valid"])
+        snap.unlink()
+
+        # 7. Auto-Squeeze vstart-only update preserves user's saved 4:3 zoom_mode
+        zoom_p = self.sysfs_dir / "video_zoom"
+        wss_p = self.sysfs_dir / "video_wss"
+        deint_p = self.sysfs_dir / "video_deint"
+        zoom_p.write_text("0 60 0 60\n")
+        wss_p.write_text("1 1 0001\n")
+        deint_p.write_text("1 1 1 1 0\n")
+        orig_w = Path.write_text
+        def fake_zw(p, txt, *a, **kw):
+            if p == zoom_p:
+                m, vs = txt.strip().split()
+                return orig_w(p, f"{m} {vs} {m} {vs}\n", *a, **kw)
+            return orig_w(p, txt, *a, **kw)
+        with patch.object(Path, "write_text", fake_zw):
+            for _ in range(3):
+                self.server.poll_video_wss()
+            self.assertTrue(self.server._wss_auto_engaged)
+            self.assertEqual(self.settings.zoom_mode, 0)
+            code, _ = self.request("POST", "/api/video-zoom", '{"vstart":72}', headers)
+            self.assertEqual(code, 200)
+            self.assertEqual(self.settings.zoom_mode, 0)
+            self.assertEqual(self.settings.zoom_vstart, 72)
+            self.assertTrue(self.server._wss_auto_engaged)
+
+        # 8. audio_resampler returns cubic for dts and ac3 bitstream (no ethadc sinc lock)
+        self.settings.save(ac3_output="bitstream", analog_resampler="best")
+        self.assertEqual(audio_resampler(self.settings, "dts", False), "cubic")
+        self.assertEqual(audio_resampler(self.settings, "ac3", False), "cubic")
+        self.settings.save(ac3_output="stereo")
+        self.assertEqual(audio_resampler(self.settings, "ac3", False), "best")
 
 if __name__ == "__main__": unittest.main()

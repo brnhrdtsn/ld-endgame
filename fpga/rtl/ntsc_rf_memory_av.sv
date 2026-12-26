@@ -174,7 +174,7 @@ wire comb_rready;
 
  // Finish any partial capture through its normal fence; never reset live video AXI.
 
- assign end_valid=ingest_end||(RESTARTABLE&&cr);
+ assign end_valid=ingest_end||(RESTARTABLE&&comb_restart);
 
  wire [63:0] start_field;wire [9:0] pixel_x;wire [8:0] pixel_row;
 

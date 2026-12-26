@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -217,6 +218,7 @@ class TelemetryPublisher {
     using Clock = std::chrono::steady_clock;
     std::string path_;
     Clock::time_point next_pub_{};
+    mutable std::mutex mtx_;
     int peak_l_ = 0, peak_r_ = 0;
     double sum_sq_l_ = 0.0, sum_sq_r_ = 0.0;
     uint64_t n_samples_ = 0;
@@ -255,12 +257,15 @@ public:
     void observe_pcm(int16_t l, int16_t r) {
         const int al = std::abs(int(l));
         const int ar = std::abs(int(r));
-        if (al > peak_l_) peak_l_ = al;
-        if (ar > peak_r_) peak_r_ = ar;
         const double dl = double(l) / 32768.0;
         const double dr = double(r) / 32768.0;
-        sum_sq_l_ += dl * dl;
-        sum_sq_r_ += dr * dr;
+        const double sq_l = dl * dl;
+        const double sq_r = dr * dr;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (al > peak_l_) peak_l_ = al;
+        if (ar > peak_r_) peak_r_ = ar;
+        sum_sq_l_ += sq_l;
+        sum_sq_r_ += sq_r;
         ++n_samples_;
     }
 
@@ -270,15 +275,26 @@ public:
         if (!force && now < next_pub_) return;
         next_pub_ = now + std::chrono::milliseconds(200);
 
-        const double peak_l_db = (n_samples_ > 0) ? to_dbfs(double(peak_l_) / 32768.0) : -96.0;
-        const double peak_r_db = (n_samples_ > 0) ? to_dbfs(double(peak_r_) / 32768.0) : -96.0;
-        const double rms_l_db  = (n_samples_ > 0) ? to_dbfs(std::sqrt(sum_sq_l_ / double(n_samples_))) : -96.0;
-        const double rms_r_db  = (n_samples_ > 0) ? to_dbfs(std::sqrt(sum_sq_r_ / double(n_samples_))) : -96.0;
-        const bool has_meters = (n_samples_ > 0);
+        int snap_pk_l = 0, snap_pk_r = 0;
+        double snap_sq_l = 0.0, snap_sq_r = 0.0;
+        uint64_t snap_n = 0;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            snap_pk_l = peak_l_;
+            snap_pk_r = peak_r_;
+            snap_sq_l = sum_sq_l_;
+            snap_sq_r = sum_sq_r_;
+            snap_n = n_samples_;
+            peak_l_ = peak_r_ = 0;
+            sum_sq_l_ = sum_sq_r_ = 0.0;
+            n_samples_ = 0;
+        }
 
-        peak_l_ = peak_r_ = 0;
-        sum_sq_l_ = sum_sq_r_ = 0.0;
-        n_samples_ = 0;
+        const double peak_l_db = (snap_n > 0) ? to_dbfs(double(snap_pk_l) / 32768.0) : -96.0;
+        const double peak_r_db = (snap_n > 0) ? to_dbfs(double(snap_pk_r) / 32768.0) : -96.0;
+        const double rms_l_db  = (snap_n > 0) ? to_dbfs(std::sqrt(snap_sq_l / double(snap_n))) : -96.0;
+        const double rms_r_db  = (snap_n > 0) ? to_dbfs(std::sqrt(snap_sq_r / double(snap_n))) : -96.0;
+        const bool has_meters = (snap_n > 0);
 
         const double wall_s = std::chrono::duration<double>(
             std::chrono::system_clock::now().time_since_epoch()).count();

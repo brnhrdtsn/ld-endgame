@@ -16,7 +16,7 @@ from hps.cea608_decoder import parse_video_cc_sysfs
 from hps.disc_health import parse_video_health_sysfs
 from hps.osd_renderer import render_osd_payload
 from hps.rf_eq_solver import parse_video_rf_eq_sysfs, rho_db_to_b5_slope
-from hps.vbi_decoder import parse_vbi_sysfs, parse_wss_sysfs
+from hps.vbi_decoder import decode_vbi_frame, decode_wss_word, parse_vbi_sysfs, parse_wss_sysfs
 
 ZOOM_MODES = (0, 1, 2)
 ZOOM_VSTART_MIN = 0
@@ -234,14 +234,14 @@ class VideoHardwareMixin:
         snap = parse_video_snapshot(text)
         return snap if snap else None
 
-    def _format_rf_eq_tel(self, tel):
+    def _format_rf_eq_tel(self, tel, *, video_active=True):
         return dict(
             mode=self.settings.rf_eq,
             requested=tel.req,
             applied=tel.applied,
-            locked=self.rf_eq_ctrl.locked,
+            locked=bool(self.rf_eq_ctrl.locked and video_active),
             seq=tel.seq,
-            valid=tel.valid,
+            valid=bool(tel.valid and video_active),
             rho_db=round(tel.rho_db, 2),
             dphi_deg=round(tel.dphi_deg, 2),
             coherence=round(tel.coherence, 3),
@@ -258,20 +258,32 @@ class VideoHardwareMixin:
             lines=self.cc_decoder.displayed_lines(),
         )
 
-    def _format_video_wss(self, wss):
+    def _format_video_wss(self, wss, *, video_active=True):
         if wss is None:
             return None
+        if not video_active:
+            wss = decode_wss_word(0, valid=False, seq=wss.get("seq", 0))
         wss["auto_squeeze"] = bool(self.settings.auto_squeeze)
         wss["auto_engaged"] = bool(self._wss_auto_engaged)
         return wss
 
-    def _format_video_health(self, health):
+    def _format_video_health(self, health, *, video_active=True):
         if health is None:
             return None
-        self._video_health_last = health
+        if not video_active:
+            health = dict(health, ped_valid=False)
+        with self.video_health_lock:
+            self._video_health_last = health
+            auto_st = self.auto_ire0_ctrl.status(self.settings.ire0, health)
         health["ire0_auto"] = bool(self.settings.ire0_auto)
-        health["auto_ire0"] = self.auto_ire0_ctrl.status(self.settings.ire0, health)
+        health["auto_ire0"] = auto_st
         return health
+
+    @staticmethod
+    def _mask_vbi_if_idle(vbi, video_active):
+        if vbi is None or video_active:
+            return vbi
+        return decode_vbi_frame([0, 0, 0, 0, 0, 0], 0, vbi.get("seq", 0))
 
     def video_status_snapshot(self):
         """Return all video/audio hardware status fields for /api/status.
@@ -282,41 +294,46 @@ class VideoHardwareMixin:
         """
         snap = self.read_video_snapshot()
         if snap is None:
+            deint = self.video_deint()
+            video_active = (deint is None) or bool(deint.get("active", True))
             return dict(
                 video_rate=self.video_rate(),
                 rf_correction=self.switch_state(self.rf_correction_path),
                 video_dnr=self.video_dnr(),
                 video_cti=self.video_cti(),
-                video_rf_eq=self.video_rf_eq(),
+                video_rf_eq=self.video_rf_eq(video_active=video_active),
                 video_fm_wb=self.video_fm_wb(),
                 video_phase2=self.video_phase2(),
                 video_zoom=self.video_zoom(),
                 audio_telemetry=self.audio_telemetry(),
                 audio_mode=self.audio_mode(),
-                vbi=self.vbi(),
-                video_deint=self.video_deint(),
+                vbi=self._mask_vbi_if_idle(self.vbi(), video_active),
+                video_deint=deint,
                 video_osd=self.video_osd(),
                 video_cc=self.video_cc(),
                 video_edge_mask=self.video_edge_mask(),
-                video_wss=self.video_wss(),
-                video_health=self.video_health(),
+                video_wss=self.video_wss(video_active=video_active),
+                video_health=self.video_health(video_active=video_active),
                 disc_health=self.disc_health_summary(),
             )
+
+        deint = parse_deint_text(snap.get("video_deint"))
+        video_active = (deint is None) or bool(deint.get("active", True))
 
         rf_eq = None
         if "video_rf_eq" in snap:
             with self.video_rf_eq_lock:
                 try:
-                    rf_eq = self._format_rf_eq_tel(parse_video_rf_eq_sysfs(snap["video_rf_eq"]))
+                    rf_eq = self._format_rf_eq_tel(parse_video_rf_eq_sysfs(snap["video_rf_eq"]), video_active=video_active)
                 except ValueError:
                     rf_eq = None
 
         with self.video_cc_lock:
             video_cc = self._format_video_cc_from_en(parse_switch_text(snap.get("video_cc_en")))
 
-        vbi = parse_vbi_sysfs(snap["vbi"]) if "vbi" in snap else None
-        wss = self._format_video_wss(parse_wss_sysfs(snap["video_wss"])) if "video_wss" in snap else None
-        health = self._format_video_health(parse_video_health_sysfs(snap["video_health"])) if "video_health" in snap else None
+        vbi = self._mask_vbi_if_idle(parse_vbi_sysfs(snap["vbi"]) if "vbi" in snap else None, video_active)
+        wss = self._format_video_wss(parse_wss_sysfs(snap["video_wss"]), video_active=video_active) if "video_wss" in snap else None
+        health = self._format_video_health(parse_video_health_sysfs(snap["video_health"]), video_active=video_active) if "video_health" in snap else None
 
         return dict(
             video_rate=parse_switch_text(snap.get("video_rate")),
@@ -330,7 +347,7 @@ class VideoHardwareMixin:
             audio_telemetry=self.audio_telemetry(),
             audio_mode=parse_audio_mode_text(snap.get("audio_mode")),
             vbi=vbi,
-            video_deint=parse_deint_text(snap.get("video_deint")),
+            video_deint=deint,
             video_osd=parse_switch_text(snap.get("video_osd")),
             video_cc=video_cc,
             video_edge_mask=parse_edge_mask_text(snap.get("video_edge_mask")),
@@ -340,16 +357,18 @@ class VideoHardwareMixin:
         )
 
     def ensure_osd_thread(self):
-        if self._osd_thread is None or not self._osd_thread.is_alive():
-            self._osd_stop.clear()
-            self._osd_thread = threading.Thread(target=self._osd_loop, name="osd-refresh", daemon=True)
-            self._osd_thread.start()
+        with self._bg_thread_lock:
+            if self._osd_thread is None or not self._osd_thread.is_alive():
+                self._osd_stop.clear()
+                self._osd_thread = threading.Thread(target=self._osd_loop, name="osd-refresh", daemon=True)
+                self._osd_thread.start()
 
     def ensure_rf_eq_thread(self):
-        if self._rf_eq_thread is None or not self._rf_eq_thread.is_alive():
-            self._rf_eq_stop.clear()
-            self._rf_eq_thread = threading.Thread(target=self._rf_eq_loop, name="rf-eq-auto", daemon=True)
-            self._rf_eq_thread.start()
+        with self._bg_thread_lock:
+            if self._rf_eq_thread is None or not self._rf_eq_thread.is_alive():
+                self._rf_eq_stop.clear()
+                self._rf_eq_thread = threading.Thread(target=self._rf_eq_loop, name="rf-eq-auto", daemon=True)
+                self._rf_eq_thread.start()
 
     def _rf_eq_step_locked(self):
         try:
@@ -455,13 +474,15 @@ class VideoHardwareMixin:
         else:
             snap = self.read_video_snapshot()
             if snap is not None:
-                vbi = parse_vbi_sysfs(snap["vbi"]) if "vbi" in snap else None
                 deint = parse_deint_text(snap.get("video_deint"))
+                video_active = (deint is None) or bool(deint.get("active", True))
+                vbi = self._mask_vbi_if_idle(parse_vbi_sysfs(snap["vbi"]) if "vbi" in snap else None, video_active)
                 dnr = parse_dnr_text(snap.get("video_dnr"))
                 cti = parse_cti_text(snap.get("video_cti"))
             else:
-                vbi = self.vbi()
                 deint = self.video_deint()
+                video_active = (deint is None) or bool(deint.get("active", True))
+                vbi = self._mask_vbi_if_idle(self.vbi(), video_active)
                 dnr = self.video_dnr()
                 cti = self.video_cti()
             payload = render_osd_payload(
@@ -533,7 +554,11 @@ class VideoHardwareMixin:
                 pass
 
     def _video_signal_active(self):
-        deint = self.video_deint()
+        snap = self.read_video_snapshot()
+        if snap is not None:
+            deint = parse_deint_text(snap.get("video_deint"))
+        else:
+            deint = self.video_deint()
         if deint is None:
             return True
         return bool(deint.get("active", True))
@@ -563,6 +588,14 @@ class VideoHardwareMixin:
             else:
                 self.cc_decoder.present = present
 
+    def restore_video_wss(self):
+        try:
+            wss = parse_wss_sysfs(self.video_wss_path.read_text())
+        except OSError:
+            return
+        if wss is not None and self.settings.auto_squeeze:
+            self.ensure_osd_thread()
+
     def poll_video_wss(self):
         try:
             wss = parse_wss_sysfs(self.video_wss_path.read_text())
@@ -572,30 +605,28 @@ class VideoHardwareMixin:
             return
         if not self._video_signal_active():
             wss = dict(wss, valid=False, is_squeeze=False)
-        self._wss_last = wss
-        if not self.settings.auto_squeeze:
-            self._wss_squeeze_hits = 0
-            self._wss_clear_hits = 0
-            return
-        if wss["valid"] and wss["is_squeeze"]:
-            self._wss_squeeze_hits += 1
-            self._wss_clear_hits = 0
-            if self._wss_squeeze_hits >= 3 and not self._wss_auto_engaged and not self._wss_manual_override:
-                with self.video_zoom_lock:
-                    if not self._wss_auto_engaged and not self._wss_manual_override:
-                        cur = self.zoom_state(self.video_zoom_path)
-                        if cur is not None and cur["mode_requested"] != 2:
-                            self._wss_saved_zoom_mode = cur["mode_requested"]
-                            try:
-                                self.video_zoom_path.write_text(f"2 {cur['vstart_requested']}\n")
-                                self._wss_auto_engaged = True
-                            except OSError:
-                                pass
-        else:
-            self._wss_clear_hits += 1
-            self._wss_squeeze_hits = 0
-            if self._wss_clear_hits >= 3:
-                with self.video_zoom_lock:
+        with self.video_zoom_lock:
+            self._wss_last = wss
+            if not self.settings.auto_squeeze:
+                self._wss_squeeze_hits = 0
+                self._wss_clear_hits = 0
+                return
+            if wss["valid"] and wss["is_squeeze"]:
+                self._wss_squeeze_hits += 1
+                self._wss_clear_hits = 0
+                if self._wss_squeeze_hits >= 3 and not self._wss_auto_engaged and not self._wss_manual_override:
+                    cur = self.zoom_state(self.video_zoom_path)
+                    if cur is not None and cur["mode_requested"] != 2:
+                        self._wss_saved_zoom_mode = cur["mode_requested"]
+                        try:
+                            self.video_zoom_path.write_text(f"2 {cur['vstart_requested']}\n")
+                            self._wss_auto_engaged = True
+                        except OSError:
+                            pass
+            else:
+                self._wss_clear_hits += 1
+                self._wss_squeeze_hits = 0
+                if self._wss_clear_hits >= 3:
                     self._wss_manual_override = False
                     if self._wss_auto_engaged:
                         restore_mode = self.settings.zoom_mode if self._wss_saved_zoom_mode is None else self._wss_saved_zoom_mode
@@ -632,11 +663,10 @@ class VideoHardwareMixin:
         if health is not None:
             if not video_active:
                 health = dict(health, ped_valid=False)
-            self._video_health_last = health
-            if video_active and self.settings.ire0_auto:
-                with self.video_health_lock:
-                    target = self.auto_ire0_ctrl.observe(health, self.settings.ire0)
-                if target is not None:
+            with self.video_health_lock:
+                self._video_health_last = health
+                target = self.auto_ire0_ctrl.observe(health, self.settings.ire0) if (video_active and self.settings.ire0_auto) else None
+            if target is not None:
                     with self.video_dnr_lock:
                         if self.settings.ire0_auto:
                             cur = self.dnr_state(self.video_dnr_path)
@@ -784,13 +814,13 @@ class VideoHardwareMixin:
     def video_phase2(self):
         return self.phase2_state(self.video_phase2_path)
 
-    def video_rf_eq(self):
+    def video_rf_eq(self, *, video_active=True):
         with self.video_rf_eq_lock:
             try:
                 tel = parse_video_rf_eq_sysfs(self.video_rf_eq_path.read_text())
             except (OSError, ValueError):
                 return None
-            return self._format_rf_eq_tel(tel)
+            return self._format_rf_eq_tel(tel, video_active=video_active)
 
     def audio_mode(self):
         return self.audio_mode_state(self.audio_mode_path)
@@ -814,19 +844,19 @@ class VideoHardwareMixin:
     def video_edge_mask(self):
         return self.edge_mask_state(self.video_edge_mask_path)
 
-    def video_wss(self):
+    def video_wss(self, *, video_active=True):
         try:
             wss = parse_wss_sysfs(self.video_wss_path.read_text())
         except OSError:
             return None
-        return self._format_video_wss(wss)
+        return self._format_video_wss(wss, video_active=video_active)
 
-    def video_health(self):
+    def video_health(self, *, video_active=True):
         try:
             health = parse_video_health_sysfs(self.video_health_path.read_text())
         except OSError:
             return None
-        return self._format_video_health(health)
+        return self._format_video_health(health, video_active=video_active)
 
     def disc_health_summary(self, snap=None):
         s = self.disc_health.summary()

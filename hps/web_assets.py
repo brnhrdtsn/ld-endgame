@@ -116,8 +116,8 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <div class="audio-meta"><span id="ah-codec" class="audio-pill">Waiting</span><span id="ah-lock" class="audio-pill">—</span><span id="ah-err" class="audio-pill">0 err</span></div></section>
 <section><h2>HPS CPU usage</h2><div id="cpu-grid">Waiting for a reading</div></section></div>
 <div class="side"><section id="osd-section" hidden><h2>On-screen display</h2>
-<label class="check"><input type="checkbox" id="video-osd" disabled>Show HDMI status overlay</label>
-<p id="osd-status" class="feedback" role="status"></p>
+<div id="osd-setting" hidden><label class="check"><input type="checkbox" id="video-osd" disabled>Show HDMI status overlay</label>
+<p id="osd-status" class="feedback" role="status"></p></div>
 <div class="setting" id="cc-setting" hidden><label for="video-cc">Closed captions (Line 21 CEA-608)</label>
 <select id="video-cc" disabled><option value="off">Off</option><option value="cc1">CC1 (Primary)</option>
 <option value="cc2">CC2 (Secondary)</option><option value="cc3">CC3 (Field 2)</option><option value="cc4">CC4 (Field 2)</option></select>
@@ -166,9 +166,9 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <label class="check"><input type="checkbox" id="rf-correction" disabled>Reduce edge halos</label>
 <p id="correction-status" class="feedback" role="status"></p></section>
 <section id="video-section" hidden><h2>HDMI output</h2>
-<label for="video-rate">Frame rate</label><select id="video-rate">
+<div id="rate-setting" hidden><label for="video-rate">Frame rate</label><select id="video-rate" disabled>
 <option value="0">23.976p · Film IVTC</option><option value="1">59.94p · Field rate</option></select>
-<p id="video-status" class="feedback" role="status"></p>
+<p id="video-status" class="feedback" role="status"></p></div>
 <div class="setting" id="zoom-setting" hidden><label for="video-zoom">Aspect / Zoom (10-bit Lanczos-2)</label>
 <select id="video-zoom" disabled><option value="0">4:3 Normal (Pillarboxed)</option>
 <option value="1">16:9 Letterbox Zoom (Widescreen)</option>
@@ -495,7 +495,7 @@ function showPhase2(state){
   const carr=(state.carr_l_ok?'L':'')+(state.carr_l_ok&&state.carr_r_ok?'+':'')+(state.carr_r_ok?'R':'');
   const sicStr=state.rfsic?(state.lms_locked?`RF-SIC locked (${carr||'—'})`:state.rfsic_active?`RF-SIC training (${carr||'—'})`:'RF-SIC waiting'):'RF-SIC off';
   el('phase2-status').textContent=`${ycStr} · ${b5Str} · ${sicStr}`;
-  if(lastCti)showCti(lastCti);
+  if(lastCti&&!ctiBusy&&!presetBusy)showCti(lastCti);
   updatePresetHighlight();
 }
 async function applyPhase2(){
@@ -631,7 +631,7 @@ el('reset-health').addEventListener('click',async()=>{
   finally{btn.disabled=!token;}
 });
 let changingRate=false;
-function showVideo(rate){el('video-section').hidden=!rate;if(!rate)return;el('video-rate').disabled=changingRate||!token;
+function showVideo(rate){const wrap=el('rate-setting');wrap.hidden=!rate;if(!rate){el('video-rate').disabled=true;return;}el('video-rate').disabled=changingRate||!token;
 el('video-rate').value=String(rate.requested);
 el('video-status').textContent=rate.requested===rate.applied?'Active':'Waiting for the RF source to stop.';}
 el('video-rate').addEventListener('change',async()=>{
@@ -832,9 +832,9 @@ el('zoom-vshift').addEventListener('input',()=>{
 el('zoom-vshift').addEventListener('change',()=>{zoomDragging=false;applyZoom(Number(el('video-zoom').value),Number(el('zoom-vshift').value));});
 el('zoom-vshift-reset').addEventListener('click',()=>{el('zoom-vshift').value='0';el('zoom-vshift-val').textContent='0 ln';applyZoom(Number(el('video-zoom').value),0);});
 function showZoom(z){
-  const wrap=el('zoom-setting'), sec=el('video-section');
+  const wrap=el('zoom-setting');
   if(!z){wrap.hidden=true;return;}
-  sec.hidden=false;wrap.hidden=false;
+  wrap.hidden=false;
   const sel=el('video-zoom'), rng=el('zoom-vshift'), rst=el('zoom-vshift-reset'), st=el('zoom-status');
   sel.disabled=!token||zoomBusy;rng.disabled=!token||zoomBusy;
   sel.value=String(z.mode_requested);
@@ -884,9 +884,9 @@ let ccBusy=false, ccRevision=0, ccError='';
 let edgeMaskBusy=false, edgeMaskRevision=0, edgeMaskError='';
 let wssBusy=false, wssRevision=0, wssError='';
 function showOsd(state){
-  const sec=el('osd-section'), box=el('video-osd'), st=el('osd-status');
-  if(!state){sec.hidden=true;return;}
-  sec.hidden=false;box.disabled=!token||osdBusy;box.checked=Boolean(state.requested);
+  const wrap=el('osd-setting'), box=el('video-osd'), st=el('osd-status');
+  if(!state){wrap.hidden=true;return;}
+  wrap.hidden=false;box.disabled=!token||osdBusy;box.checked=Boolean(state.requested);
   if(osdError){st.textContent=osdError;return;}
   st.textContent=state.requested===state.applied?(state.applied?'On (CLV/CAV, IVTC/BWDIF, audio & DNR on HDMI).':'Off.'):'Applying at next frame…';
 }
@@ -907,7 +907,7 @@ el('video-osd').addEventListener('change',async()=>{
 function showCc(state){
   const wrap=el('cc-setting'), sel=el('video-cc'), st=el('cc-status');
   if(!state){wrap.hidden=true;return;}
-  el('osd-section').hidden=false;wrap.hidden=false;
+  wrap.hidden=false;
   sel.disabled=!token||ccBusy;sel.value=state.mode||'off';
   if(ccError){st.textContent=ccError;return;}
   if(state.mode==='off'){
@@ -936,7 +936,7 @@ el('video-cc').addEventListener('change',async()=>{
 function showEdgeMask(state){
   const wrap=el('edge-mask-setting'), sel=el('video-edge-mask'), st=el('edge-mask-status');
   if(!state){wrap.hidden=true;return;}
-  el('video-section').hidden=false;wrap.hidden=false;
+  wrap.hidden=false;
   sel.disabled=!token||edgeMaskBusy;sel.value=String(state.requested);
   if(edgeMaskError){st.textContent=edgeMaskError;return;}
   const names=['Off (full raster)','Subtle (6V / 8H px)','Standard (12V / 16H px)','Wide (18V / 24H px)'];
@@ -1009,6 +1009,7 @@ showDtsOutput(s,dtsRev);
 showAnalogCx(s,cxRev);
 showAnalogChannel(s,chRev);
 showLipSync(s,lsRev);
+el('video-section').hidden=!s.video_rate&&!s.video_zoom&&!s.video_edge_mask;
 if(!changingRate)showVideo(s.video_rate);
 if(!zoomBusy&&!zoomDragging&&zRev===zoomRevision)showZoom(s.video_zoom);
 if(!wssBusy&&wssRev===wssRevision)showWss(s.video_wss);
@@ -1022,6 +1023,7 @@ if(!presetBusy&&!fmWbBusy&&fmWbRev===fmWbRevision)showFmWb(s.video_fm_wb);
 if(!presetBusy&&!p2Busy&&p2Rev===p2Revision)showPhase2(s.video_phase2);
 showSignalHealth(s);
 if(!deintBusy&&deintRev===deintRevision)showDeint(s.video_deint);
+el('osd-section').hidden=!s.video_osd&&!s.video_cc;
 if(!osdBusy&&osdRev===osdRevision)showOsd(s.video_osd);
 if(!ccBusy&&ccRev===ccRevision)showCc(s.video_cc);
 if(!sourceDirty)el('preference').value=s.preference;

@@ -66,6 +66,7 @@ struct DemodStats {
     RsStats c1;
     RsStats c2;
     float dqpsk_snr_db = 0.0f;
+    bool qpsk_quadrant_balanced = false;
     bool locked = false;
 };
 
@@ -113,6 +114,8 @@ public:
         trans_phase_ = 0.0;
         snr_sig_ = 0.0f;
         snr_err_ = 0.0f;
+        quad_hist_.fill(0);
+        quad_window_count_ = 0;
         erased_consec_ = 0;
         syms_since_ac3_ok_ = 0;
 
@@ -245,6 +248,8 @@ private:
     double trans_phase_ = 0.0;
     float snr_sig_ = 0.0f;
     float snr_err_ = 0.0f;
+    std::array<uint32_t, 4> quad_hist_{};
+    uint32_t quad_window_count_ = 0;
     uint32_t erased_consec_ = 0;
     uint32_t syms_since_ac3_ok_ = 0;
 
@@ -465,9 +470,29 @@ private:
             trans_count_ = 0;
 
             if (!rf_erased) {
-                // Track exponential DQPSK decision SNR (defer log10 to block rate = 25 Hz)
+                // Track exponential DQPSK decision SNR and 1024-symbol 4-quadrant balance.
+                // True 2.88 MHz QPSK visits all 4 symbols roughly equally (~256 each per 1024),
+                // whereas a 2.8125 MHz Right Analog FM carrier (-67.5 kHz -> -84.4 deg/sym) stays
+                // pinned in sym==1 and fails the 4-quadrant balance gate.
                 snr_sig_ = (stats_.symbols < 16) ? major : (0.995f * snr_sig_ + 0.005f * major);
                 snr_err_ = (stats_.symbols < 16) ? minor : (0.995f * snr_err_ + 0.005f * minor);
+                ++quad_hist_[sym & 3u];
+                if (++quad_window_count_ >= 1024u) {
+                    if (snr_err_ > 1e-12f) {
+                        stats_.dqpsk_snr_db = 20.0f * std::log10(snr_sig_ / snr_err_);
+                    }
+                    uint32_t active_quads = 0;
+                    for (uint32_t c : quad_hist_) {
+                        if (c >= 6u) ++active_quads;
+                    }
+                    const uint32_t min_q = std::min({quad_hist_[0], quad_hist_[1], quad_hist_[2], quad_hist_[3]});
+                    // Real 2.88 MHz AC-3 QPSK visits all 4 quadrants in every 1024-symbol window
+                    // (even during all-zero silent padding blocks via [0,1,1,3,fn] sync headers),
+                    // whereas a 2.8125 MHz Right Analog FM carrier never reaches the +90 deg quadrant.
+                    stats_.qpsk_quadrant_balanced = (min_q >= 1u) && (active_quads >= 3u);
+                    quad_hist_.fill(0);
+                    quad_window_count_ = 0;
+                }
             }
             push_symbol(sym, rf_index, rf_erased);
         }

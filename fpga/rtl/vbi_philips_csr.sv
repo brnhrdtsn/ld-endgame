@@ -41,11 +41,12 @@ module vbi_philips_csr (
  output logic        cc_pop,
  input  wire [23:0]  wss_word = 24'd0,
  input  wire [23:0]  ped_word = 24'd0,
- input  wire [23:0]  do_word  = 24'd0
+ input  wire [23:0]  do_word  = 24'd0,
+ input  wire [3:0]   b5_slope_req = 4'd4
 );
  logic [4:0] sel_bus;
  logic       snap_bus, clr_bus;
- logic       req_pending_bus, req_tog_bus;
+ logic       req_pending_bus, req_tog_bus = 1'b0;
  wire  [4:0] sel_core;
  wire        snap_core, clr_core, req_tog_core, ack_tog_bus;
  logic       ack_tog_core, req_seen_core;
@@ -101,6 +102,7 @@ module vbi_philips_csr (
   else if (sel_core == 5'd18) word_sel = wss_word;
   else if (sel_core == 5'd19) word_sel = ped_word;
   else if (sel_core == 5'd20) word_sel = do_word;
+  else if (sel_core == 5'd21) word_sel = {4'h6, 16'd0, b5_slope_req};
   else                        word_sel = snap_core ? bank_live[sel_core[2:0]] : snap_buf[sel_core[2:0]];
  end
 
@@ -156,7 +158,6 @@ module vbi_philips_csr (
    snap_bus        <= 1'b0;
    clr_bus         <= 1'b0;
    req_pending_bus <= 1'b0;
-   req_tog_bus     <= 1'b0;
   end else begin
    if (req_pending_bus) begin
     // Launch req_tog one cycle after sel_bus/snap_bus/clr_bus settle

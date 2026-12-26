@@ -490,6 +490,7 @@ module yc_auto_align #(
                     line_active   <= 1'b1;
                     init_rem      <= 3'd6;
                     emit_x        <= 10'd0;
+                    cr_ph         <= 1'b0;
                 end else if (accept_in && line_active) begin
                     if (in_pixel >= 10'd6) emit_x <= emit_x + 10'd1;
                     if (in_pixel == 10'd909) begin

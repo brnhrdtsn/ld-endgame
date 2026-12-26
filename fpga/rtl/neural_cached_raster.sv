@@ -264,6 +264,7 @@ module neural_cached_raster #(
    retire_pend<=1'b0;retire_row_r<=8'd0;
    event_valid<=0;event_data<=0;event_overflow<=0;row_underflows<=0;frames_repeated<=0;signal_lost<=1;video_pixel_flags<=0;
    for(integer s=0;s<4;s++)begin grant_epoch[s]<=0;grant_row[s]<=0;row_tag[s]<=0;end
+   row_tag[4]<=0;
   end else begin
    event_valid<=0;
    if(event_valid&&!event_ready)event_overflow<=1;

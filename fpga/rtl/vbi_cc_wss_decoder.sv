@@ -89,7 +89,7 @@ module vbi_cc_wss_decoder (
  logic               ped_valid_r;
  logic [5:0]         ped_age_r;
 
- logic               prev_rep, line_had_do;
+ logic               prev_rep, line_had_do, field_latched;
  logic [5:0]         do_lines_acc;
  logic [3:0]         do_sev_r;
  logic [15:0]        do_runs_r;
@@ -141,7 +141,7 @@ module vbi_cc_wss_decoder (
    ped_min1 <= 8'sd127; ped_min2 <= 8'sd127; ped_min_r <= 8'sd127;
    bin0_acc <= 8'd0; bin75_acc <= 8'd0; bin0_r <= 5'd0; bin75_r <= 5'd0;
    ped_valid_r <= 1'b0; ped_age_r <= 6'd0;
-   prev_rep <= 1'b0; line_had_do <= 1'b0; do_lines_acc <= 6'd0;
+   prev_rep <= 1'b0; line_had_do <= 1'b0; field_latched <= 1'b0; do_lines_acc <= 6'd0;
    do_sev_r <= 4'd0; do_runs_r <= 16'd0;
    f_wr <= 4'd0; f_rd <= 4'd0; f_cnt <= 5'd0; f_head <= 17'd0;
    f_byp_v <= 1'b0; f_byp_d <= 17'd0;
@@ -200,18 +200,21 @@ module vbi_cc_wss_decoder (
      blk_cnt     <= 4'd0;
      blk_ok      <= 1'b1;
      blk_sum     <= 14'sd0;
-     if (in_known && in_slot == 9'd253) begin
-      ped_valid_r  <= 1'b1;
-      ped_age_r    <= 6'd32;
-      ped_min_r    <= ped_min2;
-      bin0_r       <= bin0_acc[7:3];
-      bin75_r      <= bin75_acc[7:3];
-      do_sev_r     <= do_lines_acc[5:2];
-      ped_min1     <= 8'sd127;
-      ped_min2     <= 8'sd127;
-      bin0_acc     <= 8'd0;
-      bin75_acc    <= 8'd0;
-      do_lines_acc <= 6'd0;
+     if (in_known && in_slot < 9'd128) begin
+      field_latched <= 1'b0;
+     end else if (in_known && in_slot >= 9'd253 && !field_latched) begin
+      field_latched <= 1'b1;
+      ped_valid_r   <= 1'b1;
+      ped_age_r     <= 6'd32;
+      ped_min_r     <= ped_min2;
+      bin0_r        <= bin0_acc[7:3];
+      bin75_r       <= bin75_acc[7:3];
+      do_sev_r      <= do_lines_acc[5:2];
+      ped_min1      <= 8'sd127;
+      ped_min2      <= 8'sd127;
+      bin0_acc      <= 8'd0;
+      bin75_acc     <= 8'd0;
+      do_lines_acc  <= 6'd0;
      end
     end else if (in_known && in_slot >= 9'd21 && in_slot <= 9'd260 && in_pixel >= 10'd134 && in_pixel < 10'd894) begin
      prev_rep <= in_repaired;

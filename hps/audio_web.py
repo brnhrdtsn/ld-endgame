@@ -80,6 +80,8 @@ def ethadc_enabled(path=ETHADC_SETTINGS):
 def audio_resampler(settings, source, enabled):
     if enabled:
         return "cubic"
+    if source == "dts" or (source == "ac3" and getattr(settings, "ac3_output", "stereo") == "bitstream"):
+        return "cubic"
     return settings.resampler if source == "digital" else settings.analog_resampler
 
 
@@ -357,7 +359,7 @@ class Settings:
                                 zoom_mode=self.zoom_mode, zoom_vstart=self.zoom_vstart,
                                 cc_mode=self.cc_mode, auto_squeeze=self.auto_squeeze, edge_mask=self.edge_mask,
                                 ire0_auto=self.ire0_auto,
-                                active_analog_resampler=state.get("analog_resampler") if active and source in ("analog", "ac3") else None,
+                                active_analog_resampler=state.get("analog_resampler") if active and (source == "analog" or (source == "ac3" and self.ac3_output == "stereo")) else None,
                                 active_resampler=state.get("resampler") if active and source == "digital" else None,
                                 selected=source if active else None,
                                 switching_available=True, state=state["phase"].capitalize(),
@@ -409,79 +411,86 @@ class CpuMeters:
             self.previous, self.updated, self.values = current, now, values
             return values
 
+DEFAULT_SYSFS_DIR = Path('/sys/class/misc/endgame-audio-return/device')
+
+
 class Server(VideoHardwareMixin, ThreadingHTTPServer):
     daemon_threads = True
     tls_context = None
     tls_names = ()
+    host_names = ()
     def __init__(self, address, settings, capture=None,
-                 video_rate_path=Path('/sys/class/misc/endgame-audio-return/device/video_rate'),
-                 rf_correction_path=Path('/sys/class/misc/endgame-audio-return/device/rf_correction'),
-                 video_dnr_path=Path('/sys/class/misc/endgame-audio-return/device/video_dnr'),
-                 video_cti_path=Path('/sys/class/misc/endgame-audio-return/device/video_cti'),
-                 video_rf_eq_path=Path('/sys/class/misc/endgame-audio-return/device/video_rf_eq'),
-                 video_fm_wb_path=Path('/sys/class/misc/endgame-audio-return/device/video_fm_wb'),
-                 video_phase2_path=Path('/sys/class/misc/endgame-audio-return/device/video_phase2'),
-                 audio_mode_path=Path('/sys/class/misc/endgame-audio-return/device/audio_mode'),
-                 vbi_path=Path('/sys/class/misc/endgame-audio-return/device/vbi'),
-                 video_deint_path=Path('/sys/class/misc/endgame-audio-return/device/video_deint'),
-                 video_osd_path=Path('/sys/class/misc/endgame-audio-return/device/video_osd'),
-                 video_osd_cells_path=Path('/sys/class/misc/endgame-audio-return/device/video_osd_cells'),
-                 video_cc_en_path=Path('/sys/class/misc/endgame-audio-return/device/video_cc_en'),
-                 video_cc_cells_path=Path('/sys/class/misc/endgame-audio-return/device/video_cc_cells'),
-                 video_edge_mask_path=Path('/sys/class/misc/endgame-audio-return/device/video_edge_mask'),
-                 video_cc_path=Path('/sys/class/misc/endgame-audio-return/device/video_cc'),
-                 video_wss_path=Path('/sys/class/misc/endgame-audio-return/device/video_wss'),
-                 video_health_path=Path('/sys/class/misc/endgame-audio-return/device/video_health'),
-                 video_zoom_path=Path('/sys/class/misc/endgame-audio-return/device/video_zoom'),
-                 video_snapshot_path=Path('/sys/class/misc/endgame-audio-return/device/video_snapshot'),
+                 sysfs_dir=None,
+                 video_rate_path=None,
+                 rf_correction_path=None,
+                 video_dnr_path=None,
+                 video_cti_path=None,
+                 video_rf_eq_path=None,
+                 video_fm_wb_path=None,
+                 video_phase2_path=None,
+                 audio_mode_path=None,
+                 vbi_path=None,
+                 video_deint_path=None,
+                 video_osd_path=None,
+                 video_osd_cells_path=None,
+                 video_cc_en_path=None,
+                 video_cc_cells_path=None,
+                 video_edge_mask_path=None,
+                 video_cc_path=None,
+                 video_wss_path=None,
+                 video_health_path=None,
+                 video_zoom_path=None,
+                 video_snapshot_path=None,
                  persona_firmware_dir=DEFAULT_FIRMWARE_DIR,
                  persona_file=DEFAULT_PERSONA_FILE,
                  persona_active_file=DEFAULT_ACTIVE_FILE,
-                 audio_ctrl_path=Path('/run/endgame-efm/audio.ctrl'),
-                 audio_telemetry_path=Path('/run/endgame-efm/audio.telemetry'),
+                 audio_ctrl_path=None,
+                 audio_telemetry_path=None,
                  web_address_fn=None):
+        base_sysfs = Path(sysfs_dir) if sysfs_dir is not None else DEFAULT_SYSFS_DIR
         self.cpu_meters = CpuMeters()
         self.settings = settings
         self.ethadc = None
         self.capture = capture
-        self.video_rate_path = video_rate_path
+        self._bg_thread_lock = threading.Lock()
+        self.video_rate_path = base_sysfs / 'video_rate' if video_rate_path is None else video_rate_path
         self.video_rate_lock = threading.Lock()
-        self.rf_correction_path = rf_correction_path
+        self.rf_correction_path = base_sysfs / 'rf_correction' if rf_correction_path is None else rf_correction_path
         self.rf_correction_lock = threading.Lock()
-        self.video_dnr_path = video_dnr_path
+        self.video_dnr_path = base_sysfs / 'video_dnr' if video_dnr_path is None else video_dnr_path
         self.video_dnr_lock = threading.Lock()
-        self.video_cti_path = video_cti_path
+        self.video_cti_path = base_sysfs / 'video_cti' if video_cti_path is None else video_cti_path
         self.video_cti_lock = threading.Lock()
-        self.video_rf_eq_path = video_rf_eq_path
+        self.video_rf_eq_path = base_sysfs / 'video_rf_eq' if video_rf_eq_path is None else video_rf_eq_path
         self.video_rf_eq_lock = threading.Lock()
         self.rf_eq_ctrl = RfEqAutoController()
         self._rf_eq_stop = threading.Event()
         self._rf_eq_thread = None
-        self.video_fm_wb_path = video_fm_wb_path
+        self.video_fm_wb_path = base_sysfs / 'video_fm_wb' if video_fm_wb_path is None else video_fm_wb_path
         self.video_fm_wb_lock = threading.Lock()
-        self.video_phase2_path = video_phase2_path
+        self.video_phase2_path = base_sysfs / 'video_phase2' if video_phase2_path is None else video_phase2_path
         self.video_phase2_lock = threading.Lock()
         self._p2_last_slope = 4
-        self.audio_mode_path = audio_mode_path
-        self.vbi_path = vbi_path
-        self.video_deint_path = video_deint_path
+        self.audio_mode_path = base_sysfs / 'audio_mode' if audio_mode_path is None else audio_mode_path
+        self.vbi_path = base_sysfs / 'vbi' if vbi_path is None else vbi_path
+        self.video_deint_path = base_sysfs / 'video_deint' if video_deint_path is None else video_deint_path
         self.video_deint_lock = threading.Lock()
-        self.video_osd_path = video_osd_path
-        self.video_osd_cells_path = video_osd_cells_path
-        self.video_cc_en_path = video_cc_en_path
-        self.video_cc_cells_path = video_cc_cells_path
-        self.video_edge_mask_path = video_edge_mask_path
-        self.video_cc_path = video_cc_path
-        self.video_wss_path = video_wss_path
-        self.video_health_path = video_health_path
+        self.video_osd_path = base_sysfs / 'video_osd' if video_osd_path is None else video_osd_path
+        self.video_osd_cells_path = base_sysfs / 'video_osd_cells' if video_osd_cells_path is None else video_osd_cells_path
+        self.video_cc_en_path = base_sysfs / 'video_cc_en' if video_cc_en_path is None else video_cc_en_path
+        self.video_cc_cells_path = base_sysfs / 'video_cc_cells' if video_cc_cells_path is None else video_cc_cells_path
+        self.video_edge_mask_path = base_sysfs / 'video_edge_mask' if video_edge_mask_path is None else video_edge_mask_path
+        self.video_cc_path = base_sysfs / 'video_cc' if video_cc_path is None else video_cc_path
+        self.video_wss_path = base_sysfs / 'video_wss' if video_wss_path is None else video_wss_path
+        self.video_health_path = base_sysfs / 'video_health' if video_health_path is None else video_health_path
         self.video_osd_lock = threading.Lock()
         self.video_cc_lock = threading.Lock()
         self.video_health_lock = threading.Lock()
         self.auto_ire0_ctrl = AutoIre0Controller(confirm_polls=5, min_blocks_raw=4)
         self.disc_health = DiscHealthLogger(max_samples=7200)
         self._video_health_last = None
-        self.video_zoom_path = video_zoom_path
-        self.video_snapshot_path = video_snapshot_path
+        self.video_zoom_path = base_sysfs / 'video_zoom' if video_zoom_path is None else video_zoom_path
+        self.video_snapshot_path = base_sysfs / 'video_snapshot' if video_snapshot_path is None else video_snapshot_path
         self.persona_firmware_dir = persona_firmware_dir
         self.persona_file = persona_file
         self.persona_active_file = persona_active_file
@@ -494,9 +503,10 @@ class Server(VideoHardwareMixin, ThreadingHTTPServer):
         self._wss_manual_override = False
         self._wss_saved_zoom_mode = None
         self._wss_last = None
-        self.audio_ctrl_path = audio_ctrl_path
+        default_efm = (base_sysfs / 'efm') if sysfs_dir is not None else Path('/run/endgame-efm')
+        self.audio_ctrl_path = default_efm / 'audio.ctrl' if audio_ctrl_path is None else audio_ctrl_path
         self.audio_ctrl_lock = threading.Lock()
-        self.audio_telemetry_path = audio_telemetry_path
+        self.audio_telemetry_path = default_efm / 'audio.telemetry' if audio_telemetry_path is None else audio_telemetry_path
         self.web_address_fn = web_address_fn
         self._cached_web_addr = None
         self._cached_web_addr_ts = 0.0
@@ -515,6 +525,7 @@ class Server(VideoHardwareMixin, ThreadingHTTPServer):
         self.restore_video_osd()
         self.restore_video_cc()
         self.restore_video_edge_mask()
+        self.restore_video_wss()
         self.restore_video_health()
         self.write_audio_ctrl()
 
@@ -530,6 +541,13 @@ class Server(VideoHardwareMixin, ThreadingHTTPServer):
 
     def persona_info(self):
         return persona_status(self.persona_firmware_dir, self.persona_file, self.persona_active_file)
+
+    def handle_error(self, request, client_address):
+        import sys
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ssl.SSLError, OSError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
 
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
@@ -575,11 +593,12 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
             allowed.add("127.0.0.1")
+        allowed.update(self.server.host_names)
         if isinstance(self.connection, ssl.SSLSocket):
             allowed.update(self.server.tls_names)
         if "127.0.0.1" in allowed:
             allowed.add("localhost")
-        return host in allowed
+        return host.lower() in allowed
 
     def do_GET(self):
         if not self.valid_host():
@@ -745,6 +764,8 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError:
                         return self.reply(503, {'error': 'Could not persist Auto-Squeeze setting'})
                     self.server._wss_manual_override = False
+                    self.server._wss_squeeze_hits = 0
+                    self.server._wss_clear_hits = 0
                     if not want and self.server._wss_auto_engaged:
                         restore_mode = self.server.settings.zoom_mode if self.server._wss_saved_zoom_mode is None else self.server._wss_saved_zoom_mode
                         cur = self.server.zoom_state(self.server.video_zoom_path)
@@ -755,6 +776,8 @@ class Handler(BaseHTTPRequestHandler):
                                 pass
                         self.server._wss_auto_engaged = False
                         self.server._wss_saved_zoom_mode = None
+                if want:
+                    self.server.ensure_osd_thread()
                 return self.reply(200, self.server.video_wss() or {'valid': False, 'auto_squeeze': want, 'auto_engaged': False})
             if self.path == '/api/video-ire0-auto':
                 if not isinstance(data, dict) or set(data) != {'enabled'} or type(data['enabled']) is not bool:
@@ -861,17 +884,21 @@ class Handler(BaseHTTPRequestHandler):
                         parse_video_rf_eq_sysfs(path.read_text())
                     except (OSError, ValueError):
                         return self.reply(409, {'error': 'RF dispersion EQ is unavailable'})
-                    try:
-                        self.server.settings.save(rf_eq=want_mode)
-                    except OSError:
-                        return self.reply(503, {'error': 'Could not persist RF dispersion EQ setting'})
                     self.server.rf_eq_ctrl.reset()
                     if want_mode == 'off':
                         try:
                             path.write_text('0\n')
                         except OSError:
                             return self.reply(503, {'error': 'RF dispersion EQ write failed'})
+                        try:
+                            self.server.settings.save(rf_eq=want_mode)
+                        except OSError:
+                            return self.reply(503, {'error': 'Could not persist RF dispersion EQ setting'})
                     else:
+                        try:
+                            self.server.settings.save(rf_eq=want_mode)
+                        except OSError:
+                            return self.reply(503, {'error': 'Could not persist RF dispersion EQ setting'})
                         self.server._rf_eq_step_locked()
                         self.server.ensure_rf_eq_thread()
                 state = self.server.video_rf_eq()
@@ -1028,10 +1055,6 @@ class Handler(BaseHTTPRequestHandler):
                         self.server._p2_last_slope = slope
                         save_kwargs.update(rfsic=p['rfsic'], yc_align=p['yc_align'],
                                            asym_iq=p['asym_iq'], cfl=p['cfl'], b5_wiener=p['b5_wiener'])
-                    try:
-                        self.server.settings.save(**save_kwargs)
-                    except OSError:
-                        return self.reply(503, {'error': 'Could not persist picture preset'})
                 rf_eq_st = None
                 if rf_eq_avail:
                     with self.server.video_rf_eq_lock:
@@ -1042,8 +1065,18 @@ class Handler(BaseHTTPRequestHandler):
                             except OSError:
                                 return self.reply(503, {'error': 'Preset RF dispersion EQ write failed'})
                         else:
-                            self.server._rf_eq_step_locked()
+                            prev_rf_eq = self.server.settings.rf_eq
+                            self.server.settings.rf_eq = p['rf_eq']
+                            try:
+                                self.server._rf_eq_step_locked()
+                            finally:
+                                self.server.settings.rf_eq = prev_rf_eq
                             self.server.ensure_rf_eq_thread()
+                try:
+                    self.server.settings.save(**save_kwargs)
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist picture preset'})
+                if rf_eq_avail:
                     rf_eq_st = self.server.video_rf_eq()
                 if p2_st is not None and p['b5_wiener'] == 1:
                     self.server.ensure_rf_eq_thread()
@@ -1117,14 +1150,18 @@ class Handler(BaseHTTPRequestHandler):
                     if state is None or state['mode_requested'] != mode or state['vstart_requested'] != vstart:
                         return self.reply(503, {'error': 'Display zoom readback failed'})
                     try:
-                        self.server.settings.save(zoom_mode=mode, zoom_vstart=vstart)
+                        if 'mode' in data:
+                            self.server.settings.save(zoom_mode=mode, zoom_vstart=vstart)
+                        else:
+                            self.server.settings.save(zoom_vstart=vstart)
                     except OSError:
                         return self.reply(503, {'error': 'Could not persist display zoom setting'})
-                    self.server._wss_auto_engaged = False
-                    self.server._wss_saved_zoom_mode = None
-                    self.server._wss_squeeze_hits = 0
-                    wss_sq = bool(self.server._wss_last and self.server._wss_last.get('valid') and self.server._wss_last.get('is_squeeze'))
-                    self.server._wss_manual_override = bool(wss_sq and mode != 2)
+                    if 'mode' in data:
+                        self.server._wss_auto_engaged = False
+                        self.server._wss_saved_zoom_mode = None
+                        self.server._wss_squeeze_hits = 0
+                        wss_sq = bool(self.server._wss_last and self.server._wss_last.get('valid') and self.server._wss_last.get('is_squeeze'))
+                        self.server._wss_manual_override = bool(wss_sq and mode != 2)
                 return self.reply(200, state)
             if self.path == '/api/analog-channel':
                 if not isinstance(data, dict) or set(data) != {'analog_channel'} or data['analog_channel'] not in ANALOG_CHANNELS:
@@ -1216,6 +1253,7 @@ def main():
     parser.add_argument("--tls-cert", type=Path)
     parser.add_argument("--tls-key", type=Path)
     parser.add_argument("--tls-name", action="append", default=[], help="Additional dashboard hostname accepted over HTTPS")
+    parser.add_argument("--host-name", action="append", default=[], help="Additional dashboard hostname accepted over HTTP/HTTPS")
     parser.add_argument("--ethadc-settings", type=Path, help="Persistent ETHADC service configuration")
     args = parser.parse_args()
     if bool(args.tls_cert) != bool(args.tls_key) or (args.tls_name and not args.tls_cert):
@@ -1225,6 +1263,7 @@ def main():
         from hps.rf_snapshot import Capture
         capture = Capture(args.rf_capture_dir, args.rf_capture_client)
     with Server((args.bind, args.port), Settings(args.settings, args.runtime), capture) as server:
+        server.host_names = {name.lower() for name in args.host_name}
         if args.ethadc_settings:
             from hps.ethadc_control import EthadcControl
             server.ethadc = EthadcControl(args.ethadc_settings)

@@ -64,13 +64,16 @@ public:
         out.interleaved.assign(fallback_samples * 2u, 0);
         if (!in.valid || in.core_bytes.size() < 96) return false;
 
-        // libdca reads slightly past fsize when parsing bitstream words; pad with 16 zero bytes.
-        std::vector<uint8_t> buf(in.core_bytes.size() + 16, 0);
+        // libdca reads up to FSIZE+1 bytes (which on legacy 14-bit DTS LDs can report the
+        // unpacked 2013/2048/4096 word span rather than the 1792/3584 repacked byte count).
+        // Zero-pad generously so dca_syncinfo/dca_frame decode legacy 14-bit frames cleanly.
+        const size_t max_quirk_len = in.core_bytes.size() * 2u;
+        std::vector<uint8_t> buf(max_quirk_len + 16u, 0);
         std::copy(in.core_bytes.begin(), in.core_bytes.end(), buf.begin());
 
         int flags = 0, sample_rate = 0, bit_rate = 0, frame_length = 0;
         int len = dca_syncinfo(state_, buf.data(), &flags, &sample_rate, &bit_rate, &frame_length);
-        if (len <= 0 || size_t(len) > in.core_bytes.size() || sample_rate <= 0 || frame_length <= 0) {
+        if (len <= 0 || size_t(len) > max_quirk_len || sample_rate <= 0 || frame_length <= 0) {
             return false;
         }
 

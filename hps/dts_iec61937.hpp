@@ -293,10 +293,19 @@ private:
         fr.amode = info.amode;
         fr.lfe = info.lfe;
 
-        // Check CIRC error flags across the active core payload words
-        size_t needed_words = (fmt == WireFormat::bits14_le || fmt == WireFormat::bits14_be)
-                                  ? ((size_t(info.fsize) * 8u + 13u) / 14u)
-                                  : ((size_t(info.fsize) + 1u) / 2u);
+        // Check CIRC error flags across the active core payload words.
+        // Legacy 1997-1999 14-bit DTS LaserDisc encoders store the unpacked 14-bit word/byte span
+        // (e.g. FSIZE+1 = 2013 or 2048 for 512-sample frames, 4096 for 1024-sample frames) rather
+        // than the repacked 16-bit byte count (1792 / 3584). Clamp cleanly to max_packed_bytes.
+        const bool is_14bit = (fmt == WireFormat::bits14_le || fmt == WireFormat::bits14_be);
+        const size_t max_packed_bytes = is_14bit ? ((stride_words * 14u) / 8u) : (stride_words * 2u);
+        size_t effective_fsize = size_t(info.fsize);
+        if (is_14bit && effective_fsize > max_packed_bytes && effective_fsize <= stride_words * 2u) {
+            effective_fsize = max_packed_bytes;
+        }
+        size_t needed_words = is_14bit
+                                  ? ((effective_fsize * 8u + 13u) / 14u)
+                                  : ((effective_fsize + 1u) / 2u);
         if (needed_words > stride_words) {
             fr.valid = false;
         } else {
@@ -308,17 +317,17 @@ private:
                 ++stats_.bad_quality_frames;
                 fr.valid = false;
             } else {
-                fr.core_bytes.resize(info.fsize);
-                if (fmt == WireFormat::bits14_le || fmt == WireFormat::bits14_be) {
+                fr.core_bytes.resize(effective_fsize);
+                if (is_14bit) {
                     std::vector<uint16_t> tmp(needed_words);
                     for (size_t i = 0; i < needed_words; ++i) tmp[i] = words_[i];
                     unpack_14bit_to_bytes(tmp.data(), needed_words, fmt == WireFormat::bits14_be,
-                                          fr.core_bytes.data(), info.fsize);
+                                          fr.core_bytes.data(), effective_fsize);
                 } else {
                     for (size_t i = 0; i < needed_words; ++i) {
                         uint16_t v = (fmt == WireFormat::bits16_le) ? bswap16(words_[i]) : words_[i];
-                        if (i * 2 < info.fsize) fr.core_bytes[i * 2] = uint8_t(v >> 8);
-                        if (i * 2 + 1 < info.fsize) fr.core_bytes[i * 2 + 1] = uint8_t(v & 0xFFu);
+                        if (i * 2 < effective_fsize) fr.core_bytes[i * 2] = uint8_t(v >> 8);
+                        if (i * 2 + 1 < effective_fsize) fr.core_bytes[i * 2 + 1] = uint8_t(v & 0xFFu);
                     }
                 }
                 fr.valid = true;

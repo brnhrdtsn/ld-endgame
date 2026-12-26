@@ -115,7 +115,7 @@ module ntsc_rf_hdmi_av #(
   .scl_in(HDMI_I2C_SCL),.sda_in(HDMI_I2C_SDA),.scl_low,.sda_low,.busy(bus_busy),.bus_levels,.recovery_attempted(clear_attempted),.recovery_failed(clear_failed),.done,.error(bus_error),.read_data);
  wire zoom_wide_ctrl, avi_wide_applied, avi_wide_core;
  wire [23:0] ped_word_pipe;
- logic zoom_wide_r;
+ logic zoom_wide_r = 1'b0;
  always_ff @(posedge clk) zoom_wide_r <= (zoom_applied[8:7] != 2'd0);
  ipm_cdc_1clk_sync #(.NUM_STAGES(3),.INITIAL_VALUE(0)) avi_wide_req_cdc(
   .clk(CLOCK2_50),.async_in(zoom_wide_r),.sync_out(zoom_wide_ctrl));

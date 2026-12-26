@@ -11,16 +11,17 @@ if [ -r /var/lib/ld-endgame/persona ]; then
         *) PERSONA="$CANDIDATE" ;;
     esac
 fi
-if [ -d personas ]; then
-    if [ ! -f "personas/${PERSONA}.core.rbf" ]; then
-        echo "Warning: persona '${PERSONA}' not installed, falling back to ntsc" >&2
+if [ -d personas ] && grep -Eq ' [ *]personas/' SHA256SUMS; then
+    if [ ! -f "personas/${PERSONA}.core.rbf" ] || ! grep -Eq " [ *]personas/${PERSONA}\.core\.rbf$" SHA256SUMS; then
+        echo "Warning: persona '${PERSONA}' not installed or unverified, falling back to ntsc" >&2
         PERSONA="ntsc"
     fi
-    if [ -f "personas/${PERSONA}.core.rbf" ]; then
-        grep -q "  personas/${PERSONA}\.core\.rbf$" SHA256SUMS
+    if [ -f "personas/${PERSONA}.core.rbf" ] && grep -Eq " [ *]personas/${PERSONA}\.core\.rbf$" SHA256SUMS; then
         ln -sfn "personas/${PERSONA}.core.rbf" playback.core.rbf.new
         mv -f playback.core.rbf.new playback.core.rbf
     fi
+else
+    PERSONA="ntsc"
 fi
 printf '%s\n' "$PERSONA" > /run/endgame-persona
 modprobe stratix10-soc

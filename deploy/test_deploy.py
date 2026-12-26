@@ -44,6 +44,10 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(cfg["version"], 1)
         self.assertEqual(cfg["preference"], "auto")
         self.assertEqual(cfg["osd"], False)
+        # Seeded settings.json must match PICTURE_PRESETS["default"] so fresh installs enable Phase 1/2 PQ
+        from hps.audio_web import PICTURE_PRESETS
+        for k, v in PICTURE_PRESETS["default"].items():
+            self.assertEqual(cfg[k], v, f"install.sh default mismatch for {k}")
 
     def test_package_release_builds_clean_verified_bundle(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -151,6 +155,13 @@ class DeployTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 persona.write_selected_persona("../evil", firmware_dir=fw, persona_file=pfile)
 
+            # Missing active_file defaults active to 'ntsc', not selected ('pal')
+            afile.unlink()
+            st_no_active = persona.persona_status(fw, pfile, afile)
+            self.assertEqual(st_no_active["active"], "ntsc")
+            self.assertEqual(st_no_active["selected"], "pal")
+            self.assertTrue(st_no_active["pending_reboot"])
+
             # Multi-persona package_release bundles firmware/personas/*.core.rbf cleanly
             arm64 = root / "arm64"
             arm64.mkdir()
@@ -172,6 +183,16 @@ class DeployTests(unittest.TestCase):
             self.assertIn(f"{prefix}/firmware/personas/ntsc.core.rbf", names)
             self.assertIn(f"{prefix}/firmware/personas/pal.core.rbf", names)
             self.assertIn(f"{prefix}/firmware/playback.core.rbf", names)
+            self.assertIn(f"{prefix}/ethadc/rf_gap_diagnostics.py", names)
+            with self.assertRaises(ValueError):
+                pr.package_release(
+                    version="v1.2.0-bad",
+                    repo_root=REPO,
+                    arm64_dir=arm64,
+                    core_rbf=ntsc,
+                    extra_personas={"ntsc": pal},
+                    out_dir=root / "out2",
+                )
 
 
 if __name__ == "__main__":

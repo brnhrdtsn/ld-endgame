@@ -5,7 +5,7 @@
 #include "analog_dma_buffer.hpp"
 #include "adc_track_evidence.hpp"
 #include "audio_return_device.hpp"
-#include "../experiments/adc-live/rf_source_guard.hpp"
+#include "rf_source_guard.hpp"
 #include "../hps/analog_timed_batch.hpp"
 #include "../hps/analog_live_resampler.hpp"
 #include "../hps/cx_expander.hpp"
@@ -29,23 +29,49 @@ struct DmaDevice {
 };
 
 // Read FPGA VBI Programme Status Code (lines 16 of Field 0/1) from sysfs.
-// Returns +1 if CX ON (0x8DCxxx), 0 if CX OFF (0x8BAxxx) or no VBI, -1 if sysfs unavailable.
-static int poll_vbi_cx_flag() {
-    std::ifstream f("/sys/class/misc/endgame-audio-return/device/vbi");
-    if (!f) return -1;
-    unsigned seq = 0, mask = 0, f0_16 = 0, f0_17 = 0, f0_18 = 0, f1_16 = 0, f1_17 = 0, f1_18 = 0;
-    if (!(f >> std::hex >> seq >> mask >> f0_16 >> f0_17 >> f0_18 >> f1_16 >> f1_17 >> f1_18))
-        return 0;
-    if (mask == 0) return 0;
-    const unsigned words[2] = { (mask & 1u) ? f0_16 : 0u, (mask & 8u) ? f1_16 : 0u };
-    for (unsigned w : words) {
-        if ((w & 0xFFF000u) == 0x8DC000u) return 1;
+// Holds current CX state across brief VBI dropouts (up to ~3 s = 12 polls @ 250 ms)
+// so a scratch never causes a +14 dB hiss burst, and decays to OFF if active VBI
+// advances for >3 s without any 0x8DCxxx CX flag (early non-CX CAV discs).
+struct VbiCxTracker {
+    unsigned last_seq = 0;
+    bool have_seq = false;
+    unsigned dropout_polls = 0;
+    unsigned active_no_status_polls = 0;
+
+    int poll() {
+        std::ifstream f("/sys/class/misc/endgame-audio-return/device/vbi");
+        if (!f) return -1;
+        unsigned seq = 0, mask = 0, f0_16 = 0, f0_17 = 0, f0_18 = 0, f1_16 = 0, f1_17 = 0, f1_18 = 0;
+        if (!(f >> std::hex >> seq >> mask >> f0_16 >> f0_17 >> f0_18 >> f1_16 >> f1_17 >> f1_18))
+            return -1;
+        const bool seq_advanced = !have_seq || (seq != last_seq);
+        have_seq = true;
+        last_seq = seq;
+        if (mask == 0) {
+            // Brief VBI dropout or idle: hold current CX state for up to 12 polls (3.0 s)
+            if (++dropout_polls >= 12u) return 0;
+            return -1;
+        }
+        dropout_polls = 0;
+        const unsigned words[2] = { (mask & 1u) ? f0_16 : 0u, (mask & 8u) ? f1_16 : 0u };
+        for (unsigned w : words) {
+            if ((w & 0xFFF000u) == 0x8DC000u) {
+                active_no_status_polls = 0;
+                return 1;
+            }
+        }
+        for (unsigned w : words) {
+            if ((w & 0xFFF000u) == 0x8BA000u) {
+                active_no_status_polls = 0;
+                return 0;
+            }
+        }
+        if (seq_advanced && ++active_no_status_polls >= 12u) {
+            return 0;
+        }
+        return -1;
     }
-    for (unsigned w : words) {
-        if ((w & 0xFFF000u) == 0x8BA000u) return 0;
-    }
-    return -1; // VBI present (e.g. CAV frame only) without status code: keep current state
-}
+};
 
 // The ADC runs continuously at 40 MHz. Its decoder produces exact 48 kHz stereo
 // even when video sync is missing. Advance using the exact FPGA 44.1 kHz PLL
@@ -192,6 +218,7 @@ int main(int argc, char** argv) {
         };
         auto progress = Clock::now();
         auto next_vbi_poll = Clock::now();
+        VbiCxTracker vbi_cx_tracker;
         while (!stopping) {
             auto block = queue.next();
             if (!block) {
@@ -204,7 +231,7 @@ int main(int argc, char** argv) {
             queue.release();
             evidence.update();
             if (cx_auto && Clock::now() >= next_vbi_poll) {
-                int vbi_cx = poll_vbi_cx_flag();
+                int vbi_cx = vbi_cx_tracker.poll();
                 if (vbi_cx >= 0) pcm.set_cx(vbi_cx == 1);
                 next_vbi_poll = Clock::now() + std::chrono::milliseconds(250);
             }

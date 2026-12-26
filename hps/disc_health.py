@@ -159,6 +159,8 @@ class DiscHealthLogger:
             self._started_mono = now
             self._started_wall = wall_time
             self._last_mono = None
+            self._active_duration_s = 0.0
+            self._was_idle = False
             self._last_do_runs = None
             self._samples = deque(maxlen=self.max_samples)
             self._chapters = {}
@@ -181,11 +183,22 @@ class DiscHealthLogger:
         now = time.monotonic() if now is None else float(now)
         wall_time = time.time() if wall_time is None else float(wall_time)
         with self.lock:
+            if self._total_samples == 0:
+                self._started_mono = now
+                self._started_wall = wall_time
             self._last_health = health
             do_delta = 0
             do_rate = 0.0
             do_sev = 0
             ped_ire = None
+            step_dt = 0.0
+            if self._last_mono is not None and not self._was_idle:
+                step_dt = max(0.0, now - self._last_mono)
+                self._active_duration_s += step_dt
+            elif self._was_idle and self._last_mono is not None:
+                # First active poll after an idle pause represents ~1 poll interval of active video.
+                step_dt = min(1.0, max(0.1, now - self._last_mono))
+                self._active_duration_s += step_dt
             if health is not None:
                 cur_runs = int(health["do_runs"]) & 0xFFFF
                 do_sev = int(health["do_sev"])
@@ -195,7 +208,7 @@ class DiscHealthLogger:
                 if health.get("ped_valid"):
                     ped_ire = float(health["ped_min_ire"])
                 if self._last_do_runs is not None and self._last_mono is not None:
-                    dt = max(0.1, now - self._last_mono)
+                    dt = max(0.1, step_dt if step_dt > 0.0 else (now - self._last_mono))
                     if cur_runs >= self._last_do_runs:
                         do_delta = cur_runs - self._last_do_runs
                     elif self._last_do_runs >= 60000 and cur_runs < 5536:
@@ -212,6 +225,7 @@ class DiscHealthLogger:
                     self._last_do_rate = 0.0
                 self._last_do_runs = cur_runs
             self._last_mono = now
+            self._was_idle = False
 
             noise_ire = float(phase2["b5_noise_ire"]) if phase2 and "b5_noise_ire" in phase2 else None
             yc_shift = float(phase2["yc_shift_px"]) if phase2 and "yc_shift_px" in phase2 else None
@@ -242,7 +256,7 @@ class DiscHealthLogger:
                 self._rho_n += 1
                 self._max_rho_abs = arho if self._max_rho_abs is None else max(self._max_rho_abs, arho)
 
-            elapsed_s = round(max(0.0, now - self._started_mono), 1)
+            elapsed_s = round(max(0.0, self._active_duration_s), 1)
             ts_utc = datetime.fromtimestamp(wall_time, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             sample = dict(
                 timestamp_utc=ts_utc,
@@ -310,9 +324,10 @@ class DiscHealthLogger:
             self._last_do_sev = 0
             self._last_do_runs = (int(health["do_runs"]) & 0xFFFF) if health is not None else None
             self._last_mono = now
+            self._was_idle = True
 
     def _summary_locked(self):
-        duration_s = round(max(0.0, (self._last_mono - self._started_mono) if self._last_mono is not None else 0.0), 1)
+        duration_s = round(max(0.0, self._active_duration_s), 1)
         avg_do = round(self._total_dropouts / max(1.0, duration_s), 2) if self._total_samples > 1 else (
             self._last_do_rate if self._total_samples == 1 else None
         )

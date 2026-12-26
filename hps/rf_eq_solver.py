@@ -295,7 +295,7 @@ class RfEqAutoController:
         new_batch = (self._last_seq is None) or (tel.seq != self._last_seq)
         if not tel.valid or not new_batch:
             self._stale_polls += 1
-            if not tel.valid and self._active and self._stale_polls >= self.loss_timeout_polls:
+            if self._active and self._stale_polls >= self.loss_timeout_polls:
                 self._active = False
                 self._applied_rho = None
                 self._applied_dphi = None

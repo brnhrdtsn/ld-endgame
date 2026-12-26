@@ -373,6 +373,8 @@ static ssize_t video_osd_cells_store(struct device *dev, struct device_attribute
 		unsigned char a, ch;
 
 		if (buf[i] == '\n') {
+			if (row >= VIDEO_OSD_ROWS)
+				return -EINVAL;
 			++row;
 			col = 0;
 			++i;
@@ -430,6 +432,8 @@ static ssize_t video_cc_cells_store(struct device *dev, struct device_attribute 
 		unsigned char a, ch;
 
 		if (buf[i] == '\n') {
+			if (row >= VIDEO_CC_ROWS)
+				return -EINVAL;
 			++row;
 			col = 0;
 			++i;
@@ -732,16 +736,20 @@ static ssize_t video_fm_wb_store(struct device *dev, struct device_attribute *at
 	if (!d->online || !ar_cti_csr_present(d) || !ar_vbi_csr_present(d)) {
 		ret = -ENODEV;
 	} else {
-		writel(VIDEO_RFEQ_CTRL_KEY | (mode << 1) | d->rf_eq_req,
+		u32 cur_rf_eq = d->rf_eq_req;
+
+		if (!ar_vbi_read_word(d, 0x28u, &w8) && ((w8 >> 4) & 0xfu) == 0xeu)
+			cur_rf_eq = w8 & 1u;
+		writel(VIDEO_RFEQ_CTRL_KEY | (mode << 1) | cur_rf_eq,
 		       d->regs + VIDEO_CTI_OFFSET);
+		d->fm_wb_req = mode;
+		d->rf_eq_req = cur_rf_eq;
 		udelay(2);
 		err = ar_vbi_read_word(d, 0x28u, &w8);
 		if (err)
 			ret = err;
 		else if (((w8 >> 4) & 0xfu) != 0xeu || ((w8 >> 2) & 1u) != mode)
 			ret = -EIO;
-		else
-			d->fm_wb_req = mode;
 	}
 	mutex_unlock(&d->lock);
 	return ret;
@@ -824,7 +832,15 @@ static ssize_t video_rf_eq_store(struct device *dev, struct device_attribute *at
 	if (!d->online || !ar_cti_csr_present(d) || !ar_vbi_csr_present(d)) {
 		ret = -ENODEV;
 	} else {
-		u32 want_en = (next_en <= 1u) ? next_en : d->rf_eq_req;
+		u32 cur_rf_eq = d->rf_eq_req;
+		u32 cur_fm_wb = d->fm_wb_req;
+		u32 want_en;
+
+		if (!ar_vbi_read_word(d, 0x28u, &w8) && ((w8 >> 4) & 0xfu) == 0xeu) {
+			cur_rf_eq = w8 & 1u;
+			cur_fm_wb = (w8 >> 2) & 1u;
+		}
+		want_en = (next_en <= 1u) ? next_en : cur_rf_eq;
 
 		if (has_taps) {
 			for (i = 0; i < 14; ++i) {
@@ -837,16 +853,16 @@ static ssize_t video_rf_eq_store(struct device *dev, struct device_attribute *at
 			}
 		}
 		writel(VIDEO_RFEQ_CTRL_KEY | (has_taps ? 4u : 0u) |
-		       (d->fm_wb_req << 1) | want_en,
+		       (cur_fm_wb << 1) | want_en,
 		       d->regs + VIDEO_CTI_OFFSET);
+		d->rf_eq_req = want_en;
+		d->fm_wb_req = cur_fm_wb;
 		udelay(2);
 		err = ar_vbi_read_word(d, 0x28u, &w8);
 		if (err)
 			ret = err;
 		else if (((w8 >> 4) & 0xfu) != 0xeu || (w8 & 1u) != want_en)
 			ret = -EIO;
-		else
-			d->rf_eq_req = want_en;
 	}
 	mutex_unlock(&d->lock);
 	return ret;
@@ -861,9 +877,19 @@ static struct attribute *rf_eq_attrs[] = {
 };
 static const struct attribute_group rf_eq_group = { .attrs = rf_eq_attrs };
 
+static u32 ar_read_b5_slope(struct ar_device *d)
+{
+	u32 w21 = 0;
+
+	/* sel=21 (cmd 0x45, magic nibble 0x6) exposes live hardware b5_slope[3:0]. */
+	if (!ar_vbi_read_word(d, 0x45u, &w21) && (w21 >> 20) == 0x6u)
+		return w21 & 0xfu;
+	return (d->p2_ctrl_req >> 8) & 0xfu;
+}
+
 static bool ar_phase2_csr_present(struct ar_device *d)
 {
-	u32 w6 = 0, w14 = 0, w15 = 0;
+	u32 w6 = 0, w14 = 0, w15 = 0, slope = 4u;
 
 	if (!ar_cti_csr_present(d) || !ar_vbi_csr_present(d))
 		return false;
@@ -872,11 +898,13 @@ static bool ar_phase2_csr_present(struct ar_device *d)
 		return false;
 	if (ar_vbi_read_word(d, 0x26u, &w14))
 		return false;
-	if ((w14 >> 20) != 0x2u)
+	if ((w14 >> 20) != 0x2u || w14 == w6)
 		return false;
 	if (ar_vbi_read_word(d, 0x27u, &w15))
 		return false;
 	d->p2_ctrl_req = (4u << 8) | (((w14 >> 15) & 0xfu) << 1) | ((w15 >> 20) & 1u);
+	slope = ar_read_b5_slope(d);
+	d->p2_ctrl_req = (slope << 8) | (d->p2_ctrl_req & 0xffu);
 	return true;
 }
 
@@ -904,14 +932,17 @@ static ssize_t video_phase2_show(struct device *dev, struct device_attribute *at
 			err = ar_vbi_read_word(d, 0x27u, &w15);
 		if (err)
 			ret = err;
-		else
+		else {
+			u32 slope = ar_read_b5_slope(d);
+
+			d->p2_ctrl_req = (slope << 8) | (d->p2_ctrl_req & 0xffu);
 			ret = sysfs_emit(buf, "%u %u %u %u %u %u %u %d %u %u %u %u %u %u\n",
 					 (w15 >> 20) & 1u,
 					 (w14 >> 15) & 1u,
 					 (w14 >> 16) & 1u,
 					 (w14 >> 17) & 1u,
 					 (w14 >> 18) & 1u,
-					 (d->p2_ctrl_req >> 8) & 0xfu,
+					 slope,
 					 (w14 >> 14) & 1u,
 					 ar_sign_extend_6((w14 >> 8) & 0x3fu),
 					 w14 & 0xffu,
@@ -920,6 +951,7 @@ static ssize_t video_phase2_show(struct device *dev, struct device_attribute *at
 					 (w15 >> 21) & 3u,
 					 (w15 >> 10) & 0x3ffu,
 					 w15 & 0x3ffu);
+		}
 	}
 	mutex_unlock(&d->lock);
 	return ret;
@@ -947,10 +979,11 @@ static ssize_t video_phase2_store(struct device *dev, struct device_attribute *a
 		ret = -ENODEV;
 	} else {
 		if (parsed == 5)
-			b5_slope = (d->p2_ctrl_req >> 8) & 0xfu;
+			b5_slope = ar_read_b5_slope(d);
 		req = (b5_slope << 8) | (b5 << 4) | (cfl << 3) |
 		      (asym_iq << 2) | (yc_align << 1) | rfsic;
 		writel(VIDEO_P2_CTRL_KEY | req, d->regs + VIDEO_CTI_OFFSET);
+		d->p2_ctrl_req = req;
 		udelay(2);
 		err = ar_vbi_read_word(d, 0x26u, &w14);
 		if (!err)
@@ -961,8 +994,6 @@ static ssize_t video_phase2_store(struct device *dev, struct device_attribute *a
 			 ((w14 >> 15) & 0xfu) != ((b5 << 3) | (cfl << 2) | (asym_iq << 1) | yc_align) ||
 			 ((w15 >> 20) & 1u) != rfsic)
 			ret = -EIO;
-		else
-			d->p2_ctrl_req = req;
 	}
 	mutex_unlock(&d->lock);
 	return ret;
@@ -1090,7 +1121,7 @@ static ssize_t video_cc_show(struct device *dev, struct device_attribute *attr, 
 			if (!(w & (1u << 19)))
 				break;
 		}
-		if (err) {
+		if (err && count == 0u) {
 			ret = err;
 		} else {
 			int len = sysfs_emit(buf, "%u", present);
@@ -1104,7 +1135,7 @@ static ssize_t video_cc_show(struct device *dev, struct device_attribute *attr, 
 	mutex_unlock(&d->lock);
 	return ret;
 }
-static DEVICE_ATTR_RO(video_cc);
+static struct device_attribute dev_attr_video_cc = __ATTR(video_cc, 0400, video_cc_show, NULL);
 
 static ssize_t video_wss_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -1327,18 +1358,22 @@ static ssize_t video_snapshot_show(struct device *dev, struct device_attribute *
 		if (d->has_phase2) {
 			u32 w14 = 0, w15 = 0;
 			if (!ar_vbi_read_word(d, 0x26u, &w14) && (w14 >> 20) == 0x2u &&
-			    !ar_vbi_read_word(d, 0x27u, &w15))
+			    !ar_vbi_read_word(d, 0x27u, &w15)) {
+				u32 slope = ar_read_b5_slope(d);
+
+				d->p2_ctrl_req = (slope << 8) | (d->p2_ctrl_req & 0xffu);
 				len += sysfs_emit_at(buf, len,
 						     "video_phase2=%u %u %u %u %u %u %u %d %u %u %u %u %u %u\n",
 						     (w15 >> 20) & 1u,
 						     (w14 >> 15) & 1u, (w14 >> 16) & 1u,
 						     (w14 >> 17) & 1u, (w14 >> 18) & 1u,
-						     (d->p2_ctrl_req >> 8) & 0xfu,
+						     slope,
 						     (w14 >> 14) & 1u,
 						     ar_sign_extend_6((w14 >> 8) & 0x3fu),
 						     w14 & 0xffu, (w14 >> 19) & 1u,
 						     (w15 >> 23) & 1u, (w15 >> 21) & 3u,
 						     (w15 >> 10) & 0x3ffu, w15 & 0x3ffu);
+			}
 		}
 		if (d->has_video_zoom) {
 			u32 w16 = 0;
@@ -1546,6 +1581,10 @@ static ssize_t ar_write(struct file *file, const char __user *buf, size_t n, lof
 			ret = -EIO;
 			goto out;
 		}
+		if (w >= 25 && w <= 30) {
+			ret = -EINVAL;
+			goto out;
+		}
 		if (w >= 22 && w <= 24 && (mail & 128)) {
 			ret = -EAGAIN;
 			goto out;
@@ -1710,8 +1749,6 @@ remove_video_snapshot_group:
 	if (d->has_video_snapshot)
 		sysfs_remove_group(&d->dev->kobj, &video_snapshot_group);
 remove_video_health_group:
-	if (d->has_video_snapshot)
-		sysfs_remove_group(&d->dev->kobj, &video_snapshot_group);
 	if (d->has_video_health)
 		sysfs_remove_group(&d->dev->kobj, &video_health_group);
 remove_video_cc_wss_group:
@@ -1764,6 +1801,7 @@ static void ar_detach(struct platform_device *pdev)
 	struct ar_device *d = platform_get_drvdata(pdev);
 	bool busy;
 
+	misc_deregister(&d->misc);
 	if (d->has_video_snapshot)
 		sysfs_remove_group(&d->dev->kobj, &video_snapshot_group);
 	if (d->has_video_health)
@@ -1792,7 +1830,6 @@ static void ar_detach(struct platform_device *pdev)
 		sysfs_remove_group(&d->dev->kobj, &rf_correction_group);
 	if (d->has_video_rate)
 		sysfs_remove_group(&d->dev->kobj, &video_group);
-	misc_deregister(&d->misc);
 	mutex_lock(&d->lock);
 	if ((readl(d->regs + RF_SOURCE_OFFSET) & 0xffff0000u) == RF_SOURCE_KEY) {
 		writel(RF_SOURCE_KEY, d->regs + RF_SOURCE_OFFSET);

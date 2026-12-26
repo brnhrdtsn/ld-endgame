@@ -1,18 +1,24 @@
-"""Generate a per-device self-signed ECDSA P-256 TLS certificate for ldendgame."""
+"""Generate a per-device self-signed ECDSA P-256 TLS certificate for ld-endgame."""
 import datetime as dt
 import os
 from pathlib import Path
+import socket
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 
-def generate_certificate(root, *, earliest_timestamp=None):
+def generate_certificate(root, *, hostname=None, earliest_timestamp=None):
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
+    host = (hostname or socket.gethostname() or 'ldendgame').strip().lower().split('.')[0] or 'ldendgame'
+    dns_names = []
+    for candidate in (host, f'{host}.local', 'ldendgame', 'ldendgame.local'):
+        if candidate not in dns_names:
+            dns_names.append(candidate)
     key = ec.generate_private_key(ec.SECP256R1())
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'ldendgame')])
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
     now = dt.datetime.now(dt.timezone.utc)
     if earliest_timestamp is not None:
         now = max(now, dt.datetime.fromtimestamp(earliest_timestamp, dt.timezone.utc))
@@ -25,7 +31,7 @@ def generate_certificate(root, *, earliest_timestamp=None):
         .not_valid_before(now - dt.timedelta(days=1))
         .not_valid_after(now + dt.timedelta(days=3650))
         .add_extension(
-            x509.SubjectAlternativeName([x509.DNSName('ldendgame'), x509.DNSName('ldendgame.local')]),
+            x509.SubjectAlternativeName([x509.DNSName(n) for n in dns_names]),
             False,
         )
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), True)

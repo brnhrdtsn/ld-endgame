@@ -117,12 +117,20 @@ FW_DIR="/lib/firmware/endgame-linux-trial-v1"
 mkdir -p "$FW_DIR"
 if [ -d firmware/personas ]; then
     mkdir -p "$FW_DIR/personas"
+    for old_rbf in "$FW_DIR"/personas/*.core.rbf; do
+        [ -f "$old_rbf" ] || continue
+        base=$(basename "$old_rbf")
+        if [ ! -f "firmware/personas/$base" ]; then
+            rm -f "$old_rbf"
+        fi
+    done
     for rbf in firmware/personas/*.core.rbf; do
         [ -f "$rbf" ] || continue
         base=$(basename "$rbf")
         install -m 644 "$rbf" "$FW_DIR/personas/${base}.new"
         mv -f "$FW_DIR/personas/${base}.new" "$FW_DIR/personas/${base}"
     done
+    rm -f "$FW_DIR/playback.core.rbf"
     if [ -f "$FW_DIR/personas/ntsc.core.rbf" ]; then
         ln -sfn "personas/ntsc.core.rbf" "$FW_DIR/playback.core.rbf.new"
         mv -f "$FW_DIR/playback.core.rbf.new" "$FW_DIR/playback.core.rbf"
@@ -132,6 +140,8 @@ if [ -d firmware/personas ]; then
     fi
     (cd "$FW_DIR" && sha256sum personas/*.core.rbf > SHA256SUMS)
 else
+    rm -rf "$FW_DIR/personas"
+    rm -f "$FW_DIR/playback.core.rbf"
     install -m 644 firmware/playback.core.rbf "$FW_DIR/playback.core.rbf.new"
     mv -f "$FW_DIR/playback.core.rbf.new" "$FW_DIR/playback.core.rbf"
     (cd "$FW_DIR" && sha256sum playback.core.rbf > SHA256SUMS)
@@ -168,7 +178,7 @@ systemctl enable endgame-ethadc.service >/dev/null 2>&1 || true
 echo "=== 7. Seeding persistent configuration (preserving existing settings) ==="
 if [ ! -f "$STATE_DIR/settings.json" ]; then
     cat > "$STATE_DIR/settings.json" <<'JSON'
-{"version": 1, "preference": "auto", "resampler": "best", "analog_resampler": "best", "ac3_output": "stereo", "dts_output": "stereo", "analog_cx": "auto", "dnr_y": 2, "dnr_c": 2, "dehalo": 2, "cti": 2, "rf_mtf": 0, "ire0": 0, "osd": false}
+{"version": 1, "preference": "auto", "resampler": "best", "analog_resampler": "best", "ac3_output": "stereo", "dts_output": "stereo", "analog_cx": "auto", "dnr_y": 1, "dnr_c": 2, "dehalo": 3, "cti": 2, "rf_mtf": 0, "ire0": 0, "rf_eq": "auto", "fm_wb": 1, "rfsic": 1, "yc_align": 1, "asym_iq": 1, "cfl": 1, "b5_wiener": 1, "osd": false}
 JSON
 fi
 if [ ! -f "$STATE_DIR/session-seed" ]; then
@@ -187,13 +197,14 @@ if [ -n "$SET_HOSTNAME" ]; then
 fi
 
 if [ "$ENABLE_HTTPS" -eq 1 ]; then
-    if [ ! -f /etc/ld-endgame/dashboard.crt ]; then
+    if [ ! -f /etc/ld-endgame/dashboard.crt ] || [ ! -f /etc/ld-endgame/dashboard.key ]; then
         echo "=== Generating per-device HTTPS certificate ==="
         mkdir -p /etc/ld-endgame
         chmod 700 /etc/ld-endgame
+        rm -f /etc/ld-endgame/dashboard.crt /etc/ld-endgame/dashboard.key
         python3 scripts/certificate.py
     else
-        echo "Existing /etc/ld-endgame/dashboard.crt preserved."
+        echo "Existing /etc/ld-endgame/dashboard.crt and dashboard.key preserved."
     fi
 fi
 

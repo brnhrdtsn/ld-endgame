@@ -114,6 +114,7 @@ class Cea608Decoder:
         self.active_channel = 0  # 0 or 1 on target field
         self.in_text_mode = False
         self._last_ctrl: Optional[Tuple[int, int]] = None
+        self._last_ctrl_ts: float = 0.0
         self.present = False
         self.last_activity = 0.0
         self.pairs_decoded = 0
@@ -138,6 +139,7 @@ class Cea608Decoder:
         self.active_channel = 0
         self.in_text_mode = False
         self._last_ctrl = None
+        self._last_ctrl_ts = 0.0
         self.last_activity = 0.0
 
     def _target_field_and_ch(self) -> Optional[Tuple[int, int]]:
@@ -231,6 +233,7 @@ class Cea608Decoder:
         c1 = b1 & 0x7F
         c2 = b2 & 0x7F
         if c1 == 0 and c2 == 0:
+            self._last_ctrl = None
             return False
 
         ts = time.monotonic() if now is None else now
@@ -238,11 +241,12 @@ class Cea608Decoder:
 
         # Control code pair (0x10..0x1F)
         if 0x10 <= c1 <= 0x1F:
-            # Suppress consecutive duplicate control pair (CEA-608 redundancy)
-            if self._last_ctrl == (c1, c2):
+            # Suppress consecutive duplicate control pair (CEA-608 1-frame redundancy <= 250 ms)
+            if self._last_ctrl == (c1, c2) and 0.0 <= (ts - self._last_ctrl_ts) <= 0.25:
                 self._last_ctrl = None
                 return False
             self._last_ctrl = (c1, c2)
+            self._last_ctrl_ts = ts
 
             ch = 1 if (c1 & 0x08) else 0
             self.active_channel = ch

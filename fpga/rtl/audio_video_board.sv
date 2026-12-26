@@ -357,7 +357,7 @@ vbi_philips_csr vbi_csr(.bus_clk(hps_clk),.bus_reset(source_bus_reset),.core_clk
  .valid_mask(vbi_bus[149:144]),.field_seq(vbi_bus[165:150]),
  .cc_word,.cc_pop,.wss_word,.ped_word,.do_word,
  .deint_status,.deint_clear,
- .rf_eq_tel_bus(rf_eq_tel_bus),.rf_eq_req(rf_eq_ctrl_bus[16]),.fm_wb_req(rf_eq_ctrl_bus[17]),.p2_tel_bus(p2_tel_bus),.zoom_req(zoom_ctrl_bus),.zoom_app(zoom_applied_bus));
+ .rf_eq_tel_bus(rf_eq_tel_bus),.rf_eq_req(rf_eq_ctrl_bus[16]),.fm_wb_req(rf_eq_ctrl_bus[17]),.p2_tel_bus(p2_tel_bus),.zoom_req(zoom_ctrl_bus),.zoom_app(zoom_applied_bus),.b5_slope_req(p2_ctrl_bus[8:5]));
 
 wire replay_not_ready;
 ipm_cdc_async_rst replay_ready_init(.clk(mem_clk),.arst_in(ninit_done || !pll_locked || !ctrl_ready || !core_locked),.srst_out(replay_not_ready));
@@ -424,8 +424,9 @@ rf_replay_axi_mux mux(.clk(mem_clk),.reset(mem_reset),.v_awaddr(v_awaddr),.v_awl
 wire desc_valid,desc_ready,desc_last,data_valid,data_ready,start_valid,abort_epoch,sealed,transactions_idle;
 wire [63:0] desc_sequence,sealed_sequence;
 wire [31:0] desc_words;wire [255:0] data;wire [3:0] replay_fault_code;wire [31:0] rf_crc;
-wire epoch_reset,restart_safe,restart_ack,playback_reset,playback_mem_reset,playback_core_reset;
-wire [65:0] fm_repair_diagnostic;wire decoder_restart=epoch_reset||source_restart;wire [15:0] hdmi_diagnostic;
+wire epoch_reset,epoch_reset_core,restart_safe,restart_ack,playback_reset,playback_mem_reset,playback_core_reset;
+ipm_cdc_1clk_sync #(.NUM_STAGES(3),.INITIAL_VALUE(0)) epoch_reset_cdc(.clk(clk),.async_in(epoch_reset),.sync_out(epoch_reset_core));
+wire [65:0] fm_repair_diagnostic;wire decoder_restart=epoch_reset_core||source_restart;wire [15:0] hdmi_diagnostic;
 rf_stream_epoch_reset playback_epoch(.clk,.mem_clk,.reset(reset||mem_reset||core_reset),.epoch_reset,
  .local_reset(playback_reset),.local_mem_reset(playback_mem_reset),.local_core_reset(playback_core_reset),.restart_ack);
 generate if (ENABLE_JTAG_PROBES) begin: jtag_hdmi_debug

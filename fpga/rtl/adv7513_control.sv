@@ -131,7 +131,8 @@ module adv7513_control #(
     end
     DELAY:if(timer==POLL_CYCLES-1) begin timer<=0;state<=POLL;end else timer<=timer+1'b1;
     POLL:issue(1,7'h39,8'h42,0,POLL_DONE);
-    POLL_DONE:if((read_data & CONNECTION_MASK)==CONNECTION_MASK) begin ready<=0;state<=QUIET;end else state<=DELAY;
+    POLL_DONE:if((read_data & CONNECTION_MASK)==CONNECTION_MASK) begin ready<=0;state<=QUIET;end
+      else begin active_mode<=audio_mode;audio_clk_48k<=audio_mode[0];audio_mode_applied<=audio_mode;state<=DELAY;end
     QUIET:issue(0,7'h39,8'ha1,8'h3c,POWER);
     POWER:issue(0,7'h39,8'h41,8'h10,CLEAR_IRQ);
     CLEAR_IRQ:issue(0,7'h39,8'h96,8'hc0,EDID_ADDR);
@@ -189,8 +190,12 @@ module adv7513_control #(
       else if(read_data!=0) fail(5);
       else begin ready<=1;fault<=0;fault_code<=0;timer<=0;state<=ACTIVE;end
     ACTIVE:if(!irq_sync[1]) begin timer<=0;state<=HPD;end
-      else if(AUDIO_ENABLE && edid_audio && audio_mode!=audio_mode_applied) begin
-       active_mode<=audio_mode;reconfig_audio<=1;audio_mode_busy<=1;state<=AUDIO_MUTE;
+      else if(audio_mode!=audio_mode_applied) begin
+       if(AUDIO_ENABLE && edid_audio) begin
+        active_mode<=audio_mode;reconfig_audio<=1;audio_mode_busy<=1;state<=AUDIO_MUTE;
+       end else begin
+        active_mode<=audio_mode;audio_clk_48k<=audio_mode[0];audio_mode_applied<=audio_mode;
+       end
       end else if(video_aspect_wide!=video_aspect_applied) begin
        active_wide<=video_aspect_wide;reconfig_avi<=1;config_index<=6'd16;state<=CFG_WRITE;
       end else if(timer==POLL_CYCLES-1) begin timer<=0;state<=HPD;end
@@ -202,7 +207,10 @@ module adv7513_control #(
     AUDIO_MUTE_CHECK:if(read_data!=8'h11) fail(5);
       else begin audio_clk_48k<=active_mode[0];config_index<=6'd26;state<=CFG_WRITE;end
     FAIL_MUTE:begin timer<=0;issue(0,7'h39,8'ha1,8'h3c,RETRY);end
-    RETRY:if(timer==RETRY_CYCLES-1) begin timer<=0;state<=POLL;end else timer<=timer+1'b1;
+    RETRY:begin
+     active_mode<=audio_mode;audio_clk_48k<=audio_mode[0];audio_mode_applied<=audio_mode;
+     if(timer==RETRY_CYCLES-1) begin timer<=0;state<=POLL;end else timer<=timer+1'b1;
+    end
     default:fail(4);
    endcase
   end

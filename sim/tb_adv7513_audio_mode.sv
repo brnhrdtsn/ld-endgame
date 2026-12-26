@@ -207,7 +207,88 @@ module tb_adv7513_audio_mode;
    $fatal(1, "AVI wide=0 return mismatch: 56=%h 44=%h", sink.registers[8'h56], sink.registers[8'h44]);
 
   if (fault) $fatal(1, "Unexpected fault during audio/AVI switches");
-  $display("PASS: ADV7513 runtime audio_mode_csr (44.1k LPCM <-> 48k IEC 61937 AC-3 <-> 44.1k Non-PCM) + live AVI aspect (0x69 <-> 0x6A) with zero video interruption");
+
+  // Stage C #3 & #7: Test DVI / video-only EDID (!edid_audio) runtime audio_mode switch without deadlock,
+  // followed by 48 kHz-only LPCM SAD (basic_audio=0, SAD 48 kHz bit 2 = 1) qualifying edid_audio == 1.
+  sink.hpd = 0;
+  repeat(50) @(posedge ctrl_clk);
+  // While disconnected (HPD=0), audio_mode switch 00 -> 01 must still apply!
+  write_csr(32'h414D0001);
+  begin : wait_disc_apply
+   integer g;
+   g = 0;
+   while (!(csr_rdata[3:2] === 2'b01 && csr_rdata[4] === 1'b0)) begin
+    @(posedge bus_clk);
+    g = g + 1;
+    if (g > 200000) $fatal(1, "Timeout waiting for disconnected audio_mode 01 apply (rdata=%h)", csr_rdata);
+   end
+  end
+  if (audio_clk_48k !== 1'b1) $fatal(1, "Disconnected audio_clk_48k did not track mode 01");
+
+  // Reconnect with DVI / video-only HDMI EDID (Basic Audio bit 6 = 0, no SAD)
+  begin : init_dvi_edid
+   integer i;
+   reg [7:0] sum1;
+   sink.edid[131] = 8'h00; // clear Basic Audio!
+   sum1 = 8'h00;
+   for (i = 128; i < 255; i = i + 1) sum1 = sum1 + sink.edid[i];
+   sink.edid[255] = 8'h00 - sum1;
+  end
+  sink.hpd = 1;
+  begin : wait_dvi_ready
+   integer g;
+   g = 0;
+   while (!ready) begin
+    @(posedge ctrl_clk);
+    g = g + 1;
+    if (g > 400000) $fatal(1, "DVI ready timeout state=%d code=%d", dut.state, fault_code);
+   end
+  end
+  // On !edid_audio sink, ADV7513 0x44 stays 0x11 (muted) and runtime audio_mode 01 -> 11 -> 00 applies cleanly!
+  if (sink.registers[8'h44] !== 8'h11)
+   $fatal(1, "Expected 0x44=0x11 on !edid_audio sink, got %h", sink.registers[8'h44]);
+  write_csr(32'h414D0003);
+  wait_applied(2'b11);
+  if (audio_clk_48k !== 1'b1) $fatal(1, "!edid_audio audio_clk_48k mismatch for mode 3");
+  write_csr(32'h414D0000);
+  wait_applied(2'b00);
+  if (audio_clk_48k !== 1'b0) $fatal(1, "!edid_audio audio_clk_48k mismatch for mode 0");
+
+  // Reconnect with basic_audio=0 + 48 kHz-only LPCM SAD (Tag=1, len=3: 0x09 0x04 0x01) -> edid_audio must be 1!
+  sink.hpd = 0;
+  repeat(50) @(posedge ctrl_clk);
+  begin : init_sad48_edid
+   integer i;
+   reg [7:0] sum1;
+   sink.edid[130] = 8'd16; // cta_end += 4
+   sink.edid[131] = 8'h00; // basic_audio = 0
+   sink.edid[132] = 8'h41; sink.edid[133] = 8'd4;
+   sink.edid[134] = 8'h65;
+   sink.edid[135] = 8'h03; sink.edid[136] = 8'h0C; sink.edid[137] = 8'h00;
+   sink.edid[138] = 8'h10; sink.edid[139] = 8'h00;
+   sink.edid[140] = 8'h23; // Tag=1 (Audio), len=3
+   sink.edid[141] = 8'h09; // LPCM, 2ch
+   sink.edid[142] = 8'h04; // 48 kHz ONLY (bit 2 = 1, bit 1 = 0)
+   sink.edid[143] = 8'h01; // 16-bit
+   sum1 = 8'h00;
+   for (i = 128; i < 255; i = i + 1) sum1 = sum1 + sink.edid[i];
+   sink.edid[255] = 8'h00 - sum1;
+  end
+  sink.hpd = 1;
+  begin : wait_sad48_ready
+   integer g;
+   g = 0;
+   while (!ready) begin
+    @(posedge ctrl_clk);
+    g = g + 1;
+    if (g > 400000) $fatal(1, "SAD48 ready timeout state=%d code=%d", dut.state, fault_code);
+   end
+  end
+  if (sink.registers[8'h44] !== 8'h79)
+   $fatal(1, "48 kHz-only LPCM SAD did not enable HDMI audio (0x44=%h)", sink.registers[8'h44]);
+
+  if (fault) $fatal(1, "Unexpected fault during !edid_audio / SAD48 checks");
+  $display("PASS: ADV7513 runtime audio_mode_csr (44.1k LPCM <-> 48k IEC 61937 AC-3 <-> 44.1k Non-PCM) + !edid_audio + 48k SAD + live AVI aspect (0x69 <-> 0x6A) with zero video interruption");
   $finish;
  end
  initial begin #150000000; $fatal(1, "global timeout"); end

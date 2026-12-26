@@ -6,8 +6,8 @@
 #include "../hps/audio_live_telemetry.hpp"
 #include "../hps/analog_timed_block.hpp"
 #include "../hps/linux/analog_dma_uapi.h"
-#include "../experiments/adc-live/rf_source_guard.hpp"
-#include "../experiments/efm-cpu/resampler/cubic.hpp"
+#include "rf_source_guard.hpp"
+#include "cubic_stereo.hpp"
 #include "adc_track_evidence.hpp"
 #include "audio_return_device.hpp"
 #include "efm_incremental.h"
@@ -294,7 +294,7 @@ class DtsBitstreamOutput {
     std::ofstream* iec_dump_ = nullptr;
     unsigned target_packets_ = 8;
     unsigned pad_pause_bursts_ = 0;
-    unsigned drop_data_bursts_ = 0;
+    unsigned drop_data_frames_ = 0;
 
     static unsigned packets_for_ms(int lip_sync_ms) {
         return unsigned(std::clamp<long>(8L + std::lround(double(lip_sync_ms) * 44.1 / 256.0), 4L, 34L));
@@ -349,11 +349,11 @@ public:
         const int delta_pkts = int(new_target) - int(target_packets_);
         target_packets_ = new_target;
         if (delta_pkts > 0) {
-            drop_data_bursts_ = 0;
+            drop_data_frames_ = 0;
             pad_pause_bursts_ = std::min<unsigned>(16u, pad_pause_bursts_ + unsigned((delta_pkts + 1) / 2));
         } else if (delta_pkts < 0) {
             pad_pause_bursts_ = 0;
-            drop_data_bursts_ = std::min<unsigned>(16u, drop_data_bursts_ + unsigned((-delta_pkts + 1) / 2));
+            drop_data_frames_ = std::min<unsigned>(16384u, drop_data_frames_ + unsigned(-delta_pkts) * 256u);
         }
     }
 
@@ -364,8 +364,9 @@ public:
             dts_ld::pack_iec61937_dts_pause(pause, 512);
             emit_burst_raw(pause);
         }
-        if (drop_data_bursts_ > 0 && stream_.queued_packets() > 4) {
-            --drop_data_bursts_;
+        if (drop_data_frames_ > 0 && stream_.queued_packets() > 4) {
+            const unsigned b_frames = unsigned(b.frames.size());
+            drop_data_frames_ = (drop_data_frames_ > b_frames) ? (drop_data_frames_ - b_frames) : 0u;
             ++trimmed_bursts;
             return;
         }
@@ -610,9 +611,10 @@ int main(int argc, char** argv) {
 
         const auto budget = EfmPlaybackBudget::parse(std::getenv("ENDGAME_RF_SAMPLES"));
         auto progress_deadline = Clock::now() + std::chrono::seconds(5);
-        auto deadline = Clock::now() + std::chrono::seconds(budget.seconds);
+        auto ready_deadline = Clock::now() + std::chrono::seconds(live_adc ? 10 : budget.seconds);
+        auto stream_deadline = Clock::now() + std::chrono::seconds(budget.seconds);
         while (ioctl(fd, ANALOG_DMA_READY)) {
-            if (errno != EAGAIN || Clock::now() > deadline)
+            if (errno != EAGAIN || Clock::now() > ready_deadline)
                 throw std::runtime_error("ESH1 ready timeout");
             usleep(100);
         }
@@ -661,11 +663,7 @@ int main(int argc, char** argv) {
                 progress_deadline = Clock::now() + std::chrono::seconds(5);
             }
             peak = std::max<uint64_t>(peak, s.produced - s.consumed);
-            if (Clock::now() > deadline) {
-                if (live_adc) {
-                    stopping = 1;
-                    break;
-                }
+            if (!live_adc && Clock::now() > stream_deadline) {
                 throw std::runtime_error("capture timeout");
             }
             auto n = read(fd, data.data(), data.size());
@@ -673,8 +671,9 @@ int main(int argc, char** argv) {
                 usleep(20);
                 continue;
             }
-            if (n != 16384 || ++blocks > budget.blocks)
+            if (n != 16384 || (!live_adc && ++blocks > budget.blocks))
                 throw std::runtime_error("short/oversize ESH1 read n=" + std::to_string(n));
+            if (live_adc) ++blocks;
             if (!reader.accept(
                     data.data(), data.size(),
                     [&](const unsigned char* p, size_t cnt) {

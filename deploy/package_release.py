@@ -116,6 +116,7 @@ ETHADC_HPS_PY = (
     "ethadc_control.py",
     "rf_block_encoder.py",
     "rf_ethadc.py",
+    "rf_gap_diagnostics.py",
     "rf_live_tcp.py",
     "rf_short_capture.py",
 )
@@ -189,14 +190,15 @@ def audit_tar_hygiene(tar_path: Path, *, check_nested_runtime: bool = True) -> l
                 finally:
                     tmp_path.unlink(missing_ok=True)
                 continue
-            if suffix in (".py", ".sh", ".service", ".md", ".txt", ".json", ".dts", ".cmd", ".its", ""):
-                if b"\x00" not in raw:
+            if suffix in (".py", ".sh", ".service", ".md", ".txt", ".json", ".dts", ".cmd", ".its", ".sha256", ".uimg", ""):
+                is_elf = raw.startswith(b"\x7fELF")
+                if not is_elf and (b"\x00" not in raw or suffix == ".uimg"):
                     text = raw.decode("utf-8", errors="ignore")
                     m = PII_PATTERN.search(text)
                     if m:
                         violations.append(f"PII/local-path match ({m.group(0)!r}) in {name}")
-                    if suffix == ".sh" and b"\r\n" in raw:
-                        violations.append(f"CRLF line endings in shell script: {name}")
+                    if suffix in (".sh", ".service") and b"\r\n" in raw:
+                        violations.append(f"CRLF line endings in script/unit: {name}")
     return violations
 
 
@@ -259,6 +261,8 @@ def package_release(
         for pname, prbf in extra_personas.items():
             if not re.match(r"^[a-z0-9][a-z0-9_-]{0,31}$", pname):
                 raise ValueError(f"Invalid persona name: {pname!r}")
+            if pname == "ntsc":
+                raise ValueError("Default 'ntsc' persona is supplied via --core-rbf; do not pass --persona ntsc=...")
             if not Path(prbf).is_file():
                 raise FileNotFoundError(f"Missing persona RBF for {pname!r}: {prbf}")
 

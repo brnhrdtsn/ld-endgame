@@ -158,6 +158,7 @@ void verify_channel(const char* label,
               << ",unc=" << st.c2.uncorrectable << ")\n";
 
     assert(st.locked);
+    assert(st.qpsk_quadrant_balanced);
     assert(st.ac3_frames_bad_crc == 0);
     assert(got.size() == truth.size());
     for (size_t i = 0; i < truth.size(); ++i) {
@@ -216,7 +217,18 @@ void test_negative_control() {
     ac3_rf::Ac3RfDemodulator demod;
     demod.process_8m(rf8.data(), rf8.size());
     assert(!demod.stats().locked && demod.stats().ac3_frames_ok == 0);
-    std::cout << "[PASS] Analog FM stereo negative control (0 false AC-3 locks)\n";
+    assert(!demod.stats().qpsk_quadrant_balanced);
+
+    // Unmodulated / silent 2.8125 MHz Right Analog FM carrier (-67.5 kHz from 2.88 MHz = -84.375 deg/sym,
+    // which yields +20.1 dB raw DQPSK SNR on one axis): must report qpsk_quadrant_balanced == false (C-3)
+    for (size_t i = 0; i < rf8.size(); ++i) {
+        double t = double(i) / 8000000.0;
+        rf8[i] = float(3000.0 * std::cos(2.0 * 3.14159265358979323846 * 2812500.0 * t));
+    }
+    ac3_rf::Ac3RfDemodulator demod_fm_r;
+    demod_fm_r.process_8m(rf8.data(), rf8.size());
+    assert(!demod_fm_r.stats().locked && !demod_fm_r.stats().qpsk_quadrant_balanced);
+    std::cout << "[PASS] Analog FM stereo & 2.8125 MHz carrier negative control (0 false AC-3 locks, quadrant-rejected)\n";
 }
 
 struct MockReturnIo {

@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <unistd.h>
 
 int main() {
@@ -99,6 +100,22 @@ int main() {
         assert(json.find("\"cx_enabled\":true") != std::string::npos);
         assert(json.find("\"peak_l_dbfs\":-6.0") != std::string::npos);
         assert(json.find("\"peak_r_dbfs\":-12.0") != std::string::npos);
+
+        // 4. Concurrent multi-threaded observe_pcm() + maybe_publish() stress (C-4 regression)
+        std::thread writer([&]() {
+            for (int i = 0; i < 20000; ++i) {
+                pub.observe_pcm(int16_t((i % 16000) + 100), int16_t(-((i % 12000) + 100)));
+            }
+        });
+        std::thread publisher([&]() {
+            for (int i = 0; i < 80; ++i) {
+                TelemetryPublisher::Snapshot s = snap;
+                s.frames_ok = uint64_t(480 + i);
+                pub.maybe_publish(s, true);
+            }
+        });
+        writer.join();
+        publisher.join();
 
         std::remove(ctrl_path.c_str());
         std::remove(tel_path.c_str());

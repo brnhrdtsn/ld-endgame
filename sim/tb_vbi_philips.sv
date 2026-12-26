@@ -48,13 +48,23 @@ module tb_vbi_philips;
   end
  end
 
+ logic [23:0] sim_cc_word = {6'd0, 1'b1, 17'h1ABCD};
+ wire         cc_pop;
+ int          cc_pop_pulses = 0;
+ always_ff @(posedge clk) begin
+  if (reset) cc_pop_pulses <= 0;
+  else if (cc_pop) cc_pop_pulses <= cc_pop_pulses + 1;
+ end
+
  vbi_philips_csr u_csr (
   .bus_clk, .bus_reset, .core_clk(clk), .core_reset(reset),
   .read(csr_read), .write(csr_write), .writedata(csr_wdata), .byteenable(csr_be),
   .readdata(csr_rdata),
   .f0_l16, .f0_l17, .f0_l18, .f1_l16, .f1_l17, .f1_l18,
   .valid_mask, .field_seq,
-  .deint_status(sim_deint_status), .deint_clear(deint_clear)
+  .deint_status(sim_deint_status), .deint_clear(deint_clear),
+  .cc_word(sim_cc_word), .cc_pop(cc_pop),
+  .b5_slope_req(4'd9)
  );
 
  // Synthesize one 910-sample TBC line carrying a 24-bit Manchester VBI word (or blank/junk).
@@ -205,6 +215,46 @@ module tb_vbi_philips;
   if (rst[23:22] !== 2'b00 || deint_clear_pulses !== 1)
    $fatal(1, "sel=6 after sel=7 clear mismatch: got %06x pulses=%0d", rst, deint_clear_pulses);
   $display("PASS: sel=7 deinterlacer status + 1-cycle fallback counter clear verified");
+
+  // 5) sel=21 (cmd 0x45) b5_slope readback + warm bus_reset toggle stability (Stage C #4 & #6)
+  begin
+   logic [23:0] r21, rcc;
+   int guard = 0;
+   @(posedge bus_clk); csr_write <= 1'b1; csr_wdata <= 32'h56420045;
+   @(posedge bus_clk); csr_write <= 1'b0;
+   @(posedge bus_clk);
+   while (csr_rdata[31:24] != 8'h56 && guard < 100) begin @(posedge bus_clk); guard++; end
+   r21 = csr_rdata[23:0];
+   if (r21 !== 24'h600009)
+    $fatal(1, "sel=21 b5_slope readback mismatch: got %06x expected 600009", r21);
+   // Perform one CC pop (sel=17 + snap=1 -> cmd 0x49) and ensure req_tog_bus == 1 before warm bus_reset
+   if (u_csr.req_tog_bus == 1'b0) begin
+    guard = 0;
+    @(posedge bus_clk); csr_write <= 1'b1; csr_wdata <= 32'h56420049;
+    @(posedge bus_clk); csr_write <= 1'b0;
+    @(posedge bus_clk);
+    while (csr_rdata[31:24] != 8'h56 && guard < 100) begin @(posedge bus_clk); guard++; end
+   end
+   if (u_csr.req_tog_bus !== 1'b1)
+    $fatal(1, "Expected req_tog_bus == 1 before warm bus_reset check");
+   begin
+    int pops_before;
+    pops_before = cc_pop_pulses;
+    // Pulse warm bus_reset while core_reset == 0
+    @(posedge bus_clk); bus_reset <= 1'b1;
+    repeat (4) @(posedge bus_clk);
+    bus_reset <= 1'b0;
+    repeat (20) @(posedge clk);
+    if (cc_pop_pulses !== pops_before || csr_rdata[31:24] !== 8'h56)
+     $fatal(1, "Warm bus_reset caused spurious cc_pop (%0d -> %0d) or busy lockup (%08x)",
+            pops_before, cc_pop_pulses, csr_rdata);
+   end
+   // Subsequent CSR read still works after warm bus_reset
+   csr_read_word(1'b0, 3'd7, rcc);
+   if (rcc[23:20] !== 4'hD)
+    $fatal(1, "Post-warm-reset sel=7 mismatch: %06x", rcc);
+   $display("PASS: sel=21 b5_slope readback (0x600009) + warm bus_reset toggle stability");
+  end
 
   $display("PASS ALL PHILIPS VBI DECODER + CSR CHECKS");
   $finish;

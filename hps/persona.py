@@ -111,7 +111,7 @@ def read_active_persona(active_file: Path = DEFAULT_ACTIVE_FILE,
             return raw
     except OSError:
         pass
-    return read_selected_persona(persona_file)
+    return DEFAULT_PERSONA
 
 
 def write_selected_persona(

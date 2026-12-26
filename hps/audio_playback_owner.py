@@ -103,7 +103,7 @@ def main():
         if args.auto_session:
             args.session = next_session(args.runtime)
         saved = Settings(args.settings)
-        preference = saved.preference
+        preference = "digital" if saved.preference == "auto" else saved.preference
         command = command_for(preference, args.session, args.seconds, args.bind, args.peer, samples=args.samples, trace=args.trace)
         if args.recover_full or args.recover_source:
             if preference != "analog": raise ValueError("Guarded recovery is analog only")

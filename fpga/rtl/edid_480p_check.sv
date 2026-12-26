@@ -52,7 +52,7 @@ module edid_480p_check #(parameter integer AUDIO_RATE_HZ=48000)(
       if(tag==2 && byte_data[6:0]==7'd4) mode_seen<=1;
       if(tag==1) begin
        if(sad_position==0) sad_pcm<=byte_data[6:3]==1 && byte_data[2:0]>=1;
-       if(sad_position==1) sad_rate<=byte_data[AUDIO_RATE_HZ==44100 ? 1 : 2];
+       if(sad_position==1) sad_rate<=(byte_data[1] || byte_data[2]);
        if(sad_position==2 && sad_pcm && sad_rate && byte_data[0]) sad_seen<=1;
        sad_position<=sad_position==2 ? 2'd0 : sad_position+1'b1;
       end

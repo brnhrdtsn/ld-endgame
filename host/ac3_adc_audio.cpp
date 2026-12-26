@@ -8,7 +8,7 @@
 #include "../hps/analog_live_resampler.hpp"
 #include "../hps/audio_live_telemetry.hpp"
 #include "../hps/linux/analog_dma_uapi.h"
-#include "../experiments/adc-live/rf_source_guard.hpp"
+#include "rf_source_guard.hpp"
 #include "adc_track_evidence.hpp"
 #include "analog_audio_first.hpp"
 #include "analog_dma_buffer.hpp"
@@ -102,8 +102,13 @@ public:
     }
 };
 
-// Exact board-clock-matched 48 kHz -> 44.0979 kHz HDMI PCM output.
+// Exact board-clock-matched 48 kHz -> 44.097900390625 kHz HDMI PCM output.
+// Uses the exact FPGA 44.1 kHz audio_pll ratio:
+//   (48,000 / 44,097.900390625) = (160 * 903,168) / (147 * 903,125) = 9,633,792 / 8,850,625
+// so stereo_ring is consumed at true 48,000.000 Hz with zero long-movie lip-sync drift.
 class Ac3LivePcm {
+    static constexpr uint64_t kStepNum = 9633792ULL;
+    static constexpr uint64_t kStepDen = 8850625ULL;
     using Return = audio_return::Writer<AudioReturnDevice>;
     analog_live::Resampler filter_;
     analog_live::ValidHistory validity_;
@@ -112,8 +117,8 @@ class Ac3LivePcm {
     AnalogAudioFirst<Return> output_;
     std::array<audio_tbc::PCM, 128> history_{};
     std::array<audio_return::Sample, 256> packet_{};
-    uint64_t input_ = 0, position_ = 31, frames_ = 0;
-    unsigned remainder_ = 0, count_ = 0;
+    uint64_t input_ = 0, position_ = 31, frames_ = 0, frac_num_ = 0;
+    unsigned count_ = 0;
 
 public:
     int left_peak = 0, right_peak = 0;
@@ -132,23 +137,25 @@ public:
         size_t i = input_++ % 64;
         history_[i] = history_[i + 64] = s;
         validity_.push(s.good);
-        if (input_ <= position_ + 32) return;
-        uint64_t first = position_ - 31;
-        auto pcm = filter_.sample(remainder_, history_.data() + first % 64, validity_.mask());
-        auto out_s = delay_.process({pcm.left, pcm.right, pcm.good});
-        valid += (out_s.good == 3);
-        left_peak = std::max(left_peak, std::abs(int(out_s.left)));
-        right_peak = std::max(right_peak, std::abs(int(out_s.right)));
-        telemetry_.observe_pcm(out_s.left, out_s.right);
-        packet_[count_++] = out_s;
-        ++frames_;
-        if (count_ == packet_.size()) {
-            output_.pcm(frames_ - count_, packet_.data(), count_);
-            count_ = 0;
+        while (input_ > position_ + 32) {
+            uint64_t first = position_ - 31;
+            unsigned phase = unsigned((frac_num_ * 147ULL) / kStepDen);
+            auto pcm = filter_.sample(phase, history_.data() + first % 64, validity_.mask());
+            auto out_s = delay_.process({pcm.left, pcm.right, pcm.good});
+            valid += (out_s.good == 3);
+            left_peak = std::max(left_peak, std::abs(int(out_s.left)));
+            right_peak = std::max(right_peak, std::abs(int(out_s.right)));
+            telemetry_.observe_pcm(out_s.left, out_s.right);
+            packet_[count_++] = out_s;
+            ++frames_;
+            if (count_ == packet_.size()) {
+                output_.pcm(frames_ - count_, packet_.data(), count_);
+                count_ = 0;
+            }
+            frac_num_ += kStepNum;
+            position_ += frac_num_ / kStepDen;
+            frac_num_ %= kStepDen;
         }
-        remainder_ += 160;
-        position_ += remainder_ / 147;
-        remainder_ %= 147;
     }
 
     void finish() { output_.finish(); }
@@ -181,7 +188,7 @@ public:
                 pad_pause_bursts_ = prime_bursts_ - count_;
             } else {
                 pad_pause_bursts_ = 0;
-                while (count_ > high_bursts_) {
+                while (count_ > prime_bursts_) {
                     rd_ = (rd_ + 1) % kCapBursts;
                     --count_;
                 }
@@ -398,12 +405,12 @@ int main(int argc, char** argv) {
         }, 100);
 
         // Exact FPGA audio PLL pacing from 8.0 MSPS ASH1 clock:
-        // - Stereo 44.1 kHz (audio_pll = 11.2890625 MHz):
-        //     8,000,000 * (3 * 903125) / (500 * 903168) * (147 / 160) = 22,578,125 / 512 Hz
+        // - Stereo 44.1 kHz: pop stereo_ring at true 48,000.000 Hz (3 / 500 of 8.0 MSPS);
+        //   Ac3LivePcm resamples 48,000 -> 44,097.900390625 Hz (8,850,625 / 9,633,792).
         // - Bitstream 48 kHz (audio_pll_48k = 50 MHz * 58 / 236 = 12,288,135.593 Hz):
         //     8,000,000 * 725 / 120,832 = 48,000.5296610169 Hz (+11.0 ppm exact)
-        const uint64_t pace_num = bitstream_mode ? 725ULL : (3ULL * 903125ULL);
-        const uint64_t pace_den = bitstream_mode ? 120832ULL : (500ULL * 903168ULL);
+        const uint64_t pace_num = bitstream_mode ? 725ULL : 3ULL;
+        const uint64_t pace_den = bitstream_mode ? 120832ULL : 500ULL;
         uint64_t pace_acc = 0;
         uint64_t rf_sample_index = start.rf_origin;
 
@@ -435,6 +442,7 @@ int main(int argc, char** argv) {
         uint64_t last_ev_ok_frames = 0;
         auto last_ev_ok_time = Clock::now() - std::chrono::seconds(10);
         bool ac3_absent_reported = false;
+        bool ac3_locked_reported = false;
         bool ready_written = stream_mode;
         while (!stopping && !reader.ended) {
             auto block = queue.next();
@@ -454,16 +462,19 @@ int main(int argc, char** argv) {
             }
             const bool fresh_ac3 = st_ev.locked && st_ev.ac3_frames_ok >= 3 &&
                                    (now_ev - last_ev_ok_time) <= std::chrono::milliseconds(1500);
-            // Fast Auto-probe reject (~300 ms = 18 active NTSC fields): if zero AC-3 RF frames
-            // synced and 2.88 MHz DQPSK SNR is below 4.5 dB, signal fast carrier absence so
-            // adc_live_owner hands off to Digital EFM/DTS immediately instead of waiting 3 s.
-            const bool ac3_absent = !fresh_ac3 && evidence.field_count() >= 18 &&
+            // Fast Auto-probe reject (~500 ms = 30 active NTSC fields): require zero synced frames AND
+            // absence of a 4-quadrant balanced 2.88 MHz QPSK carrier (distinguishing real 2.88 MHz QPSK
+            // from the 2.8125 MHz Right Analog FM carrier, which sits pinned in one DQPSK quadrant).
+            const bool qpsk_carrier_likely = st_ev.qpsk_quadrant_balanced && st_ev.dqpsk_snr_db >= 5.5f;
+            const bool ac3_absent = !fresh_ac3 && evidence.field_count() >= 30 &&
                                     st_ev.frames_synced == 0 && st_ev.ac3_frames_ok == 0 &&
-                                    st_ev.dqpsk_snr_db < 4.5f;
+                                    !qpsk_carrier_likely;
             uint32_t ac3_flags = fresh_ac3 ? AdcTrackEvidence::kFlagAc3Locked : 0u;
             if (ac3_absent) ac3_flags |= AdcTrackEvidence::kFlagAc3Absent;
-            const bool force_ev = ac3_absent && !ac3_absent_reported;
-            if (force_ev) ac3_absent_reported = true;
+            const bool force_ev = (ac3_absent && !ac3_absent_reported) ||
+                                  (fresh_ac3 && !ac3_locked_reported);
+            if (ac3_absent && !ac3_absent_reported) ac3_absent_reported = true;
+            if (fresh_ac3 && !ac3_locked_reported) ac3_locked_reported = true;
             evidence.update(st_ev.ac3_frames_ok, ac3_flags, force_ev);
             if (live_ctrl.poll()) {
                 if (bitstream_mode) bs_ring.set_lip_sync_ms(live_ctrl.lip_sync_ms);

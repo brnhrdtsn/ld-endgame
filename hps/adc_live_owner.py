@@ -13,8 +13,10 @@ import time
 from hps.audio_playback_owner import publish
 from hps.audio_web import Settings, audio_resampler, decoder_resampler, ethadc_enabled
 from hps.rf_source_owner import adc_lease, next_session, priority_waiting
+from hps.vbi_decoder import parse_vbi_sysfs
 
 AUDIO_MODE_PATH = Path('/sys/class/misc/endgame-audio-return/device/audio_mode')
+VBI_PATH = Path('/sys/class/misc/endgame-audio-return/device/vbi')
 
 
 def set_hdmi_audio_mode(mode, path=AUDIO_MODE_PATH, timeout=2.0):
@@ -46,9 +48,12 @@ class TrackProbe:
     FLAG_AC3_ABSENT = 4
     FLAG_EFM_ABSENT = 8
 
-    def __init__(self, session=None):
+    def __init__(self, session=None, vbi_path=VBI_PATH):
         self.selected = None
         self.ac3_checked = False
+        self.vbi_path = vbi_path
+        self._last_cav_frame = None
+        self._cav_still_hits = 0
         self.start_session(session)
 
     def start_session(self, session):
@@ -59,6 +64,8 @@ class TrackProbe:
         self.no_fields = 0
         self.no_digital = 0
         self.no_ac3 = 0
+        self._last_cav_frame = None
+        self._cav_still_hits = 0
 
     def reset_disc(self):
         self.selected = None
@@ -66,6 +73,34 @@ class TrackProbe:
         self.no_fields = 0
         self.no_digital = 0
         self.no_ac3 = 0
+        self._last_cav_frame = None
+        self._cav_still_hits = 0
+
+    def _vbi_inhibits_fast_reject(self):
+        """Inhibit fast audio absence decisions during disc Lead-In, Lead-Out, Picture Stop, or CAV Still."""
+        if self.vbi_path is None:
+            return False
+        try:
+            vbi = parse_vbi_sysfs(self.vbi_path.read_text())
+        except OSError:
+            return False
+        if not vbi or not vbi.get('present'):
+            return False
+        if vbi.get('lead_in') or vbi.get('lead_out') or vbi.get('pic_stop'):
+            return True
+        cav = vbi.get('cav_frame')
+        if cav is not None:
+            if self._last_cav_frame == cav:
+                self._cav_still_hits += 1
+            else:
+                self._last_cav_frame = cav
+                self._cav_still_hits = 0
+            if self._cav_still_hits >= 1:
+                return True
+        else:
+            self._last_cav_frame = None
+            self._cav_still_hits = 0
+        return False
 
     def switch(self, path, source, preference='digital'):
         try:
@@ -91,6 +126,8 @@ class TrackProbe:
         ac3_locked = bool(flags & self.FLAG_AC3_LOCKED)
         ac3_absent = bool(flags & self.FLAG_AC3_ABSENT)
         efm_absent = bool(flags & self.FLAG_EFM_ABSENT)
+        field_count = fields - old_fields
+        vbi_inhibit = self._vbi_inhibits_fast_reject() if (ac3_absent or efm_absent) else False
 
         # Immediate DTS-LD handoff inside digital EFM (protects against 14-bit hiss!)
         if source == 'digital' and dts_detected and preference in ('digital', 'auto'):
@@ -99,27 +136,29 @@ class TrackProbe:
         if source == 'ac3' and ac3_locked and preference == 'auto':
             self.selected = 'ac3'
             self.no_ac3 = 0
-        # Fast-reject AC-3 (~300 ms) when 2.88 MHz QPSK carrier is clearly absent over active video.
-        if preference == 'auto' and self.selected is None and source == 'ac3' and ac3_absent and not ac3_locked and fields >= 18:
+        # Fast-reject AC-3 when 2.88 MHz QPSK carrier is clearly absent over active programme video.
+        if (preference == 'auto' and self.selected is None and source == 'ac3' and
+                ac3_absent and not ac3_locked and not vbi_inhibit and field_count > 0 and fields >= 18):
             self.ac3_checked = True
             return True
         digital_present = source == 'digital' and sections > old_sections and not dts_detected
         if digital_present:
             self.selected = 'digital'
-        # Fast-reject Digital EFM (~500 ms) on analog-only discs once active video confirms zero EFM blocks.
-        if self.selected is None and source == 'digital' and efm_absent and not digital_present and not dts_detected and fields >= 30:
+        # Fast-reject Digital EFM on analog-only discs once active programme video confirms no EFM carrier.
+        if (self.selected is None and source == 'digital' and efm_absent and
+                not digital_present and not dts_detected and not vbi_inhibit and field_count > 0 and fields >= 30):
             self.selected = 'analog'
             return True
-        if seq != old_seq + 1:
+        if seq > old_seq + 2:
             self.no_fields = self.no_digital = self.no_ac3 = 0
             return False
-        field_count = fields - old_fields
         dts_present = source == 'dts' and sections > old_sections
         active_audio = digital_present or dts_present or (source == 'ac3' and ac3_locked)
         self.no_fields = self.no_fields + 1 if field_count == 0 and not active_audio else 0
         if self.no_fields >= 3:
+            was_auto_ac3 = (preference == 'auto' and source == 'ac3' and old_fields > 0)
             self.reset_disc()
-            return source != ('ac3' if preference == 'auto' else preference)
+            return was_auto_ac3 or (source != ('ac3' if preference == 'auto' else preference))
         # Auto mode: probe AC-3 for 3 s of active video before moving to Digital/DTS/Analog.
         if preference == 'auto' and self.selected is None and source == 'ac3' and field_count >= 20:
             self.no_ac3 += 1
@@ -218,6 +257,9 @@ def main():
                     audio_tel = args.directory/'audio.telemetry'
                     ready.unlink(missing_ok=True)
                     audio_tel.unlink(missing_ok=True)
+                    latest = Settings(settings)
+                    analog_channel = latest.analog_channel
+                    lip_sync_ms = latest.lip_sync_ms
                     tmp_ctrl = args.directory/f'audio.ctrl.{os.getpid()}.tmp'
                     tmp_ctrl.write_text(f'analog_channel={analog_channel}\nlip_sync_ms={lip_sync_ms}\n')
                     os.replace(tmp_ctrl, audio_ctrl)
@@ -269,6 +311,12 @@ def main():
                                 break
                             if audio_resampler(current, source, ethadc_enabled()) != mode:
                                 break
+                            if current.analog_channel != analog_channel or current.lip_sync_ms != lip_sync_ms:
+                                analog_channel = current.analog_channel
+                                lip_sync_ms = current.lip_sync_ms
+                                tmp_ctrl = args.directory/f'audio.ctrl.{os.getpid()}.tmp'
+                                tmp_ctrl.write_text(f'analog_channel={analog_channel}\nlip_sync_ms={lip_sync_ms}\n')
+                                os.replace(tmp_ctrl, audio_ctrl)
                             if not ready.exists() and time.monotonic()>deadline:
                                 raise TimeoutError('ADC consumer startup')
                             if preference in ('digital', 'auto') and ready.exists() and probe.switch(evidence, source, preference):
@@ -282,7 +330,7 @@ def main():
                             else:
                                 message = f'Listening to live ADC with the {source} audio decoder.'
                             publish(args.runtime, source=source, rf_source='adc', preference=preference, session=session,
-                                    analog_resampler=mode if source in ('analog', 'ac3') else None,
+                                    analog_resampler=mode if (source == 'analog' or (source == 'ac3' and ac3_output == 'stereo')) else None,
                                     resampler=mode if source == 'digital' else None,
                                     automatic_fallback=preference in ('digital', 'auto'), fallback=fallback,
                                     phase='running' if ready.exists() else 'starting',
