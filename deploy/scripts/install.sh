@@ -115,32 +115,33 @@ done
 echo "=== 4. Installing FPGA fabric and Linux FPGA Manager loader ==="
 FW_DIR="/lib/firmware/endgame-linux-trial-v1"
 mkdir -p "$FW_DIR"
-if [ -d firmware/personas ]; then
-    mkdir -p "$FW_DIR/personas"
-    for old_rbf in "$FW_DIR"/personas/*.core.rbf; do
+rm -rf "$FW_DIR/personas" /var/lib/ld-endgame/persona /run/endgame-persona
+if [ -d firmware/cores ]; then
+    mkdir -p "$FW_DIR/cores"
+    for old_rbf in "$FW_DIR"/cores/*.core.rbf; do
         [ -f "$old_rbf" ] || continue
         base=$(basename "$old_rbf")
-        if [ ! -f "firmware/personas/$base" ]; then
+        if [ ! -f "firmware/cores/$base" ]; then
             rm -f "$old_rbf"
         fi
     done
-    for rbf in firmware/personas/*.core.rbf; do
+    for rbf in firmware/cores/*.core.rbf; do
         [ -f "$rbf" ] || continue
         base=$(basename "$rbf")
-        install -m 644 "$rbf" "$FW_DIR/personas/${base}.new"
-        mv -f "$FW_DIR/personas/${base}.new" "$FW_DIR/personas/${base}"
+        install -m 644 "$rbf" "$FW_DIR/cores/${base}.new"
+        mv -f "$FW_DIR/cores/${base}.new" "$FW_DIR/cores/${base}"
     done
     rm -f "$FW_DIR/playback.core.rbf"
-    if [ -f "$FW_DIR/personas/ntsc.core.rbf" ]; then
-        ln -sfn "personas/ntsc.core.rbf" "$FW_DIR/playback.core.rbf.new"
+    if [ -f "$FW_DIR/cores/ntsc.core.rbf" ]; then
+        ln -sfn "cores/ntsc.core.rbf" "$FW_DIR/playback.core.rbf.new"
         mv -f "$FW_DIR/playback.core.rbf.new" "$FW_DIR/playback.core.rbf"
     else
         install -m 644 firmware/playback.core.rbf "$FW_DIR/playback.core.rbf.new"
         mv -f "$FW_DIR/playback.core.rbf.new" "$FW_DIR/playback.core.rbf"
     fi
-    (cd "$FW_DIR" && sha256sum personas/*.core.rbf > SHA256SUMS)
+    (cd "$FW_DIR" && sha256sum cores/*.core.rbf > SHA256SUMS)
 else
-    rm -rf "$FW_DIR/personas"
+    rm -rf "$FW_DIR/cores"
     rm -f "$FW_DIR/playback.core.rbf"
     install -m 644 firmware/playback.core.rbf "$FW_DIR/playback.core.rbf.new"
     mv -f "$FW_DIR/playback.core.rbf.new" "$FW_DIR/playback.core.rbf"

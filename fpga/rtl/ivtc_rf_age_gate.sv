@@ -1,16 +1,20 @@
 // All ports run on the video core clock. The raster request has already
 // crossed the existing pixel-to-core event FIFO at line 720.
-module ivtc_rf_age_gate (
+module ivtc_rf_age_gate #(
+    parameter bit PAL_MODE = 1'b0
+)(
     input wire clk, reset, restart, rf_taken,
     input wire [31:0] rf_index,
     input wire request, launch, take_pending, pending_film, pending_long,
     input wire [31:0] pending_tag, front_tag,
     output logic eligible
 );
-    localparam integer BLANK_SAMPLES = 26697; // 30 of 750 lines at 59.93268 Hz
-    localparam integer ENTRY_AGE = 5306292 - BLANK_SAMPLES;
-    localparam integer SHORT_AGE = 5280000 - BLANK_SAMPLES;
-    localparam integer LONG_AGE  = 5332667 - BLANK_SAMPLES;
+    localparam integer BLANK_SAMPLES     = 26697; // 30 of 750 lines at 59.93268 Hz
+    localparam integer ENTRY_AGE         = 5306292 - BLANK_SAMPLES;
+    localparam integer SHORT_AGE         = 5280000 - BLANK_SAMPLES;
+    localparam integer LONG_AGE          = 5332667 - BLANK_SAMPLES;
+    localparam integer PAL_BLANK_SAMPLES = 32000; // 30 of 750 lines at 50.00000 Hz
+    localparam integer PAL_ENTRY_AGE     = 9000000 - PAL_BLANK_SAMPLES; // 11.21 PAL fields (10-field comb + 6-field BWDIF)
 
     logic [31:0] now_rf;
     logic half_tick, holding_film, long_hold;
@@ -37,12 +41,21 @@ module ivtc_rf_age_gate (
     wire signed [31:0] age = $signed(now_rf - pending_tag);
     wire [31:0] field_spacing = pending_tag - front_tag;
     always_comb begin
-        if (!holding_film)
-            eligible = age >= ENTRY_AGE;
-        else if (!pending_film)
-            eligible = held >= 2 || field_spacing <= 32'd1001000;
-        else
-            eligible = held == 3 || (held == 2 && age >= (long_hold ? LONG_AGE : SHORT_AGE));
+        if (PAL_MODE) begin
+            if (!holding_film)
+                eligible = age >= PAL_ENTRY_AGE;
+            else if (!pending_film)
+                eligible = held >= 1 || field_spacing <= 32'd1200000;
+            else
+                eligible = held >= 1 && age >= PAL_ENTRY_AGE;
+        end else begin
+            if (!holding_film)
+                eligible = age >= ENTRY_AGE;
+            else if (!pending_film)
+                eligible = held >= 2 || field_spacing <= 32'd1001000;
+            else
+                eligible = held == 3 || (held == 2 && age >= (long_hold ? LONG_AGE : SHORT_AGE));
+        end
     end
     always_ff @(posedge clk) begin
         if (reset || restart) begin

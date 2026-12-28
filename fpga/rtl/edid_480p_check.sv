@@ -1,7 +1,7 @@
 // Bounded EDID profile: base block + exactly one CTA v3+ extension.
-// Require digital input, valid checksums/header, HDMI VSDB and VIC4 SVD.
+// Require digital input, valid checksums/header, HDMI VSDB and VIC4 SVD (or VIC 2/3/6/7 / base HDMI in DIRECT_480).
 // DTD-only and multi-extension displays are reported unsupported, not guessed.
-module edid_480p_check #(parameter integer AUDIO_RATE_HZ=48000)(
+module edid_480p_check #(parameter integer AUDIO_RATE_HZ=48000, parameter bit DIRECT_480=1'b0, parameter bit PAL_MODE=1'b0)(
  input logic clk,reset,start,byte_valid,input logic [7:0] byte_data,
  output logic busy,done,valid_edid,supported,audio_supported
 );
@@ -15,6 +15,7 @@ module edid_480p_check #(parameter integer AUDIO_RATE_HZ=48000)(
  logic basic_audio,sad_seen,sad_pcm,sad_rate,audio_invalid;
  logic [1:0] sad_position;
  wire [7:0] checksum=sum+byte_data;
+ wire mode_ok = (DIRECT_480 || PAL_MODE) ? (mode_seen || hdmi_seen) : mode_seen;
  always_ff @(posedge clk or posedge reset) begin
   if(reset) begin
    busy<=0;done<=0;valid_edid<=0;supported<=0;index<=0;sum<=0;cta_end<=0;
@@ -49,7 +50,9 @@ module edid_480p_check #(parameter integer AUDIO_RATE_HZ=48000)(
       if({1'b0,index}+9'd1+{4'b0,byte_data[4:0]}>(9'd128+{1'b0,cta_end})) invalid<=1;
      end else begin
       remain<=remain-1'b1;position<=position+1'b1;
-      if(tag==2 && byte_data[6:0]==7'd4) mode_seen<=1;
+      if(tag==2 && (DIRECT_480 ? (PAL_MODE ? (byte_data[6:0]==7'd17 || byte_data[6:0]==7'd18 || byte_data[6:0]==7'd21 || byte_data[6:0]==7'd22)
+                                           : (byte_data[6:0]==7'd2  || byte_data[6:0]==7'd3  || byte_data[6:0]==7'd6  || byte_data[6:0]==7'd7))
+                               : (PAL_MODE ? (byte_data[6:0]==7'd19) : (byte_data[6:0]==7'd4)))) mode_seen<=1;
       if(tag==1) begin
        if(sad_position==0) sad_pcm<=byte_data[6:3]==1 && byte_data[2:0]>=1;
        if(sad_position==1) sad_rate<=(byte_data[1] || byte_data[2]);
@@ -65,9 +68,9 @@ module edid_480p_check #(parameter integer AUDIO_RATE_HZ=48000)(
     end
     if(index==255) begin
      busy<=0;done<=1;valid_edid<=!invalid && base_ok && checksum==0 && remain==0;
-     supported<=!invalid && base_ok && checksum==0 && remain==0 && mode_seen && hdmi_seen;
+     supported<=!invalid && base_ok && checksum==0 && remain==0 && mode_ok && hdmi_seen;
      audio_supported<=!invalid && !audio_invalid && base_ok && checksum==0 && remain==0 &&
-                       mode_seen && hdmi_seen && (basic_audio || sad_seen);
+                       mode_ok && hdmi_seen && (basic_audio || sad_seen);
     end
    end
   end

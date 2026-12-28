@@ -632,6 +632,12 @@ set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_board_worker.sv"
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_scene_blend.sv"
 
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_ingest_scene_gate.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/pal_fft16_r4.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/pal_t3d_xfft.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/pal_t3d_fft_core.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/pal_t3d_worker.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/pal_n2_comb_worker.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/pal_uv_p4_notch.sv"
 
 set_global_assignment -name MISC_FILE "data/comb3d_recip.hex"
 
@@ -750,6 +756,8 @@ set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_rf_eq7.sv"
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_rf_burst_telemetry.sv"
 set_global_assignment -name MISC_FILE "data/burst_dft67.hex"
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ycbcr10_to_rgb8_dither.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/direct480_raster.sv"
+set_global_assignment -name MISC_FILE "data/scale_h_480.hex"
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_rf_audio_sic.sv"
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/yc_auto_align.sv"
 

@@ -20,11 +20,11 @@ class WebTests(unittest.TestCase):
             ("127.0.0.1", 0),
             self.settings,
             sysfs_dir=self.sysfs_dir,
-            persona_firmware_dir=Path(self.tmp.name) / "fw",
-            persona_file=Path(self.tmp.name) / "state" / "persona",
-            persona_active_file=Path(self.tmp.name) / "run" / "persona",
+            core_firmware_dir=Path(self.tmp.name) / "fw",
+            core_file=Path(self.tmp.name) / "state" / "fpga-core",
+            core_active_file=Path(self.tmp.name) / "run" / "fpga-core",
         )
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         self.thread.start()
 
     def tearDown(self):
@@ -34,7 +34,7 @@ class WebTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def request(self, method, path, body=None, headers=None):
-        with closing(http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)) as c:
+        with closing(http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=15)) as c:
             c.request(method, path, body=body, headers=headers or {})
             response = c.getresponse()
             return response.status, response.read()
@@ -1424,8 +1424,8 @@ class WebTests(unittest.TestCase):
         self.assertEqual(st["video_edge_mask"], {"requested": 1, "applied": 1})
         self.assertIsNotNone(st["video_health"])
         self.assertIsNotNone(st["disc_health"])
-        self.assertIn("persona", st)
-        self.assertEqual(st["persona"]["active"], "ntsc")
+        self.assertIn("fpga_core", st)
+        self.assertEqual(st["fpga_core"]["active"], "ntsc")
 
         # Fallback: removing video_snapshot cleanly reverts to individual sysfs files
         snap.unlink()
@@ -1563,5 +1563,300 @@ class WebTests(unittest.TestCase):
         self.assertEqual(audio_resampler(self.settings, "ac3", False), "cubic")
         self.settings.save(ac3_output="stereo")
         self.assertEqual(audio_resampler(self.settings, "ac3", False), "best")
+
+    def test_fpga_core_switcher_reboot_and_direct480_controls(self):
+        from hps import fpga_core
+        from hps.osd_renderer import format_osd_rows
+
+        tmp = Path(self.tmp.name)
+        fw = tmp / "fw_cores"
+        cdir = fw / "cores"
+        cdir.mkdir(parents=True)
+        ntsc_rbf = cdir / "ntsc.core.rbf"
+        d480_rbf = cdir / "direct480.core.rbf"
+        ntsc_rbf.write_bytes(b"NTSC-720P-FABRIC")
+        d480_rbf.write_bytes(b"DIRECT-480-FABRIC")
+        (fw / "SHA256SUMS").write_text(
+            f"{fpga_core.sha256_file(ntsc_rbf)}  cores/ntsc.core.rbf\n"
+            f"{fpga_core.sha256_file(d480_rbf)}  cores/direct480.core.rbf\n",
+            encoding="utf-8",
+        )
+        cfile = tmp / "core_sel"
+        afile = tmp / "core_act"
+        afile.write_text("ntsc\n", encoding="utf-8")
+
+        reboots = []
+        self.server.core_firmware_dir = fw
+        self.server.core_file = cfile
+        self.server.core_active_file = afile
+        self.server.reboot_fn = lambda: reboots.append("reboot")
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": self.server.token}
+
+        # 1. /api/status exposes both installed FPGA cores with labels
+        st = json.loads(self.request("GET", "/api/status")[1])
+        self.assertEqual(st["fpga_core"]["installed"], ["ntsc", "direct480"])
+        self.assertEqual(st["fpga_core"]["active"], "ntsc")
+        self.assertFalse(st["fpga_core"]["pending_reboot"])
+
+        # 2. /api/direct480 is rejected (409) while ntsc 720p core is active
+        code, _ = self.request("POST", "/api/direct480", '{"scan":1}', headers)
+        self.assertEqual(code, 409)
+
+        # 3. /api/fpga-core requires CSRF token, rejects tampered/unknown cores, and arms direct480
+        self.assertEqual(self.request("POST", "/api/fpga-core", '{"core":"direct480"}', {"Content-Type": "application/json"})[0], 403)
+        self.assertEqual(self.request("POST", "/api/fpga-core", '{"core":"../evil"}', headers)[0], 400)
+        self.assertEqual(self.request("POST", "/api/fpga-core", '{"core":"pal"}', headers)[0], 400)
+        code, body = self.request("POST", "/api/fpga-core", '{"core":"direct480"}', headers)
+        self.assertEqual(code, 200)
+        cst = json.loads(body)
+        self.assertEqual(cst["selected"], "direct480")
+        self.assertEqual(cst["selected_label"], "NTSC Direct 480p / 480i SD")
+        self.assertTrue(cst["pending_reboot"])
+
+        # Corrupted direct480.core.rbf is rejected fail-closed on SHA-256 check
+        d480_rbf.write_bytes(b"CORRUPTED-BITS")
+        self.assertEqual(self.request("POST", "/api/fpga-core", '{"core":"direct480"}', headers)[0], 400)
+        d480_rbf.write_bytes(b"DIRECT-480-FABRIC")
+
+        # 4. /api/reboot blocks (409) during active RF capture, succeeds (200) when idle
+        class BusyCap:
+            def status(self):
+                return {"phase": "capturing", "supported": True}
+        prev_cap = self.server.capture
+        self.server.capture = BusyCap()
+        self.assertEqual(self.request("POST", "/api/reboot", "{}", headers)[0], 409)
+        self.assertEqual(reboots, [])
+        self.server.capture = prev_cap
+        code, rbody = self.request("POST", "/api/reboot", "{}", headers)
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(rbody)["rebooting"])
+        self.assertEqual(reboots, ["reboot"])
+
+        # 5. Simulate cold boot into direct480: independent settings, 480i OSD/deint annotation & WSS Auto-Squeeze
+        self.settings.save(zoom_mode=1, zoom_vstart=74)  # user's 720p Letterbox Zoom +14 pan
+        afile.write_text("direct480\n", encoding="utf-8")
+        zoom_p = self.sysfs_dir / "video_zoom"
+        wss_p = self.sysfs_dir / "video_wss"
+        deint_p = self.sysfs_dir / "video_deint"
+        zoom_p.write_text("0 60 0 60\n")
+        deint_p.write_text("1 0 0 0 0\n")
+        orig_w = Path.write_text
+        def fake_zw(p, txt, *a, **kw):
+            if p == zoom_p:
+                m, vs = txt.strip().split()
+                return orig_w(p, f"{m} {vs} {m} {vs}\n", *a, **kw)
+            return orig_w(p, txt, *a, **kw)
+        with patch.object(Path, "write_text", fake_zw):
+            self.server.restore_video_zoom()
+            self.assertEqual(zoom_p.read_text().strip(), "0 0 0 0")  # default 4:3, 480p, Rec.601
+            # Switch to 480i (scan=1) + 1:1 Raw 4fsc (hmode=1) -> vstart = 3, 4:3 aspect = 0
+            code, dbody = self.request("POST", "/api/direct480", '{"scan":1,"hmode":1,"aspect":0}', headers)
+            self.assertEqual(code, 200)
+            dout = json.loads(dbody)
+            self.assertEqual((dout["mode_applied"], dout["vstart_applied"]), (0, 3))
+            # User's 720p zoom_mode=1, zoom_vstart=74 MUST remain completely untouched!
+            self.assertEqual((self.settings.zoom_mode, self.settings.zoom_vstart), (1, 74))
+            self.assertEqual((self.settings.direct480_scan, self.settings.direct480_hmode, self.settings.direct480_aspect), (1, 1, 0))
+            # /api/status & push_osd_cells (even with batched video_snapshot!) annotate active 480i mode as '480i' / '480i RAW'
+            snap_p = self.sysfs_dir / "video_snapshot"
+            osd_cells_p = self.sysfs_dir / "video_osd_cells"
+            osd_cells_p.write_text("")
+            snap_p.write_text("video_zoom=0 3 0 3\nvideo_deint=1 0 0 0 1\n")
+            st480 = json.loads(self.request("GET", "/api/status")[1])
+            self.assertEqual(st480["video_deint"]["mode"], "480i")
+            self.server.push_osd_cells(force=True, web_address="192.168.1.150:8080", idle_only=False)
+            osd_rows = format_osd_rows(None, st480["video_deint"], None, None, None)
+            r1_txt = "".join(ch for _, ch in osd_rows[1])
+            self.assertIn("480i RAW", r1_txt)
+            # Verify push_osd_cells wrote '480i RAW' on Row 1 of video_osd_cells even when batched video_snapshot is used
+            written_r1 = osd_cells_p.read_text().splitlines()[1][1::2]
+            self.assertIn("480i RAW", written_r1)
+            snap_p.unlink()
+            # Line 20 WSS Auto-Squeeze engages mode=2 (VIC 7) while keeping vstart=3, then restores aspect=0
+            wss_p.write_text("1 1 0001\n")
+            for _ in range(3):
+                self.server.poll_video_wss()
+            self.assertTrue(self.server._wss_auto_engaged)
+            self.assertEqual(zoom_p.read_text().strip(), "2 3 2 3")
+            wss_p.write_text("0 2 0000\n")
+            for _ in range(3):
+                self.server.poll_video_wss()
+            self.assertFalse(self.server._wss_auto_engaged)
+            self.assertEqual(zoom_p.read_text().strip(), "0 3 0 3")
+
+    def test_pal_core_controls_wss_auto_squeeze_and_track_probe(self):
+        from hps import fpga_core
+        from hps.adc_live_owner import TrackProbe
+
+        tmp = Path(self.tmp.name)
+        fw = tmp / "fw_pal"
+        cdir = fw / "cores"
+        cdir.mkdir(parents=True)
+        ntsc_rbf = cdir / "ntsc.core.rbf"
+        pal_rbf = cdir / "pal.core.rbf"
+        ntsc_rbf.write_bytes(b"NTSC-720P-FABRIC")
+        pal_rbf.write_bytes(b"PAL-720P50-FABRIC")
+        (fw / "SHA256SUMS").write_text(
+            f"{fpga_core.sha256_file(ntsc_rbf)}  cores/ntsc.core.rbf\n"
+            f"{fpga_core.sha256_file(pal_rbf)}  cores/pal.core.rbf\n",
+            encoding="utf-8",
+        )
+        cfile = tmp / "pal_core_sel"
+        afile = tmp / "pal_core_act"
+        afile.write_text("pal\n", encoding="utf-8")
+
+        self.server.core_firmware_dir = fw
+        self.server.core_file = cfile
+        self.server.core_active_file = afile
+
+        # 1. TrackProbe(pal=True) skips NTSC-only AC-3 RF probe in Auto mode and stays on digital across idle reset
+        ev = tmp / "pal.track"
+        p = TrackProbe(20, pal=True)
+        self.assertTrue(p.ac3_checked)
+        self.assertIsNone(p.selected)
+        # Idle disc while already on digital does not bounce back to ac3
+        for seq in range(1, 4):
+            ev.write_text(f"20 {seq} 0 0 0\n")
+            self.assertFalse(p.switch(ev, "digital", "auto"))
+        self.assertTrue(p.ac3_checked)
+        # DTS handoff inside EFM still triggers immediately, and idle reset returns to digital (ac3_checked stays True)
+        p.start_session(21)
+        ev.write_text(f"21 1 50 10 {TrackProbe.FLAG_DTS_DETECTED}\n")
+        self.assertTrue(p.switch(ev, "digital", "auto"))
+        self.assertEqual(p.selected, "dts")
+        p.start_session(22)
+        for seq in range(1, 4):
+            ev.write_text(f"22 {seq} 0 0 0\n")
+            switched = p.switch(ev, "dts", "auto")
+            self.assertEqual(switched, seq == 3)
+        self.assertIsNone(p.selected)
+        self.assertTrue(p.ac3_checked)
+
+        # 2. PAL /api/status, /api/video-zoom bounds (0..72), and independent NTSC vs PAL vstart persistence
+        self.settings.save(zoom_mode=0, zoom_vstart=88, zoom_vstart_pal=36, ire0=0, ire0_auto=True)
+        zoom_p = self.sysfs_dir / "video_zoom"
+        wss_p = self.sysfs_dir / "video_wss"
+        deint_p = self.sysfs_dir / "video_deint"
+        dnr_p = self.sysfs_dir / "video_dnr"
+        health_p = self.sysfs_dir / "video_health"
+        zoom_p.write_text("0 36 0 36\n")
+        wss_p.write_text("1 1 0008\n")
+        deint_p.write_text("1 1 1 1 0\n")
+        dnr_p.write_text("1 2 1 2 2 2 1 1 0 0\n")
+        health_p.write_text("1 1 24 0 1 2 115\n")  # 0 IRE black floor
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": self.server.token}
+
+        st = json.loads(self.request("GET", "/api/status")[1])
+        self.assertEqual(st["fpga_core"]["active"], "pal")
+        self.assertTrue(st["fpga_core"]["is_pal"])
+        self.assertEqual(st["fpga_core"]["active_label"], "PAL 720p50 HD")
+        self.assertEqual(st["video_zoom"]["vstart_min"], 0)
+        self.assertEqual(st["video_zoom"]["vstart_max"], 72)
+        self.assertEqual(st["video_zoom"]["vstart_default"], 36)
+        self.assertEqual(st["video_zoom"]["vstart_step_lines"], 2)
+        self.assertEqual(st["video_wss"]["standard"], "pal_line23")
+        self.assertEqual(st["video_wss"]["aspect"], "4:3")
+
+        orig_w = Path.write_text
+        def fake_hw_write(p_path, txt, *a, **kw):
+            if p_path == zoom_p:
+                m, vs = txt.strip().split()
+                return orig_w(p_path, f"{m} {vs} {m} {vs}\n", *a, **kw)
+            if p_path == dnr_p:
+                parts = txt.strip().split()
+                return orig_w(p_path, f"{parts[0]} {parts[1]} {parts[0]} {parts[1]} {parts[2]} {parts[2]} {parts[3]} {parts[3]} {parts[4]} {parts[4]}\n", *a, **kw)
+            return orig_w(p_path, txt, *a, **kw)
+
+        with patch.object(Path, "write_text", fake_hw_write):
+            # Reject vstart > 72 on PAL
+            self.assertEqual(self.request("POST", "/api/video-zoom", '{"vstart":73}', headers)[0], 400)
+            # Accept vstart=72 on PAL and keep NTSC zoom_vstart=88 untouched
+            code, zbody = self.request("POST", "/api/video-zoom", '{"mode":1,"vstart":72}', headers)
+            self.assertEqual(code, 200)
+            zout = json.loads(zbody)
+            self.assertEqual((zout["mode_applied"], zout["vstart_applied"], zout["vstart_max"]), (1, 72, 72))
+            self.assertEqual(self.settings.zoom_vstart_pal, 72)
+            self.assertEqual(self.settings.zoom_vstart, 88)
+            self.assertEqual(Settings(self.path).zoom_vstart_pal, 72)
+
+            # Switch to NTSC and confirm restore_video_zoom restores NTSC zoom_vstart=88
+            afile.write_text("ntsc\n", encoding="utf-8")
+            self.server.restore_video_zoom()
+            self.assertEqual(zoom_p.read_text().strip(), "1 88 1 88")
+
+            # Switch back to PAL and confirm restore_video_zoom restores PAL zoom_vstart_pal=72
+            afile.write_text("pal\n", encoding="utf-8")
+            self.server.restore_video_zoom()
+            self.assertEqual(zoom_p.read_text().strip(), "1 72 1 72")
+
+            # 3. PAL Line 23 WSS Auto-Squeeze: 16:9 Letterbox (0x110B) must NOT trigger; 16:9 Anamorphic (0x0007) MUST trigger!
+            self.request("POST", "/api/video-zoom", '{"mode":0,"vstart":36}', headers)
+            wss_p.write_text("1 2 110b\n")
+            for _ in range(4):
+                self.server.poll_video_wss()
+            self.assertFalse(self.server._wss_auto_engaged)
+            self.assertEqual(zoom_p.read_text().strip(), "0 36 0 36")
+
+            wss_p.write_text("1 3 0007\n")
+            for _ in range(3):
+                self.server.poll_video_wss()
+            self.assertTrue(self.server._wss_auto_engaged)
+            self.assertEqual(zoom_p.read_text().strip(), "2 36 2 36")
+
+            wss_p.write_text("0 4 0000\n")
+            for _ in range(3):
+                self.server.poll_video_wss()
+            self.assertFalse(self.server._wss_auto_engaged)
+            self.assertEqual(zoom_p.read_text().strip(), "0 36 0 36")
+
+            # 4. PAL Auto-IRE0 guard: 0 IRE black floor on PAL must NOT toggle NTSC ire0 bit
+            for _ in range(6):
+                self.server.poll_video_health(log_sample=False)
+            self.assertEqual(self.server.video_dnr()["ire0_requested"], 0)
+            self.assertEqual(self.settings.ire0, 0)
+
+        # 5. PAL RF-SIC hardware bypass: kernel driver rejects rfsic=1 with -EIO on PAL core
+        #    because rfsic_status[20] is hardwired 0. Presets, /api/video-phase2, and restore must
+        #    always write hw_rfsic=0 on PAL while preserving the saved NTSC rfsic setting.
+        p2_p = self.sysfs_dir / "video_phase2"
+        dnr_p = self.sysfs_dir / "video_dnr"
+        cti_p = self.sysfs_dir / "video_cti"
+        fmwb_p = self.sysfs_dir / "video_fm_wb"
+        p2_p.write_text("0 0 0 0 0 4 0 0 32 0 0 0 0 0\n")
+        dnr_p.write_text("0 0 0 0 0 0 0 0 0 1\n")
+        cti_p.write_text("0 0\n")
+        fmwb_p.write_text("0 0\n")
+        orig_w2 = Path.write_text
+        def pal_hw_write(p, txt, *a, **kw):
+            if p == p2_p:
+                parts = [int(x) for x in txt.strip().split()]
+                if parts[0] != 0:
+                    raise OSError("PAL hardware RF-SIC readback mismatch (-EIO)")
+                return orig_w2(p, f"{parts[0]} {parts[1]} {parts[2]} {parts[3]} {parts[4]} {parts[5]} 0 0 32 0 0 0 0 0\n", *a, **kw)
+            if p == dnr_p:
+                y, c, dh, mtf, ire0 = [int(x) for x in txt.strip().split()]
+                return orig_w2(p, f"{y} {c} {y} {c} {dh} {dh} {mtf} {mtf} {ire0} 1\n", *a, **kw)
+            if p == cti_p:
+                v = int(txt.strip())
+                return orig_w2(p, f"{v} {v}\n", *a, **kw)
+            if p == fmwb_p:
+                v = int(txt.strip())
+                return orig_w2(p, f"{v} {v}\n", *a, **kw)
+            return orig_w2(p, txt, *a, **kw)
+        with patch.object(Path, "write_text", pal_hw_write):
+            code, pbody = self.request("POST", "/api/video-preset", '{"preset":"default"}', headers)
+            self.assertEqual(code, 200, pbody)
+            pout = json.loads(pbody)
+            self.assertEqual(pout["video_phase2"]["rfsic"], 0)
+            self.assertEqual(pout["video_phase2"]["b5_wiener"], 1)
+            self.assertEqual(self.settings.rfsic, 1)  # saved NTSC preference preserved!
+            code, p2body = self.request("POST", "/api/video-phase2", '{"rfsic":1,"yc_align":1,"asym_iq":1,"cfl":1,"b5_wiener":1}', headers)
+            self.assertEqual(code, 200, p2body)
+            self.assertEqual(json.loads(p2body)["rfsic"], 0)
+            self.server.restore_video_phase2()
+
+        js = self.request("GET", "/app.js")[1]
+        for marker in (b"isPalCore", b"applyCoreLabels", b"Line 23 WSS", b"5.0 MHz", b"RF-SIC N/A (PAL)"):
+            self.assertIn(marker, js)
 
 if __name__ == "__main__": unittest.main()

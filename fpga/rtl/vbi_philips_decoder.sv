@@ -2,7 +2,9 @@
 // NTSC lines 16, 17, 18 (0-based TBC slots 15, 16, 17) on both fields.
 // Taps comb3d_board_frontend TBC output (Q12 IRE, 910 samples/line @ 4*fsc).
 // Zero DSPs, zero M20Ks.
-module vbi_philips_decoder (
+module vbi_philips_decoder #(
+ parameter bit PAL_MODE = 1'b0
+)(
  input  logic        clk,
  input  logic        reset,
  input  logic        in_valid,
@@ -22,10 +24,15 @@ module vbi_philips_decoder (
  // Hysteresis slice between 0 IRE black and 70-100 IRE VBI pulses.
  localparam logic signed [23:0] TH_HIGH = 24'sd196608; // 48 IRE
  localparam logic signed [23:0] TH_LOW  = 24'sd147456; // 36 IRE
- // At 4*fsc = 14.31818 MHz: 1.5 us = 21.48 samples (blanking skip),
- // 2.0 us cell = 28.64 samples; allow transition search up to 24 samples past skip.
- localparam logic [4:0] SKIP_SAMPLES   = 5'd21;
- localparam logic [4:0] SEARCH_TIMEOUT = 5'd24;
+ // At 4*fsc = 14.31818 MHz (NTSC): 1.5 us = 21.48 samples, 2.0 us cell = 28.64 samples.
+ // At 4*fsc = 17.734475 MHz (PAL): 1.47 us = 26 samples,   2.0 us cell = 35.47 samples.
+ localparam logic [4:0] SKIP_SAMPLES   = PAL_MODE ? 5'd26   : 5'd21;
+ localparam logic [4:0] SEARCH_TIMEOUT = PAL_MODE ? 5'd28   : 5'd24;
+ localparam logic [8:0] AGE_SLOT       = PAL_MODE ? 9'd22   : 9'd21;
+ localparam logic [9:0] START_PX_LO    = PAL_MODE ? 10'd60  : 10'd130;
+ localparam logic [9:0] START_PX_HI    = PAL_MODE ? 10'd260 : 10'd280;
+ localparam logic [9:0] GUARD_PX_HI    = PAL_MODE ? 10'd1010: 10'd880;
+ localparam logic [9:0] COMMIT_PX      = PAL_MODE ? 10'd1019: 10'd909;
 
  typedef enum logic [2:0] {
   S_IDLE      = 3'd0,
@@ -75,8 +82,8 @@ module vbi_philips_decoder (
    stale_fields <= 5'd0;
    seen_vbi_this_field <= 1'b0;
   end else if (accepted) begin
-   // Track field boundary on slot 21 pixel 0 to increment field_seq and age out stale VBI
-   if (in_known && in_slot == 9'd21 && in_pixel == 10'd0) begin
+   // Track field boundary on slot 21 (NTSC) / slot 22 (PAL) pixel 0 to increment field_seq and age out stale VBI
+   if (in_known && in_slot == AGE_SLOT && in_pixel == 10'd0) begin
     if (seen_vbi_this_field) begin
      stale_fields <= 5'd0;
      field_seq <= field_seq + 16'd1;
@@ -107,13 +114,13 @@ module vbi_philips_decoder (
     slice_bit <= next_bit;
     case (state)
      S_WAIT_1ST: begin
-      // Wait for first 0->1 rising edge in active VBI start window (pixels 130..280)
-      if (in_pixel >= 10'd130 && in_pixel <= 10'd280 && !slice_bit && next_bit) begin
+      // Wait for first 0->1 rising edge in active VBI start window
+      if (in_pixel >= START_PX_LO && in_pixel <= START_PX_HI && !slice_bit && next_bit) begin
        shift_reg <= 24'd1; // MSB of every valid Philips VBI word is 1 (0->1)
        bit_cnt <= 5'd1;
        skip_cnt <= SKIP_SAMPLES;
        state <= S_SKIP;
-      end else if (in_pixel > 10'd280) begin
+      end else if (in_pixel > START_PX_HI) begin
        state <= S_ABORT;
       end
      end
@@ -153,7 +160,7 @@ module vbi_philips_decoder (
       if (skip_cnt != 5'd0) begin
        skip_cnt <= skip_cnt - 5'd1;
        start_state <= next_bit;
-      end else if (in_pixel <= 10'd880 && next_bit != start_state) begin
+      end else if (in_pixel <= GUARD_PX_HI && next_bit != start_state) begin
        state <= S_ABORT;
       end
      end
@@ -162,7 +169,7 @@ module vbi_philips_decoder (
     endcase
 
     // Commit decoded 24-bit word at end of line
-    if (in_pixel == 10'd909) begin
+    if (in_pixel == COMMIT_PX) begin
      if (state == S_DONE && bit_cnt == 5'd24) begin
       seen_vbi_this_field <= 1'b1;
       if (!active_parity) begin

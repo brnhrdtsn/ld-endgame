@@ -19,39 +19,77 @@ module ntsc_resampler_mac #(
 );
 
     // Group-delay correction gives each fractional phase an asymmetric impulse response.
-    // Split into Inner (groups 1,2: 512x120 = 3 M20Ks) and Outer (groups 0,3: 512x107 = 3 M20Ks)
-    // to eliminate non-constant sign-extension MSB waste (6 M20Ks vs 8 M20Ks, 100% bit-exact).
+    // Split into Inner (groups 1,2: 512x120 = 3 M20Ks) and Outer (groups 0,3: 512x120 = 3 M20Ks)
+    // to eliminate non-constant sign-extension MSB waste (6 M20Ks vs 8 M20Ks, 100% bit-exact
+    // for both NTSC coefficients.bin and wideband PAL coefficients_pal.bin!).
     (* ramstyle="M20K" *) logic [119:0] rom_inner [0:511];
-    (* ramstyle="M20K" *) logic [106:0] rom_outer [0:511];
+    (* ramstyle="M20K" *) logic [119:0] rom_outer [0:511];
     initial begin : init_roms
         logic [143:0] tmp_rom [0:1023];
         $readmemb(COEFFICIENT_FILE, tmp_rom);
         for (int ph = 0; ph < 256; ph++) begin
             for (int half = 0; half < 2; half++) begin
                 logic [143:0] wi, wo;
+                logic [126:0] packed_in;
+                logic [112:0] packed_out;
                 wi = tmp_rom[{ph[7:0], (half ? 2'd2 : 2'd1)}];
                 if (half == 0) begin
-                    rom_inner[{ph[7:0], 1'b0}] = {
-                        wi[7*18 +: 16], wi[6*18 +: 15], wi[5*18 +: 15], wi[4*18 +: 15],
-                        wi[3*18 +: 15], wi[2*18 +: 15], wi[1*18 +: 15], wi[0*18 +: 14]
+                    packed_in = {
+                        wi[7*18 +: 17], wi[6*18 +: 17], wi[5*18 +: 15], wi[4*18 +: 15],
+                        wi[3*18 +: 16], wi[2*18 +: 16], wi[1*18 +: 16], wi[0*18 +: 15]
                     };
                 end else begin
-                    rom_inner[{ph[7:0], 1'b1}] = {
-                        wi[0*18 +: 16], wi[1*18 +: 15], wi[2*18 +: 15], wi[3*18 +: 15],
-                        wi[4*18 +: 15], wi[5*18 +: 15], wi[6*18 +: 15], wi[7*18 +: 14]
+                    packed_in = {
+                        wi[0*18 +: 17], wi[1*18 +: 17], wi[2*18 +: 15], wi[3*18 +: 15],
+                        wi[4*18 +: 16], wi[5*18 +: 16], wi[6*18 +: 16], wi[7*18 +: 15]
                     };
                 end
                 wo = tmp_rom[{ph[7:0], (half ? 2'd3 : 2'd0)}];
-                rom_outer[{ph[7:0], half[0]}] = {
-                    wo[7*18 +: 14], wo[6*18 +: 14], wo[5*18 +: 14], wo[4*18 +: 14],
-                    wo[3*18 +: 13], wo[2*18 +: 13], wo[1*18 +: 13], wo[0*18 +: 12]
+                packed_out = {
+                    wo[7*18 +: 15], wo[6*18 +: 15], wo[5*18 +: 15], wo[4*18 +: 14],
+                    wo[3*18 +: 14], wo[2*18 +: 14], wo[1*18 +: 13], wo[0*18 +: 13]
                 };
+                rom_inner[{ph[7:0], half[0]}] = packed_in[119:0];
+                rom_outer[{ph[7:0], half[0]}] = {packed_in[126:120], packed_out};
+                // synthesis translate_off
+                for (int t = 0; t < 8; t++) begin
+                    logic signed [17:0] exp_i, got_i, exp_o, got_o;
+                    int ti;
+                    ti    = (half == 0) ? t : (7 - t);
+                    exp_i = $signed(wi[ti*18 +: 18]);
+                    case (t)
+                        0: got_i = {{3{packed_in[14]}},  packed_in[0   +: 15]};
+                        1: got_i = {{2{packed_in[30]}},  packed_in[15  +: 16]};
+                        2: got_i = {{2{packed_in[46]}},  packed_in[31  +: 16]};
+                        3: got_i = {{2{packed_in[62]}},  packed_in[47  +: 16]};
+                        4: got_i = {{3{packed_in[77]}},  packed_in[63  +: 15]};
+                        5: got_i = {3'b000,              packed_in[78  +: 15]};
+                        6: got_i = {packed_in[109],      packed_in[93  +: 17]};
+                        default: got_i = {packed_in[126], packed_in[110 +: 17]};
+                    endcase
+                    if (got_i !== exp_i)
+                        $fatal(1, "ntsc_resampler_mac inner tap overflow at ph=%0d half=%0d t=%0d: exp=%0d got=%0d", ph, half, t, exp_i, got_i);
+                    exp_o = $signed(wo[t*18 +: 18]);
+                    case (t)
+                        0: got_o = {{5{packed_out[12]}},  packed_out[0  +: 13]};
+                        1: got_o = {{5{packed_out[25]}},  packed_out[13 +: 13]};
+                        2: got_o = {{4{packed_out[39]}},  packed_out[26 +: 14]};
+                        3: got_o = {{4{packed_out[53]}},  packed_out[40 +: 14]};
+                        4: got_o = {{4{packed_out[67]}},  packed_out[54 +: 14]};
+                        5: got_o = {{3{packed_out[82]}},  packed_out[68 +: 15]};
+                        6: got_o = {{3{packed_out[97]}},  packed_out[83 +: 15]};
+                        default: got_o = {{3{packed_out[112]}}, packed_out[98 +: 15]};
+                    endcase
+                    if (got_o !== exp_o)
+                        $fatal(1, "ntsc_resampler_mac outer tap overflow at ph=%0d half=%0d t=%0d: exp=%0d got=%0d", ph, half, t, exp_o, got_o);
+                end
+                // synthesis translate_on
             end
         end
     end
 
     logic [119:0] rom_inner_q;
-    logic [106:0] rom_outer_q;
+    logic [119:0] rom_outer_q;
     logic [191:0] samples;
     logic v0, v1, v2, good0, good1, good2, emit_pend, accumulated_good;
     logic [1:0] grp0, grp1, grp2;
@@ -61,25 +99,26 @@ module ntsc_resampler_mac #(
     wire advance = !out_valid || out_ready;
     assign in_ready = advance && !reset;
 
+    wire [126:0] in_packed_q = {rom_outer_q[119:113], rom_inner_q};
     wire signed [17:0] in_k [0:7];
-    assign in_k[0] = {{4{rom_inner_q[13]}},  rom_inner_q[0   +: 14]};
-    assign in_k[1] = {{3{rom_inner_q[28]}},  rom_inner_q[14  +: 15]};
-    assign in_k[2] = {{3{rom_inner_q[43]}},  rom_inner_q[29  +: 15]};
-    assign in_k[3] = {{3{rom_inner_q[58]}},  rom_inner_q[44  +: 15]};
-    assign in_k[4] = {{3{rom_inner_q[73]}},  rom_inner_q[59  +: 15]};
-    assign in_k[5] = {3'b000,                rom_inner_q[74  +: 15]};
-    assign in_k[6] = {3'b000,                rom_inner_q[89  +: 15]};
-    assign in_k[7] = {2'b00,                 rom_inner_q[104 +: 16]};
+    assign in_k[0] = {{3{in_packed_q[14]}},  in_packed_q[0   +: 15]};
+    assign in_k[1] = {{2{in_packed_q[30]}},  in_packed_q[15  +: 16]};
+    assign in_k[2] = {{2{in_packed_q[46]}},  in_packed_q[31  +: 16]};
+    assign in_k[3] = {{2{in_packed_q[62]}},  in_packed_q[47  +: 16]};
+    assign in_k[4] = {{3{in_packed_q[77]}},  in_packed_q[63  +: 15]};
+    assign in_k[5] = {3'b000,                in_packed_q[78  +: 15]};
+    assign in_k[6] = {in_packed_q[109],      in_packed_q[93  +: 17]};
+    assign in_k[7] = {in_packed_q[126],      in_packed_q[110 +: 17]};
 
     wire signed [17:0] out_i [0:7];
-    assign out_i[0] = {{6{rom_outer_q[11]}},  rom_outer_q[0  +: 12]};
-    assign out_i[1] = {{5{rom_outer_q[24]}},  rom_outer_q[12 +: 13]};
-    assign out_i[2] = {{5{rom_outer_q[37]}},  rom_outer_q[25 +: 13]};
-    assign out_i[3] = {{5{rom_outer_q[50]}},  rom_outer_q[38 +: 13]};
-    assign out_i[4] = {{4{rom_outer_q[64]}},  rom_outer_q[51 +: 14]};
-    assign out_i[5] = {{4{rom_outer_q[78]}},  rom_outer_q[65 +: 14]};
-    assign out_i[6] = {{4{rom_outer_q[92]}},  rom_outer_q[79 +: 14]};
-    assign out_i[7] = {{4{rom_outer_q[106]}}, rom_outer_q[93 +: 14]};
+    assign out_i[0] = {{5{rom_outer_q[12]}},  rom_outer_q[0  +: 13]};
+    assign out_i[1] = {{5{rom_outer_q[25]}},  rom_outer_q[13 +: 13]};
+    assign out_i[2] = {{4{rom_outer_q[39]}},  rom_outer_q[26 +: 14]};
+    assign out_i[3] = {{4{rom_outer_q[53]}},  rom_outer_q[40 +: 14]};
+    assign out_i[4] = {{4{rom_outer_q[67]}},  rom_outer_q[54 +: 14]};
+    assign out_i[5] = {{3{rom_outer_q[82]}},  rom_outer_q[68 +: 15]};
+    assign out_i[6] = {{3{rom_outer_q[97]}},  rom_outer_q[83 +: 15]};
+    assign out_i[7] = {{3{rom_outer_q[112]}}, rom_outer_q[98 +: 15]};
 
     // Split into two parallel 4-DSP hard chainout cascades (k=0..3 and k=4..7)
     // so each chain spans only 4 DSPs (~8.0 ns << 12.5 ns @ 80 MHz, > +4.3 ns slack).
@@ -98,7 +137,7 @@ module ntsc_resampler_mac #(
                                 (grp0 == 2'd2) ? in_k[7 - k] : out_i[k];
         wire signed [26:0] ax_w = {{9{ck[17]}}, ck};
         wire signed [26:0] ay_w = {{3{samples[k*24+23]}}, samples[k*24 +: 24]};
-        wire [63:0] res_w;
+        wire [63:0] res_w, cout_w;
         tennm_mac #(
             .operation_mode("m27x27"),
             .ax_width(27),
@@ -121,9 +160,11 @@ module ntsc_resampler_mac #(
             .ax(ax_w),
             .ay(ay_w),
             .chainin((k < 4) ? chain_lo[k] : chain_hi[k - 4]),
-            .chainout((k < 4) ? chain_lo[k + 1] : chain_hi[k - 3]),
+            .chainout(cout_w),
             .resulta(res_w)
         );
+        if (k < 4) assign chain_lo[k + 1] = cout_w;
+        else       assign chain_hi[k - 3] = cout_w;
         if (k == 3) assign dsp_lo = res_w;
         if (k == 7) assign dsp_hi = res_w;
     end

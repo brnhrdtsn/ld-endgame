@@ -4,7 +4,9 @@ module ntsc_video_fm_repaired #(parameter bit GUARDED_REPAIR=0,parameter bit REF
  parameter bit ANALYTIC_CONJ=0, parameter bit BRIDGE_1FSC=1,
  parameter HILBERT_FILE="fm_hilbert.bin", LOWPASS_FILE="fm_lowpass.bin",
  parameter bit CENTERED_Q4=0,
- parameter logic [36:0] RF_POWER_MIN=37'd6028210
+ parameter logic [36:0] RF_POWER_MIN=37'd6028210,
+ parameter integer BURST_BATCH=256,
+ parameter bit PAL_MODE=1'b0
 )(
  input wire finish,repair_vertical,input wire[141:0] audio_sync_bus,
  input logic fast_clk,clk,reset,in_valid,in_good,
@@ -58,10 +60,10 @@ assign repair_fault=repair_engine_fault||iir_fault;
   wire [36:0] cj_power;
 
   ntsc_rf_analytic65 #(
-   .I_COEFFICIENT_FILE("analytic65_i.bin"),
-   .Q_COEFFICIENT_FILE("analytic65_q.bin"),
-   .OUTER_I_COEFFICIENT_FILE("analytic65_outer_i.bin"),
-   .OUTER_Q_COEFFICIENT_FILE("analytic65_outer_q.bin"),
+   .I_COEFFICIENT_FILE(PAL_MODE ? "analytic65_pal_i.bin" : "analytic65_i.bin"),
+   .Q_COEFFICIENT_FILE(PAL_MODE ? "analytic65_pal_q.bin" : "analytic65_q.bin"),
+   .OUTER_I_COEFFICIENT_FILE(PAL_MODE ? "analytic65_pal_outer_i.bin" : "analytic65_outer_i.bin"),
+   .OUTER_Q_COEFFICIENT_FILE(PAL_MODE ? "analytic65_pal_outer_q.bin" : "analytic65_outer_q.bin"),
    .SHIFT(13)
   ) analytic (
    .clk, .reset, .en, .rf_mtf_mode, .rf_mtf_applied,
@@ -74,8 +76,9 @@ assign repair_fault=repair_engine_fault||iir_fault;
 
   // A1: Open-loop pre-EQ Color-Burst 3-Tone Bispectrum Telemetry (live ADC & RF replay!)
   ntsc_rf_burst_telemetry #(
-   .DFT_ROM_FILE("burst_dft67.hex"),
-   .BURST_BATCH(256)
+   .DFT_ROM_FILE(PAL_MODE ? "burst_dft67_pal.hex" : "burst_dft67.hex"),
+   .BURST_BATCH(BURST_BATCH),
+   .PAL_MODE(PAL_MODE)
   ) burst_telemetry (
    .clk, .reset,
    .in_valid(en && hv), .in_good(hg),
@@ -105,7 +108,8 @@ assign repair_fault=repair_engine_fault||iir_fault;
    .RF_POWER_MIN(RF_POWER_MIN),
    .INV_TABLE_FILE("fm_inv_pwl.hex"),
    .ATAN_TABLE_FILE("fm_atan_pwl.hex"),
-   .ENABLE_ML_EWCD(1'b1)
+   .ENABLE_ML_EWCD(1'b1),
+   .PAL_MODE(PAL_MODE)
   ) phase_detector (
    .clk, .reset, .en,
    .in_valid(eq_v), .in_good(eq_g),
@@ -115,14 +119,18 @@ assign repair_fault=repair_engine_fault||iir_fault;
    .drain_idle(d_phase_detector)
   );
 
-  // Pre-IIR FM frequency clamp [5.5 MHz, 12.0 MHz] prevents 100+ IRE FM-click ringing tails
-  // through the acausal 6th-order IIR while leaving >600 kHz headroom outside active video [6.10, 11.19] MHz.
-  // cj_delta[23]==1 represents negative frequency (-20..0 MHz) and must clamp to the 5.5 MHz floor, not +12 MHz white!
-  wire [23:0] bounded_delta = (cj_delta[23] || cj_delta < 24'd2306867) ? 24'd2306867
-                            : (cj_delta > 24'd5033165) ? 24'd5033165 : cj_delta;
-  // bounded_delta - 3397386 spans [-1,090,519 .. +1,635,779] -> fits in signed 22b (22x21 = 1 native 27x27 DSP).
+  // Pre-IIR FM frequency clamp ([5.5..12.0 MHz] NTSC, [3.8..14.0 MHz] PAL) prevents 100+ IRE FM-click ringing tails
+  // through the acausal 6th-order IIR while preserving PAL SSB-FM instantaneous frequency troughs (up to ~13.5 MHz).
+  // cj_delta[23]==1 represents negative frequency (-20..0 MHz) and must clamp to the floor, not +14 MHz white!
+  localparam logic [23:0] DELTA_FLOOR = PAL_MODE ? 24'd1593836 : 24'd2306867;
+  localparam logic [23:0] DELTA_CEIL  = PAL_MODE ? 24'd5872026 : 24'd5033165;
+  localparam logic signed [24:0] DELTA_ZERO = PAL_MODE ? 25'sd2977956 : 25'sd3397386;
+  localparam logic signed [26:0] FM_GAIN    = PAL_MODE ? 27'sd1280000 : 27'sd843294;
+  wire [23:0] bounded_delta = (cj_delta[23] || cj_delta < DELTA_FLOOR) ? DELTA_FLOOR
+                            : (cj_delta > DELTA_CEIL) ? DELTA_CEIL : cj_delta;
+  // bounded_delta - DELTA_ZERO fits in signed 23b (23x21 = 1 native 27x27 DSP; max product 3.70e12 < 2^42).
   // Hard tennm_mac with output_clken("0") locks the 43-bit output register inside the DSP site (saves 39 fabric FFs!).
-  wire signed [21:0] ref_diff = 22'($signed({1'b0, bounded_delta}) - 25'sd3397386);
+  wire signed [22:0] ref_diff = 23'($signed({1'b0, bounded_delta}) - DELTA_ZERO);
   wire [63:0] ref_mac_out;
   tennm_mac #(
    .operation_mode("m27x27"), .ax_width(27), .ay_scan_in_width(27),
@@ -131,7 +139,7 @@ assign repair_fault=repair_engine_fault||iir_fault;
    .output_clken("0"), .clear_type("none")
   ) ref_scale_mac (
    .clk(clk), .clr(2'b00), .ena({2'b00, en && cj_valid}),
-   .ax(27'(ref_diff)), .ay(27'sd843294),
+   .ax(27'(ref_diff)), .ay(FM_GAIN),
    .chainin(64'd0), .chainout(), .resulta(ref_mac_out)
   );
   assign reference_scaled = 46'($signed(ref_mac_out[42:0]));
@@ -214,7 +222,7 @@ assign repair_fault=repair_engine_fault||iir_fault;
  generate if(GUARDED_REPAIR && BRIDGE_1FSC)begin: live_repair
   wire finish_repair=finish&&d_hilbert&&d_eq&&d_phase_detector&&!dv;
   wire bridge_drained;
-  fm_repair_1fsc_bridge repair(
+  fm_repair_1fsc_bridge #(.PAL_MODE(PAL_MODE)) repair(
    .clk,.reset,.finish(finish_repair),
    .in_valid(dv),.in_ready(repair_ready),.in_sample(24'(reference_level)),
    .in_good(dg),.in_freq_ok(dfreq_ok),.in_supported(ds),.in_power(rf_power),.in_index(dindex),
@@ -257,12 +265,16 @@ assign repair_fault=repair_engine_fault||iir_fault;
   .out_original_good(ro),.out_repaired(rr),.out_sample(repaired_sample),.out_index(repaired_index),
   .fault(repair_engine_fault),.discontinuity(repair_discontinuity),.repaired_intervals,.rejected_intervals);
  end endgenerate
- // A5a2: Luma-Adaptive Coherent RF Audio-Carrier Intermodulation Canceller (1 M20K)
- // Sits cleanly between fm_repair_1fsc_bridge and acausal_lowpass (exact 124-sample RF delay match).
+ // A5a2: Luma-Adaptive Coherent RF Audio-Carrier Intermodulation Canceller (1 M20K).
+ // NTSC-only: on PAL LaserDiscs, 0.684/1.066 MHz analog audio carriers sit inside the
+ // 0.2-1.8 MHz EFM digital-audio band (tricking carrier detection on EFM discs) and
+ // IEC 60857 PAL modulates a 3.75 MHz pilot burst onto HSYNC tips (corrupting sync-tip
+ // LMS training to 10-16 IRE and injecting 0.45-0.85 MHz wavy noise into active video),
+ // while analytic65_pal already provides >67 dB stopband rejection at 0.684/1.066 MHz.
  logic sv, sg, so, sr;
  logic signed [23:0] sic_sample;
  logic [63:0] sic_index;
- generate if (ANALYTIC_CONJ && GUARDED_REPAIR && BRIDGE_1FSC) begin: audio_sic
+ generate if (ANALYTIC_CONJ && GUARDED_REPAIR && BRIDGE_1FSC && !PAL_MODE) begin: audio_sic
   ntsc_rf_audio_sic rfsic (
    .clk, .reset, .rfsic_en,
    .rf_valid(in_valid && in_ready), .rf_good(in_good),
@@ -285,7 +297,7 @@ assign repair_fault=repair_engine_fault||iir_fault;
  // The accepted board uses guarded repair with a ready/valid output.
  // Retain the original FIR for the legacy clock-enable repair configuration.
  generate if(GUARDED_REPAIR)begin: acausal_lowpass
- ntsc_fm_iir_stream lowpass(.clk,.reset,.finish(finish&&d_hilbert&&d_eq&&d_phase_detector&&d_repair&&d_sic&&!dv&&!rv&&!sv),
+ ntsc_fm_iir_stream #(.PAL_MODE(PAL_MODE)) lowpass(.clk,.reset,.finish(finish&&d_hilbert&&d_eq&&d_phase_detector&&d_repair&&d_sic&&!dv&&!rv&&!sv),
   .in_valid(sv),.in_ready(low_ready),.in_sample(sic_sample),.in_good(sg),.in_original_good(so),.in_repaired(sr),.in_index(sic_index),
   .out_valid,.out_ready,.out_sample,.out_good,.out_original_good,.out_repaired,.out_index,.drain_idle(d_lowpass),.fault(iir_fault),
   .wideband(rf_eq_ctrl_bus[17]),.wideband_applied(fm_wb_applied_w));

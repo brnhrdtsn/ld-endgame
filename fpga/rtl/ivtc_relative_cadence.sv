@@ -1,8 +1,13 @@
 // A field result compares previous and next, and publishes their center.
 // Finish the group decision during the gap between DDR metric jobs.
-module ivtc_relative_cadence #(parameter integer WIDTH=768)(
+module ivtc_relative_cadence #(
+    parameter integer WIDTH=768,
+    parameter bit     PAL_MODE=1'b0
+)(
     input wire clk, reset, field_valid, history_valid, metric_valid, moving_field,
     input wire comb_bad = 1'b0,
+    input wire [4:0] previous_peak = 5'd0,
+    input wire [4:0] next_peak = 5'd0,
     input wire [9:0] score,
     output wire ready,
     output logic locked, use_next, film_emit,
@@ -13,7 +18,106 @@ module ivtc_relative_cadence #(parameter integer WIDTH=768)(
     localparam integer MIN_MARGIN=(WIDTH+31)/32;
     typedef enum logic [1:0] {COLLECT, COMPARE, VOTE, APPLY} state_t;
     state_t state;
-    assign ready = state == COLLECT;
+    assign ready = PAL_MODE ? 1'b1 : (state == COLLECT);
+
+    generate
+    if (PAL_MODE) begin : gen_pal_22_cadence
+        // PAL 2:2 (25p -> 50p) progressive film detector:
+        // On 2:2 film (A0, A1, B0, B1), center weaves cleanly with one adjacent field
+        // and combs against the other on moving frames, strictly alternating every field.
+        // Emits a woven progressive frame on every 50 Hz field (25p repeated 2x at 50p)
+        // and falls back instantly on 50i video combing or 1-field edit cuts.
+        logic       pal_slot, pal_locked, pal_par;
+        logic [2:0] pal_agree, pal_contrary;
+        logic [3:0] pal_invalid_run;
+
+        wire favor_prev = !comb_bad && (previous_peak <= 5'd2) &&
+                          ((next_peak == 5'd31) || (next_peak >= previous_peak + 5'd6));
+        wire favor_next = !comb_bad && (next_peak <= 5'd2) &&
+                          ((previous_peak == 5'd31) || (previous_peak >= next_peak + 5'd6));
+        wire has_asym   = metric_valid && (favor_prev ^ favor_next);
+        wire obs_par    = favor_next ? pal_slot : ~pal_slot;
+        wire exp_next   = (pal_slot == pal_par);
+        wire partner_bad_now = metric_valid && (exp_next ? (next_peak == 5'd31) : (previous_peak == 5'd31));
+
+        always_ff @(posedge clk) begin
+            film_emit <= 1'b0;
+            if (reset || (field_valid && (!history_valid || (!metric_valid && pal_invalid_run >= 4'd10)))) begin
+                pal_slot        <= 1'b0;
+                pal_locked      <= 1'b0;
+                pal_par         <= 1'b0;
+                pal_agree       <= 3'd0;
+                pal_contrary    <= 3'd0;
+                pal_invalid_run <= 4'd0;
+                locked          <= 1'b0;
+                use_next        <= 1'b0;
+                phase           <= 3'd0;
+            end else if (field_valid) begin
+                pal_slot <= ~pal_slot;
+                pal_invalid_run <= metric_valid ? 4'd0 : (pal_invalid_run == 4'd15 ? 4'd15 : pal_invalid_run + 4'd1);
+                if (pal_locked) begin
+                    if (metric_valid && comb_bad) begin
+                        locked    <= 1'b0;
+                        film_emit <= 1'b0;
+                        use_next  <= exp_next;
+                        phase     <= 3'd0;
+                        if (pal_contrary >= 3'd1) begin
+                            pal_locked   <= 1'b0;
+                            pal_agree    <= 3'd0;
+                            pal_contrary <= 3'd0;
+                        end else begin
+                            pal_contrary <= pal_contrary + 3'd1;
+                        end
+                    end else if (has_asym && (obs_par != pal_par)) begin
+                        if (pal_contrary >= 3'd1) begin
+                            // Confirmed 1-field PAL edit cadence shift: re-phase cleanly on 2nd field
+                            pal_par      <= obs_par;
+                            pal_contrary <= 3'd0;
+                            locked       <= 1'b1;
+                            use_next     <= favor_next;
+                            film_emit    <= 1'b1;
+                            phase        <= {2'd0, ~favor_next};
+                        end else begin
+                            // Suppress weave on the transition field so no combed frame ever flashes
+                            pal_contrary <= 3'd1;
+                            locked       <= 1'b0;
+                            use_next     <= exp_next;
+                            film_emit    <= 1'b0;
+                            phase        <= 3'd0;
+                        end
+                    end else begin
+                        if (has_asym) pal_contrary <= 3'd0;
+                        locked    <= !partner_bad_now;
+                        use_next  <= exp_next;
+                        film_emit <= !partner_bad_now;
+                        phase     <= {2'd0, ~exp_next};
+                    end
+                end else begin
+                    locked    <= 1'b0;
+                    use_next  <= 1'b0;
+                    film_emit <= 1'b0;
+                    phase     <= 3'd0;
+                    if (metric_valid && comb_bad) begin
+                        pal_agree <= 3'd0;
+                    end else if (has_asym) begin
+                        if (pal_agree == 3'd0 || obs_par != pal_par) begin
+                            pal_par   <= obs_par;
+                            pal_agree <= 3'd1;
+                        end else if (pal_agree >= 3'd3) begin
+                            pal_locked   <= 1'b1;
+                            pal_contrary <= 3'd0;
+                            locked       <= 1'b1;
+                            use_next     <= favor_next;
+                            film_emit    <= 1'b1;
+                            phase        <= {2'd0, ~favor_next};
+                        end else begin
+                            pal_agree <= pal_agree + 3'd1;
+                        end
+                    end
+                end
+            end
+        end
+    end else begin : gen_ntsc_32_cadence
     logic [2:0] slot, winner, active, vote;
     logic [2:0] prior0, prior1, prior2;
     logic [9:0] best, second;
@@ -109,4 +213,6 @@ module ivtc_relative_cadence #(parameter integer WIDTH=768)(
             end
         endcase
     end
+    end
+    endgenerate
 endmodule

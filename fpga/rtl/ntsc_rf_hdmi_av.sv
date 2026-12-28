@@ -5,7 +5,8 @@ module ntsc_rf_hdmi_av #(
  parameter bit EXTERNAL_RESET_RELEASE=0,BOB=0,RESTARTABLE=0,I2C_BUS_CLEAR=0,
  parameter bit REQUIRE_MONITOR_SENSE=1,IDLE_LOGO=0,
  parameter integer STALE_FRAMES=3,
- parameter bit FM_REPAIR=0, ENABLE_DNR=0, ENABLE_OSD=0,
+ parameter bit FM_REPAIR=0, ENABLE_DNR=0, ENABLE_OSD=0, DIRECT_480=0, PAL_MODE=0,
+ parameter integer PAL_COMB_MODE=0,
  parameter logic [36:0] RF_POWER_MIN=37'd6028210,
  parameter integer I2C_QUARTER=125,I2C_TIMEOUT=250000,
  parameter integer POLL_CYCLES=500000,RETRY_CYCLES=50000000,EDID_POLLS=100
@@ -76,7 +77,8 @@ module ntsc_rf_hdmi_av #(
  input wire osd_csr_read = 1'b0, osd_csr_write = 1'b0,
  input wire [31:0] osd_csr_writedata = 32'd0,
  input wire [3:0] osd_csr_byteenable = 4'd0,
- output wire [31:0] osd_csr_readdata
+ output wire [31:0] osd_csr_readdata,
+ output wire scan_480i_pixel
 );
  wire cold_reset,ninit_done,pixel_clk,locked,pixel_reset,control_reset;
  // A composed board top supplies the shared configuration reset through reset.
@@ -86,7 +88,13 @@ module ntsc_rf_hdmi_av #(
   reset_release release_ip(.ninit_done(ninit_done));
  end endgenerate
  assign cold_reset=reset||ninit_done;
- pixel_pll pixel_clock(.refclk(CLOCK2_50),.rst(cold_reset),.locked(locked),.outclk_0(pixel_clk));
+ generate if (DIRECT_480) begin : gen_pixel_27m
+  pixel_pll_27m pixel_clock(.refclk(CLOCK2_50),.rst(cold_reset),.locked(locked),.outclk_0(pixel_clk));
+ end else if (PAL_MODE) begin : gen_pixel_74m25
+  pixel_pll_74m25 pixel_clock(.refclk(CLOCK2_50),.rst(cold_reset),.locked(locked),.outclk_0(pixel_clk));
+ end else begin : gen_pixel_74m
+  pixel_pll pixel_clock(.refclk(CLOCK2_50),.rst(cold_reset),.locked(locked),.outclk_0(pixel_clk));
+ end endgenerate
  ipm_cdc_async_rst pixel_init(.clk(pixel_clk),.arst_in(cold_reset || !locked),.srst_out(pixel_reset));
  ipm_cdc_async_rst control_init(.clk(CLOCK2_50),.arst_in(cold_reset || !locked),.srst_out(control_reset));
  wire scl_low,sda_low,start,read_cmd,done,bus_busy,clear_attempted,clear_failed;
@@ -114,34 +122,39 @@ module ntsc_rf_hdmi_av #(
   .clk(CLOCK2_50),.reset(control_reset),.start,.read_cmd,.address,.reg_address,.write_data,
   .scl_in(HDMI_I2C_SCL),.sda_in(HDMI_I2C_SDA),.scl_low,.sda_low,.busy(bus_busy),.bus_levels,.recovery_attempted(clear_attempted),.recovery_failed(clear_failed),.done,.error(bus_error),.read_data);
  wire zoom_wide_ctrl, avi_wide_applied, avi_wide_core;
+ wire scan_480i_ctrl;
  wire [23:0] ped_word_pipe;
  logic zoom_wide_r = 1'b0;
  always_ff @(posedge clk) zoom_wide_r <= (zoom_applied[8:7] != 2'd0);
  ipm_cdc_1clk_sync #(.NUM_STAGES(3),.INITIAL_VALUE(0)) avi_wide_req_cdc(
   .clk(CLOCK2_50),.async_in(zoom_wide_r),.sync_out(zoom_wide_ctrl));
+ ipm_cdc_1clk_sync #(.NUM_STAGES(3),.INITIAL_VALUE(0)) avi_480i_req_cdc(
+  .clk(CLOCK2_50),.async_in(scan_480i_pixel),.sync_out(scan_480i_ctrl));
  ipm_cdc_1clk_sync #(.NUM_STAGES(3),.INITIAL_VALUE(0)) avi_wide_app_cdc(
   .clk(clk),.async_in(avi_wide_applied),.sync_out(avi_wide_core));
  assign ped_word = {ped_word_pipe[23:1], avi_wide_core};
  wire audio_clk_sel_48k;
  adv7513_control #(.POLL_CYCLES(POLL_CYCLES),.RETRY_CYCLES(RETRY_CYCLES),.EDID_POLLS(EDID_POLLS),
-  .REQUIRE_MONITOR_SENSE(REQUIRE_MONITOR_SENSE),.AUDIO_ENABLE(1),.AUDIO_RATE_HZ(44100)) control(
+  .REQUIRE_MONITOR_SENSE(REQUIRE_MONITOR_SENSE),.AUDIO_ENABLE(1),.AUDIO_RATE_HZ(44100),.DIRECT_480(DIRECT_480),.PAL_MODE(PAL_MODE)) control(
   .clk(CLOCK2_50),.reset(control_reset),.irq_n(HDMI_TX_INT),.start(h_start),.read_cmd(h_read),.address(h_address),.reg_address(h_reg),.write_data(h_data),
   .done(h_done),.bus_error(h_error),.read_data(h_result),.ready(status_ready),.fault(status_fault),.fault_code(status_code),
   .audio_mode(audio_mode_req),.audio_mode_applied,.audio_mode_busy,.audio_clk_48k(audio_clk_sel_48k),
-  .video_aspect_wide(zoom_wide_ctrl),.video_aspect_applied(avi_wide_applied));
+  .video_aspect_wide(zoom_wide_ctrl),.video_aspect_applied(avi_wide_applied),
+  .video_interlaced(scan_480i_ctrl),.video_interlaced_applied());
  // Pixel PLL loss is not a safe reason to flush outstanding AXI transactions.
  // Quarantine the memory path via readiness; coordinated cold reset recovers.
- ntsc_rf_memory_av #(.NATIVE_SD(1),.RESTARTABLE(RESTARTABLE),.BOB(BOB),.STALE_FRAMES(STALE_FRAMES),.RF_POWER_MIN(RF_POWER_MIN),.FM_REPAIR(FM_REPAIR),.ENABLE_DNR(ENABLE_DNR)) pipeline(.sync_fast_clk,.drain_idle(),.audio_sync_bus,.vbi_bus,.ped_word(ped_word_pipe),.rf_eof,.audio_video_done,.reset(cold_reset),.ctrl_ready(ctrl_ready&&locked),.*);
+ ntsc_rf_memory_av #(.NATIVE_SD(1),.RESTARTABLE(RESTARTABLE),.BOB(BOB),.STALE_FRAMES(STALE_FRAMES),.RF_POWER_MIN(RF_POWER_MIN),.FM_REPAIR(FM_REPAIR),.ENABLE_DNR(ENABLE_DNR),.DIRECT_480(DIRECT_480),.PAL_MODE(PAL_MODE),.PAL_COMB_MODE(PAL_COMB_MODE)) pipeline(.sync_fast_clk,.drain_idle(),.audio_sync_bus,.vbi_bus,.ped_word(ped_word_pipe),.rf_eof,.audio_video_done,.reset(cold_reset),.ctrl_ready(ctrl_ready&&locked),.scan_480i_pixel,.*);
  assign HDMI_TX_CLK=~pixel_clk;
  wire [23:0] display_rgb;
  wire display_idle,display_de,display_hs,display_vs,display_start;
  generate if(ENABLE_OSD) begin: osd_overlay
-  video_text_osd #(.LIMITED_RANGE(1'b1),.ENABLE_IDLE_TEXT(IDLE_LOGO)) osd(
+  video_text_osd #(.LIMITED_RANGE(1'b1),.ENABLE_IDLE_TEXT(IDLE_LOGO),.DIRECT_480(DIRECT_480)) osd(
    .bus_clk(audio_bus_clk),.bus_reset(osd_bus_reset),
    .csr_read(osd_csr_read),.csr_write(osd_csr_write),
    .csr_writedata(osd_csr_writedata),.csr_byteenable(osd_csr_byteenable),
    .csr_readdata(osd_csr_readdata),
    .pixel_clk,.pixel_reset,.signal_lost,.zoom_wide(zoom_wide_r),
+   .scan_480i(scan_480i_pixel),.field_parity(out_parity),
    .rgb(out_rgb),.de(out_de),.hsync_n(out_hsync_n),.vsync_n(out_vsync_n),.frame_start(out_frame_start),
    .out_rgb(display_rgb),.out_de(display_de),.out_hsync_n(display_hs),
    .out_vsync_n(display_vs),.out_frame_start(display_start),.idle_active(display_idle));

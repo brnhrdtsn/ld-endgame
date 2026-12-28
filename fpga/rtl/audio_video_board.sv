@@ -1,4 +1,4 @@
-module audio_video_board #(parameter integer I2C_QUARTER=125,I2C_TIMEOUT=250000,POLL_CYCLES=500000,RETRY_CYCLES=50000000,EDID_POLLS=100,PICTURE_DIAGNOSTICS=1,parameter bit ENABLE_JTAG_PROBES=0)(
+module audio_video_board #(parameter integer I2C_QUARTER=125,I2C_TIMEOUT=250000,POLL_CYCLES=500000,RETRY_CYCLES=50000000,EDID_POLLS=100,PICTURE_DIAGNOSTICS=1,parameter bit ENABLE_JTAG_PROBES=0,parameter bit DIRECT_480=0,parameter bit PAL_MODE=0,parameter integer PAL_COMB_MODE=0)(
  input wire [9:0] ADC_D,
  output wire ADC_CLK,
  input wire  CLOCK2_50,
@@ -277,7 +277,8 @@ wire cc_pop;
 wire [23:0] deint_status;
 wire deint_clear;
 wire [31:0] osd_csr_data;
-ntsc_rf_hdmi_av #(.AUDIO_SOURCE_START_RF(64'd39900000),.IDLE_LOGO(1),.REQUIRE_MONITOR_SENSE(0),.FM_REPAIR(1),.ENABLE_DNR(1),.ENABLE_OSD(1),.RESTARTABLE(1),.I2C_BUS_CLEAR(1),.RF_POWER_MIN(37'd1507052),.EXTERNAL_RESET_RELEASE(1),.BOB(1),.STALE_FRAMES(18),.I2C_QUARTER(I2C_QUARTER),.I2C_TIMEOUT(I2C_TIMEOUT),.POLL_CYCLES(POLL_CYCLES),.RETRY_CYCLES(RETRY_CYCLES),.EDID_POLLS(EDID_POLLS)) video(.sync_fast_clk,.probe_snapshot,.probe_cycles,.audio_bus_clk(hps_clk),.audio_csr_address,.audio_csr_read(audio_csr_read&&!source_csr_select&&!dnr_csr_select&&!cti_csr_select&&!audio_mode_csr_select&&!diag_csr_select&&!vbi_csr_select&&!osd_csr_select),.audio_csr_write(audio_csr_write&&!source_csr_select&&!dnr_csr_select&&!cti_csr_select&&!audio_mode_csr_select&&!diag_csr_select&&!vbi_csr_select&&!osd_csr_select),.audio_csr_waitrequest(audio_return_wait),.audio_bridge_reset,.audio_csr_writedata,.audio_csr_readdata(audio_return_data),.audio_csr_byteenable,.osd_bus_reset(source_bus_reset),.osd_csr_read(audio_csr_read&&osd_csr_select),.osd_csr_write(audio_csr_write&&osd_csr_select),.osd_csr_writedata(audio_csr_writedata),.osd_csr_byteenable(audio_csr_byteenable),.osd_csr_readdata(osd_csr_data),.audio_observer_epoch,.audio_observer_active,.audio_observer_reset,.audio_sync_bus,.vbi_bus,.cc_pop,.cc_word,.wss_word,.ped_word,.do_word,.deint_clear,.deint_status,.zoom_ctrl(zoom_ctrl_bus),.zoom_applied(zoom_applied_bus),.audio_pixel_clk,.audio_video_done,.audio_display_idle,.audio_display_start,.rf_eof(in_valid&&in_ready&&rf_last),.ctrl_ready(ctrl_ready && pll_locked),.dnr_y_mode(dnr_y_requested),.dnr_c_mode(dnr_c_requested),.dehalo_mode(dehalo_requested),.cti_mode(cti_requested),.rf_mtf_mode(rf_mtf_requested),.rf_eq_ctrl_bus,.p2_ctrl_bus,.audio_mode_req,.dnr_y_applied,.dnr_c_applied,.dehalo_applied,.cti_applied,.rf_mtf_applied,.rf_eq_tel_bus,.p2_tel_bus,.ire0_applied,.audio_mode_applied,.audio_mode_busy,.m_awaddr(v_awaddr),.m_awlen(v_awlen),.m_awsize(v_awsize),.m_awburst(v_awburst),.m_awid(v_awid),.m_awvalid(v_awvalid),.m_awready(v_awready),.m_wdata(v_wdata),.m_wstrb(v_wstrb),.m_wlast(v_wlast),.m_wvalid(v_wvalid),.m_wready(v_wready),.m_bresp(v_bresp),.m_bid(v_bid),.m_bvalid(v_bvalid),.m_bready(v_bready),.m_araddr(v_araddr),.m_arlen(v_arlen),.m_arsize(v_arsize),.m_arburst(v_arburst),.m_arid(v_arid),.m_arvalid(v_arvalid),.m_arready(v_arready),.m_rdata(v_rdata),.m_rresp(v_rresp),.m_rid(v_rid),.m_rlast(v_rlast),.m_rvalid(v_rvalid),.m_rready(v_rready),.*);
+wire scan_480i_pixel;
+ntsc_rf_hdmi_av #(.AUDIO_SOURCE_START_RF(64'd39900000),.IDLE_LOGO(1),.REQUIRE_MONITOR_SENSE(0),.FM_REPAIR(1),.ENABLE_DNR(1),.ENABLE_OSD(1),.DIRECT_480(DIRECT_480),.PAL_MODE(PAL_MODE),.PAL_COMB_MODE(PAL_COMB_MODE),.RESTARTABLE(1),.I2C_BUS_CLEAR(1),.RF_POWER_MIN(PAL_MODE ? 37'd150000 : 37'd1507052),.EXTERNAL_RESET_RELEASE(1),.BOB(1),.STALE_FRAMES(18),.I2C_QUARTER(I2C_QUARTER),.I2C_TIMEOUT(I2C_TIMEOUT),.POLL_CYCLES(POLL_CYCLES),.RETRY_CYCLES(RETRY_CYCLES),.EDID_POLLS(EDID_POLLS)) video(.sync_fast_clk,.probe_snapshot,.probe_cycles,.audio_bus_clk(hps_clk),.audio_csr_address,.audio_csr_read(audio_csr_read&&!source_csr_select&&!dnr_csr_select&&!cti_csr_select&&!audio_mode_csr_select&&!diag_csr_select&&!vbi_csr_select&&!osd_csr_select),.audio_csr_write(audio_csr_write&&!source_csr_select&&!dnr_csr_select&&!cti_csr_select&&!audio_mode_csr_select&&!diag_csr_select&&!vbi_csr_select&&!osd_csr_select),.audio_csr_waitrequest(audio_return_wait),.audio_bridge_reset,.audio_csr_writedata,.audio_csr_readdata(audio_return_data),.audio_csr_byteenable,.osd_bus_reset(source_bus_reset),.osd_csr_read(audio_csr_read&&osd_csr_select),.osd_csr_write(audio_csr_write&&osd_csr_select),.osd_csr_writedata(audio_csr_writedata),.osd_csr_byteenable(audio_csr_byteenable),.osd_csr_readdata(osd_csr_data),.scan_480i_pixel,.audio_observer_epoch,.audio_observer_active,.audio_observer_reset,.audio_sync_bus,.vbi_bus,.cc_pop,.cc_word,.wss_word,.ped_word,.do_word,.deint_clear,.deint_status,.zoom_ctrl(zoom_ctrl_bus),.zoom_applied(zoom_applied_bus),.audio_pixel_clk,.audio_video_done,.audio_display_idle,.audio_display_start,.rf_eof(in_valid&&in_ready&&rf_last),.ctrl_ready(ctrl_ready && pll_locked),.dnr_y_mode(dnr_y_requested),.dnr_c_mode(dnr_c_requested),.dehalo_mode(dehalo_requested),.cti_mode(cti_requested),.rf_mtf_mode(rf_mtf_requested),.rf_eq_ctrl_bus,.p2_ctrl_bus,.audio_mode_req,.dnr_y_applied,.dnr_c_applied,.dehalo_applied,.cti_applied,.rf_mtf_applied,.rf_eq_tel_bus,.p2_tel_bus,.ire0_applied,.audio_mode_applied,.audio_mode_busy,.m_awaddr(v_awaddr),.m_awlen(v_awlen),.m_awsize(v_awsize),.m_awburst(v_awburst),.m_awid(v_awid),.m_awvalid(v_awvalid),.m_awready(v_awready),.m_wdata(v_wdata),.m_wstrb(v_wstrb),.m_wlast(v_wlast),.m_wvalid(v_wvalid),.m_wready(v_wready),.m_bresp(v_bresp),.m_bid(v_bid),.m_bvalid(v_bvalid),.m_bready(v_bready),.m_araddr(v_araddr),.m_arlen(v_arlen),.m_arsize(v_arsize),.m_arburst(v_arburst),.m_arid(v_arid),.m_arvalid(v_arvalid),.m_arready(v_arready),.m_rdata(v_rdata),.m_rresp(v_rresp),.m_rid(v_rid),.m_rlast(v_rlast),.m_rvalid(v_rvalid),.m_rready(v_rready),.*);
 
 wire core_locked,core_reset;
 wire hps_clk,hps_pll_locked,hps_cold_reset;
@@ -336,7 +337,7 @@ rf_source_csr source_csr(.bus_clk(hps_clk),.bus_reset(source_bus_reset),.core_cl
  .read(audio_csr_read&&source_csr_select),.write(audio_csr_write&&source_csr_select),
  .writedata(audio_csr_writedata),.byteenable(audio_csr_byteenable),.readdata(source_csr_data),
  .requested(source_requested),.selected(source_selected),.busy(source_busy),.fault(source_fault));
-yiq_dnr_csr dnr_csr(.bus_clk(hps_clk),.bus_reset(source_bus_reset),.core_clk(clk),.core_reset,
+yiq_dnr_csr #(.PAL_MODE(PAL_MODE)) dnr_csr(.bus_clk(hps_clk),.bus_reset(source_bus_reset),.core_clk(clk),.core_reset,
  .read(audio_csr_read&&dnr_csr_select),.write(audio_csr_write&&dnr_csr_select),
  .writedata(audio_csr_writedata),.byteenable(audio_csr_byteenable),.readdata(dnr_csr_data),
  .y_requested(dnr_y_requested),.c_requested(dnr_c_requested),.dehalo_requested(dehalo_requested),.rf_mtf_requested(rf_mtf_requested),.ire0_requested(ire0_requested),
@@ -361,7 +362,7 @@ vbi_philips_csr vbi_csr(.bus_clk(hps_clk),.bus_reset(source_bus_reset),.core_clk
 
 wire replay_not_ready;
 ipm_cdc_async_rst replay_ready_init(.clk(mem_clk),.arst_in(ninit_done || !pll_locked || !ctrl_ready || !core_locked),.srst_out(replay_not_ready));
-assign setup_75=~ire0_requested;assign mode=2;assign in_good=1;
+assign setup_75=PAL_MODE?1'b0:~ire0_requested;assign mode=2;assign in_good=1;
 wire [29:0] v_awaddr;
 wire [7:0] v_awlen;
 wire [2:0] v_awsize;
@@ -450,9 +451,9 @@ wire replay_pixel_clk=~HDMI_TX_CLK;wire replay_pixel_reset;
 wire [29:0] picture_frames;wire picture_seen;wire [63:0] checked_field;
 generate if(PICTURE_DIAGNOSTICS)begin: picture_diagnostics
 ipm_cdc_async_rst picture_init(.clk(replay_pixel_clk),.arst_in(reset),.srst_out(replay_pixel_reset));
-rf_stream_picture_probe #(.WIDTH(1280),.HEIGHT(720)) picture_check(
+rf_stream_picture_probe #(.WIDTH(1280),.HEIGHT(720),.DIRECT_480(DIRECT_480)) picture_check(
  .clk(replay_pixel_clk),.reset(replay_pixel_reset),.de(out_de),.good(out_good),.rgb(out_rgb),
- .x(out_x),.y(out_y),.field_id(out_field),.frame_good(picture_pass),.seen(picture_seen),
+ .x(out_x),.y(out_y),.field_id(out_field),.scan_480i(scan_480i_pixel),.frame_good(picture_pass),.seen(picture_seen),
  .frame_crc(picture_crc),.frames(picture_frames),.checked_field);
 assign picture_fail=picture_seen&&!picture_pass;
 altsource_probe #(.instance_id("RFPX"),.source_width(0),.probe_width(128),.sync_source_clk("YES")) picture_debug(

@@ -1,7 +1,10 @@
 // Sealed-field history, metric job ownership and bounded presentation queue.
 // Only complete fields enter history/publication. A skipped/partial field breaks
 // cadence evidence; it never licenses weaving across a timestamp discontinuity.
-module ivtc_owner #(parameter integer WIDTH=768)(
+module ivtc_owner #(
+ parameter integer WIDTH=768,
+ parameter bit     PAL_MODE=1'b0
+)(
  input wire clk,reset,memory_ready,fault,source_restart,capture_start,capture_busy,
  input wire [3:0] capture_bank,input wire [15:0] display_pins,
  output logic free_valid,output logic [3:0] free_bank,
@@ -36,9 +39,10 @@ module ivtc_owner #(parameter integer WIDTH=768)(
  wire next_comb_bad = (next_peak == 5'd31);
  wire both_comb_bad = prev_comb_bad && next_comb_bad;
  wire partner_comb_bad = use_next ? next_comb_bad : prev_comb_bad;
- ivtc_relative_cadence #(.WIDTH(WIDTH)) cadence(.clk,.reset(reset||source_restart||history_bad),
+ ivtc_relative_cadence #(.WIDTH(WIDTH),.PAL_MODE(PAL_MODE)) cadence(.clk,.reset(reset||source_restart||history_bad),
   .field_valid(cadence_event),.history_valid(job_history&&!discard_result),.metric_valid(result_good),
   .ready(cadence_ready),.score(relative_score),.moving_field(repeat_peak>=48),.comb_bad(both_comb_bad),
+  .previous_peak,.next_peak,
   .locked,.use_next,.film_emit,.phase);
  assign accepted_field=accepted;
  assign decision_valid=js==J_DECISION&&!discard_result;
@@ -61,9 +65,11 @@ module ivtc_owner #(parameter integer WIDTH=768)(
   free_valid=0;free_bank=0;
   for(integer i=0;i<16;i++)if(!pinned[i])begin free_valid=1;free_bank=4'(i);end
  end
+ localparam logic [64:0] MIN_DELTA = PAL_MODE ? 65'd720000 : 65'd600000;
+ localparam logic [64:0] MAX_DELTA = PAL_MODE ? 65'd880000 : 65'd735000;
  function automatic adjacent(input logic[63:0] a,b);
   logic[64:0] delta;
-  begin delta={1'b0,b}-{1'b0,a};adjacent=delta>=65'd600000&&delta<=65'd735000;end
+  begin delta={1'b0,b}-{1'b0,a};adjacent=delta>=MIN_DELTA&&delta<=MAX_DELTA;end
  endfunction
  wire commit_adjacent=adjacent(history_field,commit_field);
  logic[4:0] locked_run;

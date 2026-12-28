@@ -67,6 +67,9 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 .audio-pill{padding:.12rem .5rem;border-radius:999px;background:#131d27;border:1px solid #2b3c4b;color:var(--text)}
 .audio-pill.ok{border-color:#3b7a6c;color:var(--accent)}
 .audio-pill.warn{border-color:#8a6630;color:#f2b866}
+.reboot-box{margin-top:.75rem;padding:.7rem .8rem;background:#261e13;border:1px solid #8a6630;border-radius:8px}
+.reboot-box p{color:#f2b866;font-size:.88rem;margin:0 0 .55rem}
+.btn-warn{background:#f2b866;color:#231707}
 @media(min-width:48rem){.layout{grid-template-columns:minmax(0,1.25fr) minmax(0,1fr)}}
 @media(max-width:30rem){.control select,.control input[type=text]{flex:1 1 10rem}.setting select{width:100%}}
 </style><main><h1>ld-endgame</h1><div class="layout">
@@ -158,26 +161,44 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <label class="check"><input type="checkbox" id="p2-cfl" disabled>Chroma-from-Luma edge sharpen</label>
 <label class="check"><input type="checkbox" id="p2-b5-wiener" disabled>Adaptive FM Luma DNR</label>
 <p id="phase2-status" class="feedback" role="status"></p></div>
-<div class="setting"><label for="dnr-ire0">Black level (NTSC setup)</label>
+<div class="setting" id="ire0-setting"><label for="dnr-ire0">Black level (NTSC setup)</label>
 <select id="dnr-ire0" disabled><option value="auto">Auto (Pedestal detect)</option><option value="0">7.5 IRE (US NTSC, Default)</option><option value="1">0 IRE (Japan NTSC-J)</option></select>
 <p id="ire0-status" class="feedback" role="status"></p></div>
 <p id="dnr-status" class="feedback" role="status"></p></section>
 <section id="correction-section" hidden><h2>RF picture correction</h2>
 <label class="check"><input type="checkbox" id="rf-correction" disabled>Reduce edge halos</label>
 <p id="correction-status" class="feedback" role="status"></p></section>
+<section id="core-section" hidden><div class="preset-head"><h2 style="margin:0">FPGA core</h2><span id="core-active-tag" class="preset-tag">NTSC 720p HD</span></div>
+<label for="core-select" style="margin-top:.75rem">Selected FPGA core</label>
+<select id="core-select" disabled><option value="ntsc">NTSC 720p HD (Default)</option></select>
+<p id="core-summary" class="hint"></p>
+<div id="core-reboot-wrap" class="reboot-box" hidden><p id="core-reboot-msg">Cold reboot required to load selected FPGA core safely before DMA drivers bind.</p>
+<button type="button" id="core-reboot-btn" class="btn-warn" disabled>Reboot &amp; load core</button></div>
+<p id="core-status" class="feedback" role="status"></p></section>
 <section id="video-section" hidden><h2>HDMI output</h2>
 <div id="rate-setting" hidden><label for="video-rate">Frame rate</label><select id="video-rate" disabled>
 <option value="0">23.976p · Film IVTC</option><option value="1">59.94p · Field rate</option></select>
 <p id="video-status" class="feedback" role="status"></p></div>
-<div class="setting" id="zoom-setting" hidden><label for="video-zoom">Aspect / Zoom (10-bit Lanczos-2)</label>
+<div class="setting" id="zoom-setting" hidden>
+<div id="zoom-720-wrap"><label for="video-zoom">Aspect / Zoom (10-bit Lanczos-2)</label>
 <select id="video-zoom" disabled><option value="0">4:3 Normal (Pillarboxed)</option>
 <option value="1">16:9 Letterbox Zoom (Widescreen)</option>
 <option value="2">16:9 Squeeze LD (Anamorphic)</option></select>
 <div id="zoom-pan-wrap" hidden><label for="zoom-vshift" style="margin-top:.65rem">Vertical subtitle pan</label>
 <div class="range-row"><input type="range" id="zoom-vshift" min="-60" max="60" step="2" value="0" disabled>
-<output id="zoom-vshift-val">0 ln</output><button type="button" id="zoom-vshift-reset" class="btn-compact" disabled>Center</button></div></div>
+<output id="zoom-vshift-val">0 ln</output><button type="button" id="zoom-vshift-reset" class="btn-compact" disabled>Center</button></div></div></div>
+<div id="direct480-wrap" hidden>
+<label for="d480-scan">SD scan mode (27.000 MHz CEA-861D)</label>
+<select id="d480-scan" disabled><option value="0">480p Progressive (720×480p · IVTC + BWDIF)</option>
+<option value="1">480i Native Interlaced (1440×480i · 1:1 Field Passthrough)</option></select>
+<label for="d480-hmode" style="margin-top:.65rem">Horizontal sampling</label>
+<select id="d480-hmode" disabled><option value="0">Rec.601 13.5 MHz (35:33 Lanczos-2 · Standard)</option>
+<option value="1">1:1 Raw 4fsc (Center 720 px · Zero Resampling)</option></select>
+<label for="d480-aspect" style="margin-top:.65rem">HDMI aspect signaling</label>
+<select id="d480-aspect" disabled><option value="0">4:3 Standard (VIC 2 / VIC 6)</option>
+<option value="2">16:9 Squeeze LD (Anamorphic · VIC 3 / VIC 7)</option></select></div>
 <p id="zoom-status" class="feedback" role="status"></p>
-<div id="wss-wrap" hidden style="margin-top:.5rem"><label class="check"><input type="checkbox" id="video-auto-squeeze" disabled>Auto-detect 16:9 Squeeze LD (Line 20 WSS)</label>
+<div id="wss-wrap" hidden style="margin-top:.5rem"><label class="check"><input type="checkbox" id="video-auto-squeeze" disabled><span id="wss-check-label">Auto-detect 16:9 Squeeze LD (Line 20 WSS)</span></label>
 <p id="wss-status" class="feedback" role="status"></p></div></div>
 <div class="setting" id="edge-mask-setting" hidden><label for="video-edge-mask">Overscan edge mask (clean blanking crop)</label>
 <select id="video-edge-mask" disabled><option value="0">Off (Full raster)</option><option value="1">Subtle (6V / 8H px)</option>
@@ -297,7 +318,7 @@ function updatePresetHighlight(){
       if(lastCti&&lastCti.requested!==p.cti)continue;
       if(lastRfEq&&(lastRfEq.mode||'off')!==p.rf_eq)continue;
       if(lastFmWb&&lastFmWb.requested!==p.fm_wb)continue;
-      if(lastPhase2&&(lastPhase2.rfsic!==p.rfsic||lastPhase2.yc_align!==p.yc_align||lastPhase2.asym_iq!==p.asym_iq||lastPhase2.cfl!==p.cfl||lastPhase2.b5_wiener!==p.b5_wiener))continue;
+      if(lastPhase2&&((!isPalCore(activeCore)&&lastPhase2.rfsic!==p.rfsic)||lastPhase2.yc_align!==p.yc_align||lastPhase2.asym_iq!==p.asym_iq||lastPhase2.cfl!==p.cfl||lastPhase2.b5_wiener!==p.b5_wiener))continue;
       matched=k;break;
     }
   }
@@ -355,13 +376,13 @@ function showDnr(state, ire0Auto){
   sc.disabled=!state||!token||dnrBusy||presetBusy;
   sd.disabled=!state||!token||dnrBusy||presetBusy;
   sm.disabled=!state||!token||dnrBusy||presetBusy;
-  si.disabled=!state||!token||dnrBusy||presetBusy;
+  si.disabled=!state||!token||dnrBusy||presetBusy||isPalCore(activeCore);
   if(!state){updatePresetHighlight();return;}
   sy.value=String(state.y_requested);
   sc.value=String(state.c_requested);
   sd.value=String(state.dehalo_requested||0);
   sm.value=String(state.rf_mtf_requested||0);
-  si.value=lastIre0Auto?'auto':String(state.ire0_requested||0);
+  si.value=isPalCore(activeCore)?'1':(lastIre0Auto?'auto':String(state.ire0_requested||0));
   const dhReq=state.dehalo_requested||0, dhApp=state.dehalo_applied||0;
   const mtfReq=state.rf_mtf_requested||0, mtfApp=state.rf_mtf_applied||0;
   const ireReq=state.ire0_requested||0, ireApp=state.ire0_applied||0;
@@ -461,8 +482,13 @@ function showFmWb(state){
   const sel=el('dnr-fm-wb');
   sel.disabled=!state||!token||fmWbBusy||presetBusy;
   if(!state){updatePresetHighlight();return;}
+  const isPal=isPalCore(activeCore);
+  if(sel.options&&sel.options.length===2){
+    sel.options[0].textContent=isPal?'Standard (5.0 MHz · PAL)':'Standard (4.6 MHz)';
+    sel.options[1].textContent=isPal?'Wideband (5.8 MHz · PAL)':'Wideband (5.4 MHz · 430 TVL)';
+  }
   sel.value=String(state.requested);
-  el('fm-wb-status').textContent=state.requested!==state.applied?'Switching…':state.applied?'5.4 MHz Wideband active':'4.6 MHz Standard';
+  el('fm-wb-status').textContent=state.requested!==state.applied?'Switching…':state.applied?(isPal?'5.8 MHz Wideband active':'5.4 MHz Wideband active'):(isPal?'5.0 MHz Standard':'4.6 MHz Standard');
   updatePresetHighlight();
 }
 el('dnr-fm-wb').addEventListener('change',async()=>{
@@ -481,10 +507,11 @@ let p2Busy=false, p2Revision=0;
 const p2Ids=['p2-rfsic','p2-yc-align','p2-asym-iq','p2-cfl','p2-b5-wiener'];
 function showPhase2(state){
   lastPhase2=state;
+  const isPal=isPalCore(activeCore);
   el('phase2-setting').hidden=!state;
-  for(const id of p2Ids)el(id).disabled=!state||!token||p2Busy||presetBusy;
+  for(const id of p2Ids)el(id).disabled=!state||!token||p2Busy||presetBusy||(id==='p2-rfsic'&&isPal);
   if(!state){updatePresetHighlight();return;}
-  el('p2-rfsic').checked=Boolean(state.rfsic);
+  el('p2-rfsic').checked=isPal?false:Boolean(state.rfsic);
   el('p2-yc-align').checked=Boolean(state.yc_align);
   el('p2-asym-iq').checked=Boolean(state.asym_iq);
   el('p2-cfl').checked=Boolean(state.cfl);
@@ -493,7 +520,7 @@ function showPhase2(state){
   const ycStr=`Y/C ${ycSign}${state.yc_shift_px.toFixed(2)} px${state.yc_locked?' (locked)':''}`;
   const b5Str=`Noise floor ${state.b5_noise_ire.toFixed(2)} IRE (s=${state.b5_slope})`;
   const carr=(state.carr_l_ok?'L':'')+(state.carr_l_ok&&state.carr_r_ok?'+':'')+(state.carr_r_ok?'R':'');
-  const sicStr=state.rfsic?(state.lms_locked?`RF-SIC locked (${carr||'—'})`:state.rfsic_active?`RF-SIC training (${carr||'—'})`:'RF-SIC waiting'):'RF-SIC off';
+  const sicStr=isPal?'RF-SIC N/A (PAL)':(state.rfsic?(state.lms_locked?`RF-SIC locked (${carr||'—'})`:state.rfsic_active?`RF-SIC training (${carr||'—'})`:'RF-SIC waiting'):'RF-SIC off');
   el('phase2-status').textContent=`${ycStr} · ${b5Str} · ${sicStr}`;
   if(lastCti&&!ctiBusy&&!presetBusy)showCti(lastCti);
   updatePresetHighlight();
@@ -504,7 +531,7 @@ async function applyPhase2(){
     const r=await fetch('/api/video-phase2',{method:'POST',
       headers:{'Content-Type':'application/json','X-Endgame-Token':token},
       body:JSON.stringify({
-        rfsic:el('p2-rfsic').checked?1:0,
+        rfsic:isPalCore(activeCore)?(lastPhase2?lastPhase2.rfsic:0):(el('p2-rfsic').checked?1:0),
         yc_align:el('p2-yc-align').checked?1:0,
         asym_iq:el('p2-asym-iq').checked?1:0,
         cfl:el('p2-cfl').checked?1:0,
@@ -513,7 +540,7 @@ async function applyPhase2(){
     if(!r.ok)throw Error();
     showPhase2(await r.json());
   }catch(e){el('phase2-status').textContent='Could not apply Advanced PQ settings.';}
-  finally{p2Revision++;p2Busy=false;for(const id of p2Ids)el(id).disabled=!token;updatePresetHighlight();}
+  finally{p2Revision++;p2Busy=false;const isPal=isPalCore(activeCore);for(const id of p2Ids)el(id).disabled=!token||(id==='p2-rfsic'&&isPal);updatePresetHighlight();}
 }
 for(const id of p2Ids)el(id).addEventListener('change',applyPhase2);
 const healthHist=[];
@@ -581,7 +608,9 @@ function showSignalHealth(s){
     ySub.className='health-sub'+(!p2.yc_align?' muted':p2.yc_locked?'':' warn');
   }else{yVal.textContent='—';ySub.textContent='Unavailable';ySub.className='health-sub muted';}
   const rVal=el('h-rfsic'), rSub=el('h-rfsic-sub');
-  if(p2){
+  if(isPalCore(activeCore)){
+    rVal.textContent='N/A (PAL)';rSub.textContent='NTSC-only · PAL >67 dB stopband';rSub.className='health-sub muted';
+  }else if(p2){
     const carr=(p2.carr_l_ok?'L':'')+(p2.carr_l_ok&&p2.carr_r_ok?'+':'')+(p2.carr_r_ok?'R':'');
     if(!p2.rfsic){rVal.textContent='Off';rSub.textContent='Bypass';rSub.className='health-sub muted';}
     else if(p2.lms_locked){rVal.textContent=`Locked (${carr||'—'})`;rSub.textContent=`L ${p2.wl_mag_ire.toFixed(1)} · R ${p2.wr_mag_ire.toFixed(1)} IRE`;rSub.className='health-sub';}
@@ -611,7 +640,7 @@ function showSignalHealth(s){
     const pVal=el('h-ped'), pSub=el('h-ped-sub');
     pVal.textContent=(vh.ped_valid?`${vh.ped_min_ire.toFixed(2)} IRE`:'No dark ref')+` · ${vh.avi_label}`;
     const ireApp=vh.auto_ire0?vh.auto_ire0.applied_ire0:(lastDnr?lastDnr.ire0_applied:0);
-    pSub.textContent=vh.ire0_auto?`Auto → ${ireApp?'0 IRE NTSC-J':'7.5 IRE US'}`:`Manual ${ireApp?'0 IRE NTSC-J':'7.5 IRE US'}`;
+    pSub.textContent=isPalCore(activeCore)?'0 IRE (PAL standard)':(vh.ire0_auto?`Auto → ${ireApp?'0 IRE NTSC-J':'7.5 IRE US'}`:`Manual ${ireApp?'0 IRE NTSC-J':'7.5 IRE US'}`);
     pSub.className='health-sub'+(vh.ped_valid?'':' muted');
     updateIre0Status();
   }else{pedCard.hidden=true;}
@@ -806,9 +835,101 @@ function showLipSync(s,rev){
   st.textContent=ms===0?'Default A/V sync (0 ms).':'Audio shifted '+(ms>0?'+'+ms+' ms later':ms+' ms earlier')+' (live).';
 }
 let zoomBusy=false, zoomRevision=0, zoomError='', zoomDragging=false;
+let activeCore='ntsc', coreBusy=false, coreRevision=0, coreError='', rebootWaitingTarget='';
+function isPalCore(n){return n==='pal'||n==='pal_direct576'||(typeof n==='string'&&n.startsWith('pal_'));}
+function applyCoreLabels(){
+  const isPal=isPalCore(activeCore);
+  const pref=el('preference');
+  if(pref&&pref.options&&pref.options.length>=1){
+    pref.options[0].textContent=isPal?'Auto (DTS / Digital / Analog)':'Auto (AC-3 / DTS / Digital / Analog)';
+  }
+  const wLbl=el('wss-check-label');
+  if(wLbl)wLbl.textContent=isPal?'Auto-detect 16:9 Anamorphic (Line 23 WSS)':'Auto-detect 16:9 Squeeze LD (Line 20 WSS)';
+  const ireSt=el('ire0-status');
+  if(isPal&&ireSt){ireSt.textContent='PAL uses fixed 0 IRE black level (no 7.5 IRE setup).';}
+}
+function showCore(c){
+  const sec=el('core-section');
+  if(!c||!Array.isArray(c.installed)||(c.installed.length<=1&&!c.pending_reboot&&c.active==='ntsc'&&!rebootWaitingTarget)){sec.hidden=true;activeCore=(c&&c.active)||'ntsc';applyCoreLabels();return;}
+  sec.hidden=false;
+  activeCore=c.active||'ntsc';
+  applyCoreLabels();
+  if(rebootWaitingTarget&&c.active===rebootWaitingTarget){rebootWaitingTarget='';coreError='';}
+  el('core-active-tag').textContent=c.active_label||c.active;
+  const sel=el('core-select'), list=Array.isArray(c.cores)?c.cores:[];
+  const sig=list.map(x=>x.name+':'+(x.label||x.name)).join('|');
+  if(sel.dataset.sig!==sig){
+    sel.dataset.sig=sig;
+    sel.innerHTML='';
+    for(const item of list){
+      const o=document.createElement('option');
+      o.value=item.name;o.textContent=item.label||item.name;
+      sel.appendChild(o);
+    }
+  }
+  sel.value=c.selected||c.active;
+  sel.disabled=!token||coreBusy||Boolean(rebootWaitingTarget);
+  const chosen=list.find(x=>x.name===sel.value);
+  el('core-summary').textContent=(chosen&&chosen.summary)||'';
+  const rWrap=el('core-reboot-wrap'), rBtn=el('core-reboot-btn');
+  rWrap.hidden=!c.pending_reboot&&!rebootWaitingTarget;
+  rBtn.disabled=!token||coreBusy||Boolean(rebootWaitingTarget);
+  if(rebootWaitingTarget){
+    el('core-reboot-msg').textContent='Rebooting DE25-Nano (~20 s)… waiting for '+rebootWaitingTarget+' core to come online.';
+  }else if(c.pending_reboot){
+    el('core-reboot-msg').textContent='Armed '+(c.selected_label||c.selected)+' for next cold boot. Active core remains '+(c.active_label||c.active)+' until reboot.';
+  }
+  el('core-status').textContent=coreError||(rebootWaitingTarget?'Reconnecting automatically…':(c.pending_reboot?'':'Active FPGA core: '+(c.active_label||c.active)+'.'));
+}
+el('core-select').addEventListener('change',async()=>{
+  const want=el('core-select').value;
+  coreRevision++;coreBusy=true;coreError='';
+  el('core-select').disabled=true;el('core-status').textContent='Verifying SHA-256 & arming FPGA core…';
+  try{
+    const r=await fetch('/api/fpga-core',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({core:want})});
+    const body=await r.json().catch(()=>({}));
+    if(!r.ok)throw Error(body.error||'Could not select FPGA core.');
+    showCore(body);
+  }catch(e){coreError=e.message||'Could not select FPGA core.';el('core-status').textContent=coreError;}
+  finally{coreRevision++;coreBusy=false;el('core-select').disabled=!token||Boolean(rebootWaitingTarget);}
+});
+el('core-reboot-btn').addEventListener('click',async()=>{
+  if(!confirm('Reboot DE25-Nano now to load the selected FPGA core?'))return;
+  coreRevision++;coreBusy=true;coreError='';
+  el('core-reboot-btn').disabled=true;el('core-select').disabled=true;
+  try{
+    const r=await fetch('/api/reboot',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:'{}'});
+    const body=await r.json().catch(()=>({}));
+    if(!r.ok)throw Error(body.error||'Reboot declined.');
+    rebootWaitingTarget=body.selected||el('core-select').value;
+    el('core-reboot-msg').textContent='Rebooting DE25-Nano (~20 s)… page will reconnect automatically.';
+    el('core-status').textContent='Device is rebooting into '+(body.selected_label||rebootWaitingTarget)+'…';
+  }catch(e){coreError=e.message||'Could not start reboot.';el('core-status').textContent=coreError;el('core-reboot-btn').disabled=!token;}
+  finally{coreRevision++;coreBusy=false;}
+});
+async function applyDirect480(){
+  zoomRevision++;zoomBusy=true;zoomError='';
+  const scan=Number(el('d480-scan').value), hmode=Number(el('d480-hmode').value), aspect=Number(el('d480-aspect').value);
+  for(const id of ['d480-scan','d480-hmode','d480-aspect'])el(id).disabled=true;
+  el('zoom-status').textContent='Applying at next VBLANK…';
+  try{
+    const r=await fetch('/api/direct480',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({scan,hmode,aspect})});
+    if(!r.ok)throw Error();
+    showZoom(await r.json());
+  }catch(e){zoomError='Could not apply Direct 480 output settings.';el('zoom-status').textContent=zoomError;}
+  finally{zoomRevision++;zoomBusy=false;for(const id of ['d480-scan','d480-hmode','d480-aspect'])el(id).disabled=!token;}
+}
+for(const id of ['d480-scan','d480-hmode','d480-aspect'])el(id).addEventListener('change',applyDirect480);
 async function applyZoom(mode,vshift){
   zoomRevision++;zoomBusy=true;zoomError='';
-  const vstart=Math.max(0,Math.min(120,60+vshift));
+  const isPal=isPalCore(activeCore), vMax=isPal?72:120, vDef=isPal?36:60, vStep=isPal?2:1;
+  const vstart=Math.max(0,Math.min(vMax,vDef+Math.round(vshift/vStep)));
   el('zoom-status').textContent='Applying at next frame…';
   try{
     const r=await fetch('/api/video-zoom',{method:'POST',
@@ -835,15 +956,41 @@ function showZoom(z){
   const wrap=el('zoom-setting');
   if(!z){wrap.hidden=true;return;}
   wrap.hidden=false;
-  const sel=el('video-zoom'), rng=el('zoom-vshift'), rst=el('zoom-vshift-reset'), st=el('zoom-status');
+  const st=el('zoom-status'), isD480=(activeCore==='direct480');
+  el('zoom-720-wrap').hidden=isD480;
+  el('direct480-wrap').hidden=!isD480;
+  const emOpts=el('video-edge-mask').options;
+  if(emOpts&&emOpts.length===4){
+    emOpts[1].textContent=isD480?'Subtle (4V / 6H px)':'Subtle (6V / 8H px)';
+    emOpts[2].textContent=isD480?'Standard (8V / 12H px)':'Standard (12V / 16H px)';
+    emOpts[3].textContent=isD480?'Wide (12V / 18H px)':'Wide (18V / 24H px)';
+  }
+  if(isD480){
+    const scReq=z.vstart_requested&1, hmReq=(z.vstart_requested>>1)&1, asReq=(z.mode_requested===2)?2:0;
+    const scApp=z.vstart_applied&1,   hmApp=(z.vstart_applied>>1)&1,   asApp=(z.mode_applied===2)?2:0;
+    el('d480-scan').value=String(scReq);
+    el('d480-hmode').value=String(hmReq);
+    el('d480-aspect').value=String(asReq);
+    for(const id of ['d480-scan','d480-hmode','d480-aspect'])el(id).disabled=!token||zoomBusy;
+    if(zoomError){st.textContent=zoomError;return;}
+    const pend=z.mode_requested!==z.mode_applied||(z.vstart_requested&3)!==(z.vstart_applied&3);
+    const vic=scApp?(asApp===2?'1440×480i · 16:9 VIC 7':'1440×480i · 4:3 VIC 6'):(asApp===2?'720×480p · 16:9 VIC 3':'720×480p · 4:3 VIC 2');
+    const hmTxt=hmApp?'1:1 Raw 4fsc':'Rec.601 13.5 MHz';
+    st.textContent=pend?'Switching at next VBLANK…':(vic+' · '+hmTxt+' @ 27.000 MHz');
+    return;
+  }
+  const sel=el('video-zoom'), rng=el('zoom-vshift'), rst=el('zoom-vshift-reset');
+  const isPal=isPalCore(activeCore);
+  const vMax=Number(z.vstart_max??(isPal?72:120)), vDef=Number(z.vstart_default??(isPal?36:60)), vStep=Number(z.vstart_step_lines??(isPal?2:1));
+  rng.min=String(-(vDef*vStep));rng.max=String((vMax-vDef)*vStep);rng.step='2';
   sel.disabled=!token||zoomBusy;rng.disabled=!token||zoomBusy;
   sel.value=String(z.mode_requested);
-  const sh=(z.vstart_requested-60);
+  const sh=(z.vstart_requested-vDef)*vStep;
   if(!zoomDragging){rng.value=String(sh);el('zoom-vshift-val').textContent=(sh>0?'+':'')+sh+' ln';}
   el('zoom-pan-wrap').hidden=(z.mode_requested!==1);
   rst.disabled=!token||zoomBusy||sh===0;
   if(zoomError){st.textContent=zoomError;return;}
-  const names=['4:3 Normal (960×720)','16:9 Letterbox Zoom (1280×720)','16:9 Squeeze LD (1280×720)'];
+  const names=isPal?['4:3 Normal (960×720p50)','16:9 Letterbox Zoom (1280×720p50)','16:9 Anamorphic / WSS (1280×720p50)']:['4:3 Normal (960×720)','16:9 Letterbox Zoom (1280×720)','16:9 Squeeze LD (1280×720)'];
   const pend=z.mode_requested!==z.mode_applied||z.vstart_requested!==z.vstart_applied;
   st.textContent=pend?'Switching at next frame…':(names[z.mode_applied]||'4:3')+(z.mode_applied===1&&sh!==0?' · pan '+(sh>0?'+':'')+sh+' ln':'');
 }
@@ -961,10 +1108,12 @@ function showWss(state){
   if(!state){wrap.hidden=true;return;}
   wrap.hidden=false;box.disabled=!token||wssBusy;box.checked=Boolean(state.auto_squeeze);
   if(wssError){st.textContent=wssError;return;}
+  const isPal=(state.standard==='pal_line23')||isPalCore(activeCore);
+  const ln=isPal?'Line 23 WSS':'Line 20 WSS';
   if(state.valid){
-    st.textContent='Line 20 WSS: '+state.summary+(state.auto_engaged?' (auto-engaged)':'');
+    st.textContent=ln+': '+state.summary+(state.auto_engaged?' (auto-engaged)':'');
   }else{
-    st.textContent=state.auto_squeeze?'Monitoring Line 20 WSS for 16:9 Squeeze LD.':'Auto-detect off.';
+    st.textContent=state.auto_squeeze?('Monitoring '+ln+' for '+(isPal?'16:9 anamorphic PAL.':'16:9 Squeeze LD.')):'Auto-detect off.';
   }
 }
 el('video-auto-squeeze').addEventListener('change',async()=>{
@@ -985,7 +1134,8 @@ function showDeint(state){
   btn.disabled=!state||!token||deintBusy;
   if(!state){modeEl.textContent='Unavailable';cntEl.textContent='—';return;}
   if(!state.active){modeEl.textContent='Idle';}
-  else if(state.mode==='ivtc'){modeEl.textContent='IVTC (2:3 film)';}
+  else if(state.mode==='480i'){modeEl.textContent='480i Native Interlaced (1:1)';}
+  else if(state.mode==='ivtc'){modeEl.textContent=isPalCore(activeCore)?'IVTC (2:2 film · 25p)':'IVTC (2:3 film)';}
   else{modeEl.textContent=state.cadence_locked?'BWDIF (combing guard)':'BWDIF';}
   cntEl.textContent=String(state.bwdif_fallbacks)+(state.bwdif_fallbacks>=65535?' (max)':'');
 }
@@ -1001,8 +1151,9 @@ el('reset-bwdif').addEventListener('click',async()=>{
   }catch(e){el('notice').textContent='Could not reset BWDIF fallback counter.';}
   finally{deintRevision++;deintBusy=false;btn.disabled=!token;}
 });
-async function refresh(){const request=++refreshVersion,versions=controls.map(c=>c.revision()),revision=correctionRevision,dnrRev=dnrRevision,ctiRev=ctiRevision,rfEqRev=rfEqRevision,fmWbRev=fmWbRevision,p2Rev=p2Revision,ac3Rev=ac3OutRevision,dtsRev=dtsOutRevision,cxRev=cxRevision,chRev=chRevision,lsRev=lsRevision,zRev=zoomRevision,deintRev=deintRevision,osdRev=osdRevision,ccRev=ccRevision,emRev=edgeMaskRevision,wssRev=wssRevision;try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error();
+async function refresh(){const request=++refreshVersion,versions=controls.map(c=>c.revision()),revision=correctionRevision,dnrRev=dnrRevision,ctiRev=ctiRevision,rfEqRev=rfEqRevision,fmWbRev=fmWbRevision,p2Rev=p2Revision,ac3Rev=ac3OutRevision,dtsRev=dtsOutRevision,cxRev=cxRevision,chRev=chRevision,lsRev=lsRevision,zRev=zoomRevision,cRev=coreRevision,deintRev=deintRevision,osdRev=osdRevision,ccRev=ccRevision,emRev=edgeMaskRevision,wssRev=wssRevision;try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error();
 const s=await r.json();if(request!==refreshVersion)return;token=s.token;showCpu(s.cpu_percent);
+if(!coreBusy&&cRev===coreRevision)showCore(s.fpga_core);
 controls.forEach((c,i)=>c.show(s,versions[i]));
 showAc3Output(s,ac3Rev);
 showDtsOutput(s,dtsRev);
@@ -1033,10 +1184,10 @@ el('selected').textContent=s.selected?(s.selected==='digital'?'Digital':s.select
 el('vbi').textContent=s.vbi?s.vbi.summary:'Unavailable';
 el('state').textContent=s.state;for(const k of ['analog','digital','ac3','dts'])el(k).textContent=(s.sources[k]&&s.sources[k].reason)||'Unknown';
 el('notice').textContent=s.switching_available?s.message:'Playback status is unavailable. Audio preferences can still be saved.';}catch(e){if(request!==refreshVersion)return;token=null;showCpu({});
-for(const id of ['preference','save','ac3-output','dts-output','analog-cx','analog-channel','lip-sync','lip-sync-reset','resampler','analog-resampler','ethadc-save','video-rate','video-zoom','zoom-vshift','zoom-vshift-reset','video-auto-squeeze','video-edge-mask','rf-correction','preset-default','preset-noisy_clv','preset-animation','preset-raw','dnr-y','dnr-c','dnr-cti','dnr-dehalo','dnr-rf-mtf','dnr-rf-eq','dnr-fm-wb','p2-rfsic','p2-yc-align','p2-asym-iq','p2-cfl','p2-b5-wiener','dnr-ire0','reset-bwdif','reset-health','video-osd','video-cc'])el(id).disabled=true;
+for(const id of ['preference','save','ac3-output','dts-output','analog-cx','analog-channel','lip-sync','lip-sync-reset','resampler','analog-resampler','ethadc-save','core-select','core-reboot-btn','video-rate','video-zoom','zoom-vshift','zoom-vshift-reset','d480-scan','d480-hmode','d480-aspect','video-auto-squeeze','video-edge-mask','rf-correction','preset-default','preset-noisy_clv','preset-animation','preset-raw','dnr-y','dnr-c','dnr-cti','dnr-dehalo','dnr-rf-mtf','dnr-rf-eq','dnr-fm-wb','p2-rfsic','p2-yc-align','p2-asym-iq','p2-cfl','p2-b5-wiener','dnr-ire0','reset-bwdif','reset-health','video-osd','video-cc'])el(id).disabled=true;
 for(const id of ['ac3-output-status','dts-output-status','analog-cx-status','analog-channel-status','lip-sync-status','resampler-status','analog-resampler-status','video-status','zoom-status','wss-status','edge-mask-status','ethadc-status','correction-status','preset-status','dnr-status','cti-status','rf-eq-status','fm-wb-status','phase2-status','osd-status','cc-status'])el(id).textContent='Status unavailable.';
-el('state').textContent='Disconnected';el('rf-source').textContent='Unknown';el('selected').textContent='Unknown';el('vbi').textContent='Unknown';el('deint').textContent='Unknown';el('bwdif-fallbacks').textContent='—';for(const k of ['analog','digital','ac3','dts'])el(k).textContent='Unknown';
-el('notice').textContent='Cannot reach the device. Status is unavailable.';}}
+el('state').textContent=rebootWaitingTarget?'Rebooting…':'Disconnected';el('rf-source').textContent='Unknown';el('selected').textContent='Unknown';el('vbi').textContent='Unknown';el('deint').textContent='Unknown';el('bwdif-fallbacks').textContent='—';for(const k of ['analog','digital','ac3','dts'])el(k).textContent='Unknown';
+el('notice').textContent=rebootWaitingTarget?('Rebooting into '+rebootWaitingTarget+' FPGA core… reconnecting automatically.'):'Cannot reach the device. Status is unavailable.';}}
 el('preference').addEventListener('change',()=>{sourceDirty=true;el('save').disabled=!token;el('source-feedback').textContent='Unsaved change.';});
 el('form').addEventListener('submit',async e=>{e.preventDefault();savingSource=true;el('save').disabled=true;el('preference').disabled=true;
 try{const r=await fetch('/api/preference',{method:'POST',headers:{'Content-Type':'application/json','X-Endgame-Token':token},

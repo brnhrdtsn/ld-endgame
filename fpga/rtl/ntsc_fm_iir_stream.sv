@@ -1,6 +1,8 @@
 // Isolated stream adapter: 96-sample support mask, exact indices and provenance.
 // Preserve FIR startup index and EOF count (last source index minus 64).
-module ntsc_fm_iir_stream(
+module ntsc_fm_iir_stream #(
+ parameter bit PAL_MODE = 1'b0
+)(
  input wire clk,reset,finish,
  input wire in_valid,output wire in_ready,
  input wire signed [23:0] in_sample,input wire in_good,in_original_good,in_repaired,
@@ -54,7 +56,7 @@ module ntsc_fm_iir_stream(
  assign drain_idle=complete&&!out_valid;
  assign fault=broken||engine_fault;
  wire [8:0] output_mod=source_mod>=9'd64 ? source_mod-9'd64 : source_mod+9'd256;
- ntsc_fm_iir_local engine(.clk,.reset(engine_reset),.epoch_valid(!booted&&!complete),.epoch_ready,
+ ntsc_fm_iir_local #(.PAL_MODE(PAL_MODE)) engine(.clk,.reset(engine_reset),.epoch_valid(!booted&&!complete),.epoch_ready,
   .capture_valid(capture),.capture_data(sample_data),.capture_good(1'b1),
   .out_valid(engine_valid),.out_ready(engine_ready),.out_data(engine_data),.out_good(engine_good),.fault(engine_fault),.history_level,
   .wideband,.wideband_applied);

@@ -214,19 +214,67 @@ WSS_CGMS_MODES = {
 }
 
 
-def decode_wss_word(data14: int, valid: bool = True, seq: int = 0) -> Dict[str, Any]:
-    """Decode IEC 61880 / EIAJ CPR-1204 Line 20 14-bit WSS/CGMS-A payload."""
+PAL_WSS_ASPECT_MODES = {
+    0x8: ("4:3", "4:3 Full Format", False, False),
+    0x1: ("14:9_letterbox", "14:9 Letterbox", False, True),
+    0x2: ("14:9_letterbox_top", "14:9 Letterbox Top", False, True),
+    0xB: ("16:9_letterbox", "16:9 Letterbox", False, True),
+    0x4: ("16:9_letterbox_top", "16:9 Letterbox Top", False, True),
+    0xD: ("gt16:9_letterbox", ">16:9 Letterbox", False, True),
+    0xE: ("14:9_full", "14:9 Full Format", False, False),
+    0x7: ("16:9_squeeze", "16:9 Anamorphic (WSS)", True, False),
+}
+
+
+def decode_wss_word(data14: int, valid: bool = True, seq: int = 0, *, pal: bool = False) -> Dict[str, Any]:
+    """Decode NTSC Line 20 (IEC 61880 / CGMS-A) or PAL Line 23 (ITU-R BT.1119) 14-bit WSS payload."""
     if not valid:
         return {
             "valid": False,
             "seq": seq,
             "raw": 0,
+            "standard": "pal_line23" if pal else "ntsc_line20",
             "aspect": None,
             "is_squeeze": False,
             "is_letterbox": False,
             "cgms": None,
             "aps": 0,
             "summary": "None",
+        }
+    if pal:
+        g1 = data14 & 0xF
+        aspect, label, is_squeeze, is_letterbox = PAL_WSS_ASPECT_MODES.get(
+            g1, ("reserved", "Unknown", False, False)
+        )
+        film_mode = bool((data14 >> 4) & 1)
+        teletext_sub = bool((data14 >> 8) & 1)
+        surround = bool((data14 >> 11) & 1)
+        copyright_bit = bool((data14 >> 12) & 1)
+        copy_restricted = bool((data14 >> 13) & 1)
+        cgms = "Copy Restricted" if copy_restricted else ("Copyright" if copyright_bit else "Copy Freely")
+        parts = [label]
+        if film_mode:
+            parts.append("Film")
+        if teletext_sub:
+            parts.append("Teletext Sub")
+        if surround:
+            parts.append("Surround")
+        if copy_restricted:
+            parts.append("Copy Restricted")
+        return {
+            "valid": True,
+            "seq": seq,
+            "raw": data14 & 0x3FFF,
+            "standard": "pal_line23",
+            "aspect": aspect,
+            "is_squeeze": is_squeeze,
+            "is_letterbox": is_letterbox,
+            "film_mode": film_mode,
+            "teletext_sub": teletext_sub,
+            "surround": surround,
+            "cgms": cgms,
+            "aps": 0,
+            "summary": " · ".join(parts),
         }
     word_a = data14 & 0x3
     word_b = (data14 >> 2) & 0xF
@@ -247,6 +295,7 @@ def decode_wss_word(data14: int, valid: bool = True, seq: int = 0) -> Dict[str, 
         "valid": True,
         "seq": seq,
         "raw": data14 & 0x3FFF,
+        "standard": "ntsc_line20",
         "aspect": aspect,
         "is_squeeze": aspect == "16:9_squeeze",
         "is_letterbox": aspect == "4:3_letterbox",
@@ -256,7 +305,7 @@ def decode_wss_word(data14: int, valid: bool = True, seq: int = 0) -> Dict[str, 
     }
 
 
-def parse_wss_sysfs(text: str) -> Optional[Dict[str, Any]]:
+def parse_wss_sysfs(text: str, *, pal: bool = False) -> Optional[Dict[str, Any]]:
     """Parse `/sys/.../video_wss` (`<valid> <seq> <data_hex>`)."""
     try:
         parts = text.strip().split()
@@ -265,6 +314,6 @@ def parse_wss_sysfs(text: str) -> Optional[Dict[str, Any]]:
         valid = bool(int(parts[0], 10))
         seq = int(parts[1], 10)
         data14 = int(parts[2], 16)
-        return decode_wss_word(data14, valid=valid, seq=seq)
+        return decode_wss_word(data14, valid=valid, seq=seq, pal=pal)
     except ValueError:
         return None

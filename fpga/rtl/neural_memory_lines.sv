@@ -4,11 +4,12 @@
 // reset of this block AND its AXI subordinate. They are not runtime flushes.
 module neural_memory_lines #(
  parameter integer WIDTH=752,ROWS=240,PX_BITS=8,
- parameter bit     YCBCR10=1'b0
+ parameter bit     YCBCR10=1'b0,
+ localparam integer ROW_W = (ROWS > 256) ? 9 : 8
 )(
  input logic clk,pixel_clk,reset,pixel_reset,memory_ready,quiesce,
  input wire save_luma,input logic line_valid,output logic line_ready,
- input logic [3:0] line_bank,input logic [7:0] line_row,
+ input logic [3:0] line_bank,input logic [ROW_W-1:0] line_row,
  input logic pixel_valid,output logic pixel_ready,input logic [1+3*PX_BITS:0] pixel_data,
  input logic abort_line,
  input logic seal_valid,output logic seal_ready,
@@ -17,7 +18,7 @@ module neural_memory_lines #(
  input logic fetch_valid,output logic fetch_ready,
  input logic [3:0] fetch_bank,fetch_opposite,
  input logic fetch_neural,fetch_parity,fetch_neighbour_good,
- input logic [1:0] fetch_slot,input logic [7:0] fetch_row,
+ input logic [1:0] fetch_slot,input logic [ROW_W-1:0] fetch_row,
  input logic [63:0] fetch_tag,
  output logic fetch_done,fetch_good,output logic [1:0] done_slot,
  output logic [63:0] done_tag,input logic fetch_ack,
@@ -39,12 +40,16 @@ module neural_memory_lines #(
 );
  localparam integer BEATS=WIDTH/8;
  localparam integer PIX_W=2+3*PX_BITS;
+ localparam bit     PAL_MAP = (ROWS > 256) || (WIDTH > 800);
+ localparam integer CAP_BEAT_W = (WIDTH > 800) ? 8 : 7;
+ localparam integer CAP_ADDR_W = (WIDTH > 800) ? 10 : 9;
+ localparam integer CAP_DEPTH  = (WIDTH > 800) ? 1024 : 512;
  assign awsize=5;assign arsize=5;assign awburst=1;assign arburst=1;
  assign awid=0;assign arid=0;assign wstrb='1;
  // synthesis translate_off
  initial if(WIDTH<8||WIDTH>1024||WIDTH%8) $fatal(1,"WIDTH must be 8..1024 and divisible by eight");
  // synthesis translate_on
- // BE-3a: Half-beat 2-line ping-pong capture_ram (4 x 512x32 = 4 M20Ks instead of 8 M20Ks = -4 M20Ks, -50 ALMs!).
+ // BE-3a: Half-beat 2-line ping-pong capture_ram (4 x 512x32 = 4 M20Ks NTSC; 4 x 1024x32 PAL).
  logic [1:0] queued;
  logic head,tail;logic collecting;
  logic [9:0] capture_x;
@@ -52,7 +57,7 @@ module neural_memory_lines #(
  logic sealing,write_bad;
  typedef enum logic [2:0] {W_IDLE,W_LOAD0,W_LOAD1,W_SEND,W_RESP,W_HALT} ws_t;
  ws_t ws;
- logic [6:0] write_offset,write_beat;
+ logic [CAP_BEAT_W-1:0] write_offset,write_beat;
  logic [4:0] write_count;
  logic [31:0] lane_q[0:3];
  logic [127:0] write_lo;
@@ -62,13 +67,18 @@ module neural_memory_lines #(
  logic [6:0] read_offset,read_beat;logic [4:0] read_count;
  logic read_bad;
  logic [1:0] role;logic [3:0] raw_bank,opposite_bank;logic neural,neighbour_good;
- logic [7:0] row,neighbour_row;
+ logic [ROW_W-1:0] row,neighbour_row;
  wire [6:0] role_beats=7'(BEATS);
+ function automatic [29:0] raw_row_address(input logic [3:0] b, input logic [ROW_W-1:0] rw);
+  if (PAL_MAP) raw_row_address = {4'h2, b, 9'(rw), 13'd0};
+  else         raw_row_address = {6'd0, b, 8'(rw), 12'd0};
+ endfunction
  function automatic [29:0] base_address(input logic[1:0] r);
   case(r)
-   0:base_address={6'd0,raw_bank,row,12'd0};
-   1:base_address={(neural?6'd0:6'h10),opposite_bank,row,12'd0};
-   2:base_address={6'd0,opposite_bank,row,12'd0};
+   0:base_address=raw_row_address(raw_bank,row);
+   1:base_address=PAL_MAP ? {(neural?4'h2:4'h3),opposite_bank,9'(row),13'd0}
+                          : {(neural?6'd0:6'h10),opposite_bank,8'(row),12'd0};
+   2:base_address=raw_row_address(opposite_bank,row);
    3:base_address=30'h0800000+{8'd0,raw_bank,18'd0}+{12'd0,row[7:2],12'd0};
   endcase
  endfunction
@@ -85,14 +95,14 @@ module neural_memory_lines #(
  // 800 raw pixel/flag words occupy 3200 bytes. Append 800 luma bytes
  // in the existing row and existing capture RAM. A different lane can
  // accept a packed four-pixel word while the native pixel is written.
- wire [6:0] capture_beats=save_luma?7'(BEATS+WIDTH/32):7'(BEATS);
+ wire [CAP_BEAT_W-1:0] capture_beats=save_luma?CAP_BEAT_W'(BEATS+WIDTH/32):CAP_BEAT_W'(BEATS);
  wire [7:0] capture_y=YCBCR10
   ? pixel_data[3*PX_BITS-1 -: 8]
   : 8'(({2'd0,pixel_data[23:16]}+{1'b0,pixel_data[15:8],1'b0}+
         {2'd0,pixel_data[7:0]}+10'd2)>>2);
  logic [23:0] recent_luma;
  logic [31:0] luma_word;
- logic [8:0] luma_address;
+ logic [CAP_ADDR_W-1:0] luma_address;
  logic [1:0] luma_lane;
  logic pending_luma;
  wire emit_luma=pending_luma&&(!capture_accept||luma_lane!=capture_x[1:0]);
@@ -104,23 +114,23 @@ module neural_memory_lines #(
     recent_luma<={capture_y,recent_luma[23:8]};
     if(&capture_x[1:0])begin
      pending_luma<=1;luma_word<={capture_y,recent_luma};
-     luma_address<={tail,7'(BEATS)+7'(capture_x[9:5]),capture_x[4]};
+     luma_address<={tail,(CAP_BEAT_W'(BEATS)+CAP_BEAT_W'(capture_x[9:5])),capture_x[4]};
      luma_lane<=capture_x[3:2];
     end
    end
   end
  end
- wire [8:0] capture_address={tail,capture_x[9:2]};
- wire [8:0] write_address={head,write_offset+write_beat,(ws==W_LOAD1)};
+ wire [CAP_ADDR_W-1:0] capture_address = (WIDTH > 800) ? {tail,1'b0,capture_x[9:2]} : {tail,capture_x[9:2]};
+ wire [CAP_ADDR_W-1:0] write_address   = {head,(write_offset+write_beat),(ws==W_LOAD1)};
  wire [8:0] display_address={read_slot,read_offset+read_beat};
  wire [8:0] pixel_address={cache_slot,cache_x[9:3]};
- // Four narrow 512x32 RAM lanes: each 256-bit AXI beat reads low 128b on W_LOAD0 then high 128b on W_LOAD1.
+ // Four narrow 512x32 (NTSC) / 1024x32 (PAL) RAM lanes: each 256-bit AXI beat reads low 128b on W_LOAD0 then high 128b on W_LOAD1.
  wire capture_read_en=(ws==W_LOAD0)||(ws==W_LOAD1);
  for(genvar lane=0;lane<4;lane++) begin: ram_lanes
-  (* ramstyle="M20K, no_rw_check" *) logic [31:0] memory[0:511];
+  (* ramstyle="M20K, no_rw_check" *) logic [31:0] memory[0:CAP_DEPTH-1];
   wire write_rgb=capture_accept&&capture_x[1:0]==2'(lane);
   wire write_y=emit_luma&&luma_lane==2'(lane);
-  wire [8:0] lane_address=write_y?luma_address:capture_address;
+  wire [CAP_ADDR_W-1:0] lane_address=write_y?luma_address:capture_address;
   wire [31:0] lane_data=write_y?luma_word:32'(pixel_data);
   always_ff @(posedge clk) begin
    if(write_rgb||write_y) memory[lane_address]<=lane_data;
@@ -160,7 +170,7 @@ module neural_memory_lines #(
    if(seal_done&&seal_ack) begin seal_done<=0;write_bad<=0;end
    if(line_valid&&line_ready) begin
     collecting<=1;capture_x<=0;
-    row_address[tail]<={6'd0,line_bank,line_row,12'd0};
+    row_address[tail]<=raw_row_address(line_bank,line_row);
    end
    if(abort_line&&collecting) begin collecting<=0;write_bad<=1;end
    if(capture_accept) begin
@@ -180,14 +190,14 @@ module neural_memory_lines #(
     W_LOAD1: ws<=W_SEND;
     W_SEND: if(wready) begin
      if(wlast) ws<=W_RESP;
-     else begin write_beat<=write_beat+7'd1;ws<=W_LOAD0;end
+     else begin write_beat<=write_beat+CAP_BEAT_W'(1);ws<=W_LOAD0;end
     end
     W_RESP: if(write_response) begin
      if(bresp!=0||bid!=0) write_bad<=1;
      if(bid!=0||fault||!memory_ready) begin write_bad<=1;ws<=W_HALT;end
-     else if(write_offset+write_count==capture_beats) begin queued[head]<=0;head<=!head;ws<=W_IDLE;end
+     else if(write_offset+CAP_BEAT_W'(write_count)==capture_beats) begin queued[head]<=0;head<=!head;ws<=W_IDLE;end
      else begin
-      write_offset<=write_offset+7'(write_count);write_beat<=0;
+      write_offset<=write_offset+CAP_BEAT_W'(write_count);write_beat<=0;
       write_count<=5'((capture_beats-write_offset-write_count)>16?16:(capture_beats-write_offset-write_count));
       awaddr<=awaddr+30'(write_count*32);
       awlen<=8'(((capture_beats-write_offset-write_count)>16?16:(capture_beats-write_offset-write_count))-1);
@@ -221,10 +231,10 @@ module neural_memory_lines #(
     R_IDLE: if(fetch_valid&&fetch_ready) begin
      role<=0;raw_bank<=fetch_bank;opposite_bank<=fetch_opposite;neural<=fetch_neural;
      row<=fetch_row;neighbour_good<=fetch_neighbour_good;
-     neighbour_row<=fetch_parity?(fetch_row==0?8'd0:fetch_row-8'd1):(fetch_row==ROWS-1?fetch_row:fetch_row+8'd1);
+     neighbour_row<=fetch_parity?(fetch_row==0?ROW_W'(0):fetch_row-ROW_W'(1)):(fetch_row==ROWS-1?fetch_row:fetch_row+ROW_W'(1));
      read_slot<=fetch_slot;read_tag<=fetch_tag;cache_owned[fetch_slot]<=1;
      read_bad<=0;read_offset<=0;read_beat<=0;read_count<=5'(BEATS>16?16:BEATS);
-     araddr<={6'd0,fetch_bank,fetch_row,12'd0};arlen<=8'((BEATS>16?16:BEATS)-1);
+     araddr<=raw_row_address(fetch_bank,fetch_row);arlen<=8'((BEATS>16?16:BEATS)-1);
      arvalid<=1;rs<=R_ADDR;
     end
     R_ADDR: if(arready) begin arvalid<=0;rs<=R_DATA;end

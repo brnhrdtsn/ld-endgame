@@ -1,6 +1,8 @@
 // Single sync classifier. Its raw events still feed audio and FM repair live.
 // Only video geometry, metadata and the resampler run on the delayed timeline.
-module tbc_timing_history (
+module tbc_timing_history #(
+    parameter bit PAL_MODE = 1'b0
+) (
     input wire clk,reset,sample_valid,sample_good,input wire [23:0] sample_data,
     input wire [63:0] sample_index,sync_index,
     input wire sync_valid,sync_good,raw_break,pulse_valid,estimated,line_locked,
@@ -20,7 +22,7 @@ module tbc_timing_history (
     function automatic logic picture(input logic [63:0] index_value);
         logic [63:0] distance;
         distance=index_value-field_start;
-        return parity_known && distance>=45756 && distance<=663462;
+        return parity_known && distance>=45756 && distance<=(PAL_MODE ? 64'd791040 : 64'd663462);
     endfunction
     wire scout_active=picture(edge_index);
     wire possible_eq=eq && line_locked && picture(pulse_start);
@@ -108,7 +110,7 @@ module tbc_timing_history (
     assign timing_vertical=delayed_vertical && !(delayed_eq && covered);
     assign geometry_break=delayed_geometry || (delayed_dropout && !covered) ||
                           (video_sample && index_unavailable);
-    tbc_gap_lookahead gap(.clk,.reset,.scout_edge(edge_valid&&!weak_h),.scout_weak(weak_h),
+    tbc_gap_lookahead #(.PAL_MODE(PAL_MODE)) gap(.clk,.reset,.scout_edge(edge_valid&&!weak_h),.scout_weak(weak_h),
         .scout_measured(edge_good&&!estimated_h),.scout_locked(edge_locked),.scout_active,
         .scout_break(hard_break||(vertical&&!possible_eq)||field_valid),.scout_missed(edge_missed),
         .pulse_width(measured_width),.head_pop(delayed_edge),.scout_position({edge_index,edge_phase}),.tbc_break(geometry_break||timing_vertical||video_field),

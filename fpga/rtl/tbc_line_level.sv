@@ -1,8 +1,14 @@
-module tbc_line_level (
+module tbc_line_level #(
+    parameter bit PAL_MODE = 1'b0
+) (
     input wire clk, reset, capture, sample_good,
     input wire [2:0] write_page, output_page,
     input wire [9:0] x,
     input wire signed [23:0] sample,
+    input wire sync_tip_valid = 1'b0,
+    input wire sync_tip_good = 1'b0,
+    input wire [3:0] sync_tip_idx = 4'd0,
+    input wire signed [23:0] sync_tip_sample = 24'sd0,
     input wire launch,
     input wire [8:0] output_slot, probe_slot,
     input wire [2:0] output_field, probe_field,
@@ -11,11 +17,16 @@ module tbc_line_level (
     output logic signed [9:0] correction,
     output logic [8:0] luma_gain_q8
 );
+    localparam logic [8:0] FIRST_ACT_SLOT = PAL_MODE ? 9'd22  : 9'd21;
+    localparam logic [8:0] LAST_ACT_SLOT  = PAL_MODE ? 9'd309 : 9'd260;
+    localparam logic [9:0] PORCH_START    = PAL_MODE ? 10'd44 : 10'd116;
+    localparam logic [9:0] PORCH_END      = PAL_MODE ? 10'd59 : 10'd131;
+
     // All stored levels use 1/128 IRE. Sample only the flat sync tip and
     // post-burst porch. One accumulator serves both disjoint windows.
-    wire sync_window = x >= 16 && x < 64;
-    wire porch_window = x >= 116 && x < 132;
-    wire first_sample = x == 16 || x == 116;
+    wire sync_window = !PAL_MODE && (x >= 10'd16 && x < 10'd64);
+    wire porch_window = (x >= PORCH_START && x <= PORCH_END);
+    wire first_sample = (!PAL_MODE && x == 10'd16) || (x == PORCH_START);
     logic signed [24:0] accumulator;
     wire signed [24:0] total = (first_sample ? 25'sd0 : accumulator) + 25'($signed(sample[23:5]));
     logic window_good;
@@ -23,32 +34,55 @@ module tbc_line_level (
     logic sync_good;
     wire signed [21:0] triple = 22'((total + 25'sd245760) >>> 4);
     wire signed [20:0] porch = 21'(total >>> 4);
+    // In PAL_MODE, MAIN starts at MAIN_OFFSET=100 (past HSYNC), so 16 calibrated HSYNC-tip
+    // samples arrive on sync_tip_valid right before pixel 0 (-300/700 * 100 = -42.857 IRE -> +87771 offset).
+    logic signed [24:0] pal_sync_acc;
+    logic               pal_sync_wgood, pal_sync_ok;
+    logic signed [10:0] pal_sync_mean_r;
+    wire signed [24:0]  pal_sync_tot = ((sync_tip_idx == 4'd0) ? 25'sd0 : pal_sync_acc) + 25'($signed(sync_tip_sample[23:5]));
+    wire signed [21:0]  pal_sync_m22 = 22'((pal_sync_tot + 25'sd87779) >>> 4);
+
     // Approximate 1/3 over the accepted +/-15 IRE range (1365 = sum_{k=0..5} 4^k).
     // 6-cycle serial base-4 shift-add between x==63 and x==131 replaces 5 parallel 25b adders,
     // and MLAB inference on levels[0:5] replaces 138 FFs + 23b 6:1 mux (-95 ALMs).
     logic signed [24:0] norm_acc = 25'sd0;
     logic [2:0] norm_cnt = 3'd0;
-    wire signed [10:0] sync_mean = norm_acc[22:12] + $signed({10'd0, norm_acc[11]});
+    wire signed [10:0] sync_mean = PAL_MODE ? pal_sync_mean_r : (norm_acc[22:12] + $signed({10'd0, norm_acc[11]}));
+    wire               eff_sync_good = PAL_MODE ? pal_sync_ok : sync_good;
     (* ramstyle = "M20K, no_rw_check" *) logic [22:0] levels[0:5] = '{default: '0};
     always_ff @(posedge clk) begin
         if (reset) begin
             norm_cnt <= 3'd0;
-        end else if (capture && x == 10'd63) begin
-            norm_acc <= 25'($signed(triple[11:0]));
-            norm_cnt <= 3'd5;
-        end else if (norm_cnt != 3'd0) begin
-            norm_acc <= (norm_acc <<< 2) + 25'(sync_triple);
-            norm_cnt <= norm_cnt - 3'd1;
+            pal_sync_ok <= 1'b0;
+            pal_sync_wgood <= 1'b0;
+            pal_sync_mean_r <= 11'sd0;
+        end else begin
+            if (PAL_MODE && sync_tip_valid) begin
+                pal_sync_acc   <= pal_sync_tot;
+                pal_sync_wgood <= ((sync_tip_idx == 4'd0) || pal_sync_wgood) && sync_tip_good;
+                if (sync_tip_idx == 4'd15) begin
+                    pal_sync_mean_r <= pal_sync_m22[10:0];
+                    pal_sync_ok     <= ((sync_tip_idx == 4'd0) || pal_sync_wgood) && sync_tip_good &&
+                                       (pal_sync_m22 > -22'sd640) && (pal_sync_m22 < 22'sd640);
+                end
+            end
+            if (!PAL_MODE && capture && x == 10'd63) begin
+                norm_acc <= 25'($signed(triple[11:0]));
+                norm_cnt <= 3'd5;
+            end else if (norm_cnt != 3'd0) begin
+                norm_acc <= (norm_acc <<< 2) + 25'(sync_triple);
+                norm_cnt <= norm_cnt - 3'd1;
+            end
         end
         if (capture && (sync_window || porch_window)) begin
             accumulator <= total;
             window_good <= (first_sample || window_good) && sample_good;
-            if (x == 63) begin
+            if (!PAL_MODE && x == 10'd63) begin
                 sync_triple <= triple[11:0];
                 sync_good <= window_good && sample_good && triple > -1920 && triple < 1920;
             end
-            if (x == 131)
-                levels[write_page] <= {sync_good && window_good && sample_good &&
+            if (x == PORCH_END)
+                levels[write_page] <= {eff_sync_good && window_good && sample_good &&
                                        porch > -640 && porch < 640, sync_mean, porch[10:0]};
         end
     end
@@ -89,13 +123,13 @@ module tbc_line_level (
     logic row_good, all_good, field_open, have_baseline, finished_field;
     logic [2:0] miss_fields;
     logic [8:0] last_slot;
-    logic [7:0] count;
+    logic [8:0] count;
     logic signed [10:0] sync_ref, porch_ref, row_sync, row_porch;
-    logic signed [18:0] sync_sum, porch_sum;
+    logic signed [19:0] sync_sum, porch_sum;
     logic signed [9:0] ds, dp;
     logic signed [13:0] weighted;
     logic signed [15:0] blend;
-    wire is_boundary = output_slot == 9'd21 || output_slot == 9'd260;
+    wire is_boundary = output_slot == FIRST_ACT_SLOT || output_slot == LAST_ACT_SLOT;
     // Centered [y-1, y, y+1] with [1, 2, 1]/4 for interior lines 22..259,
     // and symmetric 2-line [1, 1]/2 for boundary lines 21 and 260.
     // index 0 always visits output_slot (y) so the field mean sums all rows 21..260.
@@ -110,16 +144,18 @@ module tbc_line_level (
     // One bit-serial divider calculates both field means during the last
     // row. It is idle throughout the rest of the field.
     logic porch_pass, negative;
-    logic [18:0] quotient;
-    logic [7:0] remainder;
+    logic [19:0] quotient;
+    logic [8:0] remainder;
     logic [4:0] bits_left;
-    wire signed [18:0] numerator = porch_pass ? porch_sum : sync_sum;
-    wire [8:0] dividend = {remainder,quotient[18]};
+    wire signed [19:0] numerator = porch_pass ? porch_sum : sync_sum;
+    wire [9:0] dividend = {remainder,quotient[19]};
     wire take_bit = dividend >= {1'b0,count};
     wire signed [11:0] mean = negative ? -12'(quotient[10:0]) : 12'(quotient[10:0]);
     wire signed [11:0] old_mean = porch_pass ? 12'(porch_ref) : 12'(sync_ref);
     wire signed [11:0] new_mean = have_baseline ?
         old_mean + ((mean-old_mean+12'sd4) >>> 3) : mean;
+    wire signed [11:0] span_err_raw = new_mean - 12'(sync_ref);
+    wire signed [11:0] span_err_eff = PAL_MODE ? (span_err_raw - (span_err_raw >>> 4)) : span_err_raw;
     // Field-averaged sync-span AGC LUT: err = porch_ref - sync_ref (1/128 IRE,
     // nominal 0 = 40.00 IRE sync-to-blanking span). Maps err in [-512..+511]
     // ([36.0..44.0 IRE]) to Q8 gain round(256 * 5120 / (5120 + err)) in [233..284].
@@ -178,8 +214,8 @@ module tbc_line_level (
         end else case (state)
             IDLE: if (launch) begin
                 correction <= 0;
-                if (output_slot >= 9'd21 && output_slot <= 9'd260 &&
-                    (output_slot == 9'd21 || !field_open || output_field != field_id || output_slot <= last_slot)) begin
+                if (output_slot >= FIRST_ACT_SLOT && output_slot <= LAST_ACT_SLOT &&
+                    (output_slot == FIRST_ACT_SLOT || !field_open || output_field != field_id || output_slot <= last_slot)) begin
                     field_open <= 1;
                     if (!finished_field) begin
                         if (miss_fields >= 3'd3) begin
@@ -202,7 +238,7 @@ module tbc_line_level (
                     probe_page <= output_page;
                     state <= FETCH;
                 end else if (field_open && output_field == field_id &&
-                    output_slot > last_slot && output_slot <= 260) begin
+                    output_slot > last_slot && output_slot <= LAST_ACT_SLOT) begin
                     index <= 0;
                     all_good <= 1;
                     blend <= 0;
@@ -225,8 +261,8 @@ module tbc_line_level (
                 all_good <= all_good && row_good;
                 if (index == 0 && row_good && all_good) begin
                     count <= count + 1'b1;
-                    sync_sum <= sync_sum + 19'(row_sync);
-                    porch_sum <= porch_sum + 19'(row_porch);
+                    sync_sum <= sync_sum + 20'(row_sync);
+                    porch_sum <= porch_sum + 20'(row_porch);
                 end
                 state <= WEIGHT;
             end
@@ -237,7 +273,7 @@ module tbc_line_level (
             COMBINE: begin
                 if (index == 2'd2 || (index == 2'd1 && is_boundary)) begin
                     correction <= ac_corr + dc_corr;
-                    if (output_slot == 9'd260) begin
+                    if (output_slot == LAST_ACT_SLOT) begin
                         field_open <= 0;
                         state <= FINALIZE;
                     end else begin
@@ -246,7 +282,7 @@ module tbc_line_level (
                 end else begin
                     blend <= blended;
                     if (index == 2'd0) begin
-                        if (output_slot == 9'd21) begin
+                        if (output_slot == FIRST_ACT_SLOT) begin
                             probe_page <= following(output_page);
                             wanted_slot <= output_slot + 9'd1;
                         end else begin
@@ -276,21 +312,21 @@ module tbc_line_level (
                 end
             end
             DIV_START: begin
-                negative <= numerator[18];
-                quotient <= numerator[18] ? -numerator : numerator;
-                bits_left <= 19;
+                negative <= numerator[19];
+                quotient <= numerator[19] ? -numerator : numerator;
+                bits_left <= 20;
                 remainder <= 0;
                 state <= DIV_STEP;
             end
             DIV_STEP: begin
-                remainder <= take_bit ? 8'(dividend-{1'b0,count}) : dividend[7:0];
-                quotient <= {quotient[17:0],take_bit};
+                remainder <= take_bit ? 9'(dividend-{1'b0,count}) : dividend[8:0];
+                quotient <= {quotient[18:0],take_bit};
                 bits_left <= bits_left - 1'b1;
                 if (bits_left == 1) state <= STORE_MEAN;
             end
             STORE_MEAN: if (porch_pass) begin
                 porch_ref <= new_mean[10:0];
-                luma_gain_q8 <= luma_gain_lut(new_mean - 12'(sync_ref));
+                luma_gain_q8 <= luma_gain_lut(span_err_eff);
                 have_baseline <= 1;
                 finished_field <= 1;
                 miss_fields <= 3'd0;

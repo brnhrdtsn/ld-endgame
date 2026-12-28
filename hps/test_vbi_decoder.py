@@ -65,7 +65,51 @@ class VbiDecoderTests(unittest.TestCase):
         inv = parse_wss_sysfs("0 0 0000\n")
         self.assertFalse(inv["valid"])
         self.assertFalse(inv["is_squeeze"])
+        self.assertEqual(inv["standard"], "ntsc_line20")
         self.assertIsNone(parse_wss_sysfs("invalid"))
+
+    def test_pal_line23_wss_decoding(self):
+        # ITU-R BT.1119 PAL Line 23 WSS: 16:9 Anamorphic (G1=0x7) + Film (b4) + Surround (b11) + Copy Restricted (b13)
+        w = parse_wss_sysfs("1 12 2817\n", pal=True)
+        self.assertIsNotNone(w)
+        self.assertTrue(w["valid"])
+        self.assertEqual(w["seq"], 12)
+        self.assertEqual(w["standard"], "pal_line23")
+        self.assertEqual(w["aspect"], "16:9_squeeze")
+        self.assertTrue(w["is_squeeze"])
+        self.assertFalse(w["is_letterbox"])
+        self.assertTrue(w["film_mode"])
+        self.assertFalse(w["teletext_sub"])
+        self.assertTrue(w["surround"])
+        self.assertEqual(w["cgms"], "Copy Restricted")
+        self.assertIn("16:9 Anamorphic (WSS)", w["summary"])
+        self.assertIn("Film", w["summary"])
+        self.assertIn("Surround", w["summary"])
+        self.assertIn("Copy Restricted", w["summary"])
+
+        # 16:9 Letterbox (G1=0xB) + Teletext Subtitles (b8) + Copyright (b12): must NOT flag is_squeeze!
+        lb = decode_wss_word(0x110B, valid=True, seq=4, pal=True)
+        self.assertEqual(lb["standard"], "pal_line23")
+        self.assertEqual(lb["aspect"], "16:9_letterbox")
+        self.assertFalse(lb["is_squeeze"])
+        self.assertTrue(lb["is_letterbox"])
+        self.assertTrue(lb["teletext_sub"])
+        self.assertEqual(lb["cgms"], "Copyright")
+        self.assertIn("Teletext Sub", lb["summary"])
+
+        # 4:3 Full Format (G1=0x8), Copy Freely
+        f43 = parse_wss_sysfs("1 1 0008\n", pal=True)
+        self.assertEqual(f43["aspect"], "4:3")
+        self.assertFalse(f43["is_squeeze"])
+        self.assertFalse(f43["is_letterbox"])
+        self.assertEqual(f43["cgms"], "Copy Freely")
+        self.assertEqual(f43["summary"], "4:3 Full Format")
+
+        # Invalid / absent PAL WSS
+        inv = parse_wss_sysfs("0 0 0000\n", pal=True)
+        self.assertFalse(inv["valid"])
+        self.assertFalse(inv["is_squeeze"])
+        self.assertEqual(inv["standard"], "pal_line23")
 
 
 if __name__ == "__main__":

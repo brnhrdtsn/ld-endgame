@@ -1,6 +1,6 @@
 // The scout and the TBC see the same sync events, LOOKAHEAD_CLOCKS apart.
 // Only the coordinate generator consumes the interpolated edge.
-module tbc_gap_lookahead #(parameter integer LOOKAHEAD_CLOCKS = 6144) (
+module tbc_gap_lookahead #(parameter integer LOOKAHEAD_CLOCKS = 6144, parameter bit PAL_MODE = 1'b0) (
     input wire clk, reset,
     input wire scout_edge, scout_weak, scout_measured, scout_locked, scout_active, scout_break,
     input wire [1:0] scout_missed,
@@ -24,9 +24,13 @@ module tbc_gap_lookahead #(parameter integer LOOKAHEAD_CLOCKS = 6144) (
     logic [1:0] relock_budget;
 
     wire [71:0] delta = scout_position - last_position;
-    // Existing NTSC H qualification window, in Q8 RF samples.
-    wire single_period = delta >= 2422*256 && delta <= 2662*256;
-    wire double_period = delta >= 4844*256 && delta <= 5324*256;
+    // H qualification window in Q8 RF samples (2542 +/- 120 NTSC, 2560 +/- 120 PAL).
+    localparam logic [71:0] SINGLE_MIN = PAL_MODE ? 72'(2440*256) : 72'(2422*256);
+    localparam logic [71:0] SINGLE_MAX = PAL_MODE ? 72'(2680*256) : 72'(2662*256);
+    localparam logic [71:0] DOUBLE_MIN = PAL_MODE ? 72'(4880*256) : 72'(4844*256);
+    localparam logic [71:0] DOUBLE_MAX = PAL_MODE ? 72'(5360*256) : 72'(5324*256);
+    wire single_period = delta >= SINGLE_MIN && delta <= SINGLE_MAX;
+    wire double_period = delta >= DOUBLE_MIN && delta <= DOUBLE_MAX;
     // A second H immediately after a measured H can reset the raw lock
     // detector. Discard that one duplicate on the video path. Bridge only
     // its two re-acquisition intervals, each with a measured on-time edge.

@@ -49,5 +49,25 @@ int main(int argc,char**argv){try{
  t.begin(8,0);t.edge(8,10000,0);t.edge(8,12542,0);
  for(unsigned i=0;i<400;i++)if(!t.pcm(8,i,{123,456,3}))return 13;
  Output expired;if(!t.produce(expired)||expired.pcm.good||expired.pcm.left||expired.pcm.right||t.expired!=1)throw std::runtime_error("expired PCM not silent");
- std::cout<<"PASS ANALOG_AUDIO_TIMELINE total="<<total<<" inverse="<<mapped<<" restart/gap/overflow/discontinuity\n";
+ // PAL 625/50 timeline (1728 ticks/line = 27 MHz / 15,625 Hz; 2560 RF samples/line; 8-line VSYNC bridge).
+ Timeline pal(coeff, 44100, {}, 1728);
+ if(!pal.begin(1, 0)) return 14;
+ for(unsigned i=0;i<220;i++) if(!pal.pcm(1, i, {int16_t(1000+i), int16_t(-1000-i), 3})) return 15;
+ if(!pal.edge(1, 30000, 0)) return 16;
+ if(!pal.edge(1, 32560, 0)) return 17; // exact 1 PAL line = 2560 RF samples -> +1728 ticks
+ // 8-line PAL VSYNC bridge (8 * 2560 = 20480 RF samples, field start +1280 after last H)
+ if(!pal.field(1, 32560 + 1280, true)) return 18;
+ if(!pal.edge(1, 32560 + 20480, 0)) return 19;
+ if(pal.mapping_count() != 1) throw std::runtime_error("PAL field mapping missing");
+ auto pal_disp = pal.displayed(1, 32560 + 1280, false);
+ if(!pal_disp.good) throw std::runtime_error("PAL display mapping failed");
+ unsigned pal_produced = 0, pal_est = 0;
+ Output po;
+ while(pal.produce(po)){
+  if(po.epoch != 1 || po.frame != pal_produced) throw std::runtime_error("PAL frame seq");
+  if(po.estimated) pal_est++;
+  pal_produced++;
+ }
+ if(pal.fault() || pal_produced < 20 || pal_est == 0) throw std::runtime_error("PAL 1728-tick timeline produce failed");
+ std::cout<<"PASS ANALOG_AUDIO_TIMELINE total="<<total<<" inverse="<<mapped<<" pal_frames="<<pal_produced<<" pal_bridge="<<pal_est<<" restart/gap/overflow/discontinuity\n";
  }catch(const std::exception&e){std::cerr<<e.what()<<"\n";return 1;}}

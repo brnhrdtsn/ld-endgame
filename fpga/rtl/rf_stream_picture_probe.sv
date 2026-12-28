@@ -1,10 +1,13 @@
 // Diagnostic only: publish a complete raster's identity, CRC and validity.
-module rf_stream_picture_probe #(parameter integer WIDTH=720,HEIGHT=480)(
+module rf_stream_picture_probe #(parameter integer WIDTH=720,HEIGHT=480,parameter bit DIRECT_480=1'b0)(
  input wire clk,reset,de,good,input wire [23:0] rgb,
  input wire [10:0] x,y,input wire [63:0] field_id,
+ input wire scan_480i=1'b0,
  output logic [63:0] checked_field,output logic [31:0] frame_crc,
  output logic [29:0] frames,output logic frame_good,seen
 );
+ wire [10:0] width_m1  = DIRECT_480 ? (scan_480i ? 11'd1439 : 11'd719) : 11'(WIDTH - 1);
+ wire [10:0] height_m1 = DIRECT_480 ? (scan_480i ? 11'd239  : 11'd479) : 11'(HEIGHT - 1);
  logic collecting,invalid;logic [63:0] field_q;
  logic [31:0] checksum;logic [10:0] next_x,next_y;
  function automatic [31:0] crc24(input [31:0] c,input [23:0] d);
@@ -25,9 +28,9 @@ module rf_stream_picture_probe #(parameter integer WIDTH=720,HEIGHT=480)(
    else if(collecting) begin
     checksum<=next_crc;
     invalid<=invalid||!good||field_id!=field_q||x!=next_x||y!=next_y;
-    if(next_x==WIDTH-1) begin next_x<=0;next_y<=next_y+1'b1;end
+    if(next_x==width_m1) begin next_x<=0;next_y<=next_y+1'b1;end
     else next_x<=next_x+1'b1;
-    if(x==WIDTH-1&&y==HEIGHT-1) begin
+    if(x==width_m1&&y==height_m1) begin
      collecting<=0;checked_field<=field_q;frame_crc<=~next_crc;frames<=frames+1'b1;seen<=1;
      frame_good<=!invalid&&good&&field_id==field_q&&x==next_x&&y==next_y;
     end

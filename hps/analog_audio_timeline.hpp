@@ -8,14 +8,18 @@
 namespace analog_timeline {
 using audio_tbc::wide;using audio_tbc::Anchor;using audio_tbc::PCM;
 struct FieldTime {uint64_t frame=0;bool good=false;};
-inline FieldTime field_time(const Anchor&a,const Anchor&b,uint64_t rf,uint32_t rate=48000){
- if(rate!=48000&&rate!=44100)return {};
+inline FieldTime field_time(const Anchor&a,const Anchor&b,uint64_t rf,uint32_t rate=48000,uint32_t line_ticks=1716){
+ if((rate!=48000&&rate!=44100)||(line_ticks!=1716&&line_ticks!=1728))return {};
  wide ar=wide(a.rf)*256+a.phase,br=wide(b.rf)*256+b.phase,dr=br-ar,dt=wide(b.tick)-a.tick;
  wide before=wide(rf)*256-ar,after=br-wide(rf)*256;
- bool bridge=dt>=15444&&dt<=22308&&before>=0&&before<(1<<24)&&after>=0&&after<(1<<24)&&
-  before*270<=193290240&&after*27>=140574720&&after*270<=2143764480LL;
- if(!a.good||!b.good||a.epoch!=b.epoch||dt<=0||dt>22308||dr<=0||dr>=(1<<24)||before<0||after<0||
-  (dt>1716&&!bridge)||dt*980*1024>dr*2700||dr*2700>dt*1020*1024)return {};
+ wide dt_min=wide(line_ticks)*(line_ticks==1728?8:9),dt_max=wide(line_ticks)*13;
+ wide after_min_lines=line_ticks==1728?7:8;
+ bool bridge=dt>=dt_min&&dt<=dt_max&&before>=0&&before<(1<<24)&&after>=0&&after<(1<<24)&&
+  before*270<=wide(line_ticks)*40*256*11&&
+  after*27>=wide(line_ticks)*40*256*after_min_lines&&
+  after*270<=wide(line_ticks)*40*256*122;
+ if(!a.good||!b.good||a.epoch!=b.epoch||dt<=0||dt>dt_max||dr<=0||dr>=(1<<24)||before<0||after<0||
+  (dt>wide(line_ticks)&&!bridge)||dt*980*1024>dr*2700||dr*2700>dt*1020*1024)return {};
  wide numerator=wide(rate)*(wide(a.tick)*dr+before*dt),denominator=27000000*dr;
  wide value=(2*numerator+denominator)/(2*denominator);
  if(value>UINT64_MAX)return {};return {uint64_t(value),true};
@@ -28,6 +32,7 @@ class Timeline {
  struct Field {uint64_t rf=0,frame=0,ordinal=0;bool good=false;};
  const audio_tbc::Coefficients& coeff;
  const uint32_t output_rate;
+ const uint32_t line_ticks;
  std::function<PCM(const PCM*,uint32_t)> short_filter;
  std::array<PCM,512> source{};std::array<Pair,64> pairs{};std::array<Field,8> fields{};
  uint64_t epoch=0,origin=0,source_count=0,media_frame=0,pending_rf=0,field_ordinal=0;
@@ -36,8 +41,10 @@ class Timeline {
  public:
  uint64_t expired=0,unsupported=0,anchor_peak=0;
  explicit Timeline(const audio_tbc::Coefficients& c,uint32_t rate=48000,
-                   std::function<PCM(const PCM*,uint32_t)> filter={}):coeff(c),output_rate(rate),short_filter(filter){
+                   std::function<PCM(const PCM*,uint32_t)> filter={},uint32_t ticks_per_line=1716)
+  :coeff(c),output_rate(rate),line_ticks(ticks_per_line),short_filter(filter){
   if(rate!=48000&&rate!=44100)throw std::invalid_argument("unsupported analog output rate");
+  if(line_ticks!=1716&&line_ticks!=1728)throw std::invalid_argument("unsupported video line ticks");
  }
  bool fault()const{return failed;}
  void discontinuity(){failed=true;}
@@ -60,13 +67,13 @@ class Timeline {
   if(!good||!locked)return true;
   if(!have_anchor){last={0,rf,epoch,phase,true};have_anchor=true;pending=false;return true;}
   wide delta=(wide(rf)*256+phase)-(wide(last.rf)*256+last.phase);
-  constexpr uint64_t unit=1716ULL*40*256;
+  const uint64_t unit=uint64_t(line_ticks)*40ULL*256ULL;
   wide steps=(delta*27+unit/2)/unit;
-  if(delta<=0||rf<last.rf||rf-last.rf>65535||steps<1||steps>13||last.tick>UINT64_MAX-uint64_t(steps)*1716||count==64){failed=true;return false;}
-  Anchor next{last.tick+uint64_t(steps)*1716,rf,epoch,phase,true};
+  if(delta<=0||rf<last.rf||rf-last.rf>65535||steps<1||steps>13||last.tick>UINT64_MAX-uint64_t(steps)*line_ticks||count==64){failed=true;return false;}
+  Anchor next{last.tick+uint64_t(steps)*line_ticks,rf,epoch,phase,true};
   bool fg=pending&&pending_rf>=last.rf&&pending_rf<=rf&&pending_rf-last.rf<=65535;
   pairs[wp]={last,next,pending_rf,fg};wp=(wp+1)%64;count++;anchor_peak=std::max<uint64_t>(anchor_peak,count);
-  if(fg){auto f=field_time(last,next,pending_rf,output_rate);if(f.good){if(field_ordinal==UINT64_MAX){failed=true;return false;}fields[field_wp]={pending_rf,f.frame,field_ordinal++,true};field_wp=(field_wp+1)%8;}pending=false;}
+  if(fg){auto f=field_time(last,next,pending_rf,output_rate,line_ticks);if(f.good){if(field_ordinal==UINT64_MAX){failed=true;return false;}fields[field_wp]={pending_rf,f.frame,field_ordinal++,true};field_wp=(field_wp+1)%8;}pending=false;}
   last=next;return true;
  }
  bool produce(Output& out){
@@ -75,7 +82,7 @@ class Timeline {
    const auto& p=pairs[rp];
    if(wide(media_frame)*27000000>=wide(p.b.tick)*output_rate){rp=(rp+1)%64;count--;continue;}
    if(media_frame==UINT64_MAX){failed=true;return false;}
-   auto position=audio_tbc::map(origin,epoch,media_frame,p.a,p.b,p.field_good,p.field,epoch,output_rate);
+   auto position=audio_tbc::map(origin,epoch,media_frame,p.a,p.b,p.field_good,p.field,epoch,output_rate,line_ticks);
    PCM value{};
    if(position.good){
     if(position.integer>UINT64_MAX-32||position.integer+32>=source_count)return false;

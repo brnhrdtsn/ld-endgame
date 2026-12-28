@@ -77,8 +77,8 @@ UI_HPS_PY = (
     "cea608_decoder.py",
     "disc_health.py",
     "ethadc_control.py",
+    "fpga_core.py",
     "osd_renderer.py",
-    "persona.py",
     "rf_eq_solver.py",
     "rf_extent.py",
     "rf_snapshot.py",
@@ -225,6 +225,11 @@ def build_runtime_tarball(repo_root: Path, arm64_dir: Path, out_path: Path) -> s
         for binary in ("digital-adc", "analog-adc", "ac3-adc", "dts-adc"):
             _add_file_to_tar(tf, arm64_dir / binary, f"endgame-analog-live/{binary}", mode=0o755)
         _add_file_to_tar(tf, arm64_dir / "coeff.bin", "endgame-analog-live/coeff.bin", mode=0o644)
+        pal_coeff = arm64_dir / "coeff_pal.bin"
+        if not pal_coeff.is_file():
+            pal_coeff = repo_root / "fpga" / "data" / "coeff_pal.bin"
+        if pal_coeff.is_file():
+            _add_file_to_tar(tf, pal_coeff, "endgame-analog-live/coeff_pal.bin", mode=0o644)
         _add_file_to_tar(tf, arm64_dir / "coeff.txt", "endgame-analog-live/coeff.txt", mode=0o644, text_lf=True)
 
         # 4. /run/ RF capture module + live TCP capture helpers (used by host/record_rf.py)
@@ -248,7 +253,7 @@ def package_release(
     core_rbf: Path,
     out_dir: Path,
     qspi_jic: Path | None = None,
-    extra_personas: dict[str, Path] | None = None,
+    extra_cores: dict[str, Path] | None = None,
 ) -> dict[str, Path]:
     missing = [name for name in REQUIRED_ARM64_ARTIFACTS if not (arm64_dir / name).is_file()]
     if missing:
@@ -257,14 +262,14 @@ def package_release(
         raise FileNotFoundError(f"Missing playback.core.rbf: {core_rbf}")
     if qspi_jic is not None and not qspi_jic.is_file():
         raise FileNotFoundError(f"Missing QSPI JIC: {qspi_jic}")
-    if extra_personas:
-        for pname, prbf in extra_personas.items():
-            if not re.match(r"^[a-z0-9][a-z0-9_-]{0,31}$", pname):
-                raise ValueError(f"Invalid persona name: {pname!r}")
-            if pname == "ntsc":
-                raise ValueError("Default 'ntsc' persona is supplied via --core-rbf; do not pass --persona ntsc=...")
-            if not Path(prbf).is_file():
-                raise FileNotFoundError(f"Missing persona RBF for {pname!r}: {prbf}")
+    if extra_cores:
+        for cname, crbf in extra_cores.items():
+            if not re.match(r"^[a-z0-9][a-z0-9_-]{0,31}$", cname):
+                raise ValueError(f"Invalid FPGA core name: {cname!r}")
+            if cname == "ntsc":
+                raise ValueError("Default 'ntsc' FPGA core is supplied via --core-rbf; do not pass --fpga-core ntsc=...")
+            if not Path(crbf).is_file():
+                raise FileNotFoundError(f"Missing FPGA core RBF for {cname!r}: {crbf}")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     bundle_prefix = f"ld-endgame-{version}-de25-sd-bundle"
@@ -283,12 +288,12 @@ def package_release(
 
         # Firmware & boot files
         shutil.copy2(core_rbf, stage / "firmware" / "playback.core.rbf")
-        if extra_personas:
-            personas_dir = stage / "firmware" / "personas"
-            personas_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(core_rbf, personas_dir / "ntsc.core.rbf")
-            for pname, prbf in sorted(extra_personas.items()):
-                shutil.copy2(prbf, personas_dir / f"{pname}.core.rbf")
+        if extra_cores:
+            cores_dir = stage / "firmware" / "cores"
+            cores_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(core_rbf, cores_dir / "ntsc.core.rbf")
+            for cname, crbf in sorted(extra_cores.items()):
+                shutil.copy2(crbf, cores_dir / f"{cname}.core.rbf")
         shutil.copy2(arm64_dir / "playback.dtbo", stage / "firmware" / "playback.dtbo")
         shutil.copy2(arm64_dir / "boot.scr.uimg", stage / "boot" / "boot.scr.uimg")
 
@@ -343,13 +348,18 @@ def package_release(
         bundle_tgz.unlink(missing_ok=True)
         raise RuntimeError("Release hygiene audit FAILED:\n  - " + "\n  - ".join(violations))
 
-    # Standalone fabric upgrade file + optional QSPI image
+    # Standalone fabric upgrade file(s) + optional QSPI image
     out_rbf = out_dir / f"ld-endgame-{version}-playback.core.rbf"
     shutil.copy2(core_rbf, out_rbf)
     artifacts: dict[str, Path] = {
         "sd_bundle": bundle_tgz,
         "core_rbf": out_rbf,
     }
+    if extra_cores:
+        for cname, crbf in sorted(extra_cores.items()):
+            out_crbf = out_dir / f"ld-endgame-{version}-{cname}.core.rbf"
+            shutil.copy2(crbf, out_crbf)
+            artifacts[f"core_{cname}_rbf"] = out_crbf
     if qspi_jic is not None:
         out_jic = out_dir / f"ld-endgame-{version}-de25-qspi.jic"
         shutil.copy2(qspi_jic, out_jic)
@@ -373,17 +383,17 @@ def main(argv=None) -> None:
                         help="Directory containing compiled ARM64 .ko modules, audio decoders, .so libs, coeff.*, playback.dtbo, boot.scr.uimg")
     parser.add_argument("--core-rbf", required=True, type=Path, help="Path to verified playback.core.rbf")
     parser.add_argument("--qspi-jic", type=Path, default=None, help="Optional path to ld-endgame QSPI .jic image")
-    parser.add_argument("--persona", action="append", default=[], metavar="NAME=PATH",
-                        help="Optional additional FPGA persona .core.rbf (e.g. pal=/path/to/pal.core.rbf)")
+    parser.add_argument("--fpga-core", action="append", default=[], metavar="NAME=PATH",
+                        help="Optional additional FPGA core .core.rbf (e.g. direct480=/path/to/direct480.core.rbf)")
     parser.add_argument("--out-dir", required=True, type=Path, help="Destination directory for release assets")
     args = parser.parse_args(argv)
 
-    extra_personas: dict[str, Path] = {}
-    for spec in args.persona:
+    extra_cores: dict[str, Path] = {}
+    for spec in args.fpga_core:
         if "=" not in spec:
-            parser.error(f"--persona expects NAME=PATH, got {spec!r}")
-        pname, ppath = spec.split("=", 1)
-        extra_personas[pname.strip()] = Path(ppath.strip())
+            parser.error(f"--fpga-core expects NAME=PATH, got {spec!r}")
+        cname, cpath = spec.split("=", 1)
+        extra_cores[cname.strip()] = Path(cpath.strip())
 
     artifacts = package_release(
         version=args.version,
@@ -392,7 +402,7 @@ def main(argv=None) -> None:
         core_rbf=args.core_rbf,
         out_dir=args.out_dir,
         qspi_jic=args.qspi_jic,
-        extra_personas=extra_personas or None,
+        extra_cores=extra_cores or None,
     )
     print("Release packaged and hygiene-audited cleanly:")
     for key, path in artifacts.items():

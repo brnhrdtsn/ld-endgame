@@ -14,7 +14,9 @@
 //   Zoom requested/applied status via sel=16.
 // Uses independent ipm_cdc_1clk_sync chains plus a 4-cycle stability filter in
 // core_clk so multi-bit updates cross cleanly with zero CDC bus-skew glitches.
-module yiq_dnr_csr(
+module yiq_dnr_csr #(
+ parameter bit PAL_MODE = 1'b0
+)(
  input wire bus_clk, bus_reset, core_clk, core_reset,
  input wire read, write,
  input wire [31:0] writedata,
@@ -102,15 +104,16 @@ module yiq_dnr_csr(
  wire valid_p2_write  = cti_write && !cti_read && byteenable == 4'hF &&
                         writedata[31:16] == 16'h5032 &&
                         writedata[15:12] == 4'd0 && writedata[7:5] == 3'd0;
+ localparam logic [6:0] ZOOM_VSTART_MAX = PAL_MODE ? 7'd72 : 7'd120;
  wire valid_zoom_write = cti_write && !cti_read && byteenable == 4'hF &&
                          writedata[31:16] == 16'h5A4D &&
-                         writedata[15:9] == 7'd0 && writedata[8:7] <= 2'd2 && writedata[6:0] <= 7'd120;
+                         writedata[15:9] == 7'd0 && writedata[8:7] <= 2'd2 && writedata[6:0] <= ZOOM_VSTART_MAX;
 
  // Zoom control bus_clk -> core_clk CDC (9x ipm_cdc_1clk_sync + 4-cycle stability filter)
- // {zoom_mode[1:0], zoom_vstart[6:0]}, reset {2'd0, 7'd60} (4:3, centered)
+ // {zoom_mode[1:0], zoom_vstart[6:0]}, reset {2'd0, 7'd60} (NTSC) / {2'd0, 7'd36} (PAL)
  logic [8:0] zoom_req_bus;
  wire  [8:0] zoom_req_sync;
- localparam logic [8:0] ZOOM_INIT = 9'd60;
+ localparam logic [8:0] ZOOM_INIT = PAL_MODE ? 9'd36 : 9'd60;
  for (genvar z = 0; z < 9; z++) begin: zoom_cdc
   ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(ZOOM_INIT[z])) u_zm (
    .clk(core_clk), .async_in(zoom_req_bus[z]), .sync_out(zoom_req_sync[z])

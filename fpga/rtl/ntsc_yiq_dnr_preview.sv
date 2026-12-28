@@ -8,7 +8,12 @@
 //
 // Zero DDR; 80 MHz clk I/O + 240 MHz fast_clk 1-lane serial compute engine (1:3 phase-aligned core_pll).
 // Every 240 MHz stage is cleanly pipelined (<=2-3 LUT levels, FF->DSP->FF, registered pipe_en_f).
-module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OUTPUT_YCBCR10 = 0)(
+module ntsc_yiq_dnr_preview #(
+ parameter bit USE_LINE_SETUP = 0,
+ parameter bit OUTPUT_YCBCR10 = 0,
+ parameter bit PAL_MODE = 1'b0,
+ localparam int OUT_Y_W = PAL_MODE ? 10 : 9
+)(
  input logic clk,
  input wire  fast_clk,
  input logic reset, setup_75,
@@ -35,7 +40,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
  output logic [29:0] out_ycbcr10,
  output logic out_good, out_colour_good, out_parity,
  output logic [63:0] out_field_start, out_line_index,
- output logic [9:0] out_x, output logic [8:0] out_y,
+ output logic [9:0] out_x, output logic [OUT_Y_W-1:0] out_y,
  output logic line_rejected,
  output wire drain_idle
 );
@@ -116,7 +121,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
  endfunction
 
  function automatic logic [1:0] next_cbank(input logic [1:0] b);
-  next_cbank = (b == 2'd2) ? 2'd0 : (b + 2'd1);
+  next_cbank = PAL_MODE ? (b + 2'd1) : ((b == 2'd2) ? 2'd0 : (b + 2'd1));
  endfunction
 
  function automatic logic signed [8:0] clamp9s(input logic signed [13:0] v);
@@ -139,6 +144,17 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
    2'd1: pick_yh_bank = $signed(d01[1]);
    2'd2: pick_yh_bank = $signed(d23[0]);
    default: pick_yh_bank = $signed(d23[1]);
+  endcase
+ endfunction
+
+ function automatic logic [37:0] pick_bank4(
+  input logic [1:0] b, input logic [37:0] d0, d1, d2, d3
+ );
+  case (b)
+   2'd0: pick_bank4 = d0;
+   2'd1: pick_bank4 = d1;
+   2'd2: pick_bank4 = d2;
+   default: pick_bank4 = d3;
   endcase
  endfunction
 
@@ -172,17 +188,35 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
  end
 
  // ---------------------------------------------------------------------------
- // M20K Line & Window Memories (ALL single-clock fast_clk -> 15 M20Ks instead of 20!)
+ // Geometry & M20K Line / Window Memories (ALL single-clock fast_clk!)
  // ---------------------------------------------------------------------------
- (* ramstyle = "M20K, no_rw_check" *) logic [37:0] bank0 [0:799];
- (* ramstyle = "M20K, no_rw_check" *) logic [37:0] bank1 [0:799];
- (* ramstyle = "M20K, no_rw_check" *) logic [37:0] bank2 [0:799];
+ localparam int WIDTH_OUT    = PAL_MODE ? 928  : 800;
+ localparam int BANK_DEPTH   = PAL_MODE ? 1024 : 800;
+ localparam int YH_DEPTH     = PAL_MODE ? 2048 : 1024;
+ localparam int YH_ADDR_W    = PAL_MODE ? 11   : 10;
+ localparam logic [9:0] LAST_OUT_X   = 10'(WIDTH_OUT - 1); // 927 PAL, 799 NTSC
+ localparam logic [9:0] MAX_WR_X     = 10'(WIDTH_OUT - 4); // 924 PAL, 796 NTSC (both % 4 == 0!)
+ localparam logic [9:0] FLUSH_WR_X   = 10'(WIDTH_OUT - 6); // 922 PAL, 794 NTSC
+ localparam logic [9:0] IN_X_START   = PAL_MODE ? 10'd84   : 10'd113;
+ localparam logic [9:0] BP_X_START   = PAL_MODE ? 10'd52   : IN_X_START;
+ localparam logic [9:0] IN_X_LAST    = IN_X_START + MAX_WR_X; // 1008 PAL, 909 NTSC
+ localparam logic [9:0] LINE_LAST_PX = PAL_MODE ? 10'd1019 : 10'd909;
+ localparam logic [8:0] FIRST_SLOT   = PAL_MODE ? 9'd22    : 9'd21;
+ localparam logic [8:0] LAST_SLOT    = PAL_MODE ? 9'd309   : 9'd260;
+ localparam logic [8:0] END_SLOT     = LAST_SLOT + 9'd1;
+ localparam logic [YH_ADDR_W-1:0] LG_BASE = PAL_MODE ? 11'd1024 : 10'd800;
+ localparam logic [YH_ADDR_W-1:0] LG_TAIL = LG_BASE + YH_ADDR_W'(MAX_WR_X >> 2);
+
+ (* ramstyle = "M20K, no_rw_check" *) logic [37:0] bank0 [0:BANK_DEPTH-1];
+ (* ramstyle = "M20K, no_rw_check" *) logic [37:0] bank1 [0:BANK_DEPTH-1];
+ (* ramstyle = "M20K, no_rw_check" *) logic [37:0] bank2 [0:BANK_DEPTH-1];
+ (* ramstyle = "M20K, no_rw_check" *) logic [37:0] bank3 [0:PAL_MODE ? (BANK_DEPTH-1) : 1];
  (* ramstyle = "M20K, no_rw_check" *) logic [19:0] iir_fwd [0:2047]; // 10b bounded Q5 deltas {df_i[9:0], df_q[9:0]} (2 M20Ks)
- (* ramstyle = "M20K, no_rw_check" *) logic [39:0] iir_v   [0:799];  // {lg, cg, raw_y, iv_q5, qv_q5}
+ (* ramstyle = "M20K, no_rw_check" *) logic [39:0] iir_v   [0:BANK_DEPTH-1];  // {lg, cg, raw_y, iv_q5, qv_q5}
  (* ramstyle = "M20K, no_rw_check" *) logic [3:0][9:0] dh_mem_lo [0:31]; // [3]=cfl_ylp9, [2:0]={4'd0,lg,cg,y_filt,i_filt} (1 M20K)
  (* ramstyle = "M20K, no_rw_check" *) logic [11:0] dh_mem_hi [0:31]; // {q_filt} (1 M20K)
- (* ramstyle = "M20K, no_rw_check" *) logic [1:0][9:0] yh_b01 [0:1023]; // [0..796]=y_hi, [800..999]=lg_quad4 (1 M20K)
- (* ramstyle = "M20K, no_rw_check" *) logic [1:0][9:0] yh_b23 [0:1023]; // [0..796]=y_hi, [800..999]=lg_quad4 (1 M20K)
+ (* ramstyle = "M20K, no_rw_check" *) logic [1:0][9:0] yh_b01 [0:YH_DEPTH-1]; // [0..MAX_WR_X]=y_hi, [LG_BASE..LG_TAIL]=lg_quad4
+ (* ramstyle = "M20K, no_rw_check" *) logic [1:0][9:0] yh_b23 [0:YH_DEPTH-1]; // [0..MAX_WR_X]=y_hi, [LG_BASE..LG_TAIL]=lg_quad4
 
  // ===========================================================================
  // SECTION 1: 80 MHz (clk) Input Capture, Forward Chroma IIR, B5 Y_hi & Output
@@ -219,11 +253,11 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
  assign cti_applied = cti_mode_active;
  assign ire0_applied = ~e_setup;
 
- wire [8:0] e_slot_rel = e_slot - 9'd21;
+ wire [8:0] e_slot_rel = e_slot - FIRST_SLOT;
  assign out_parity      = e_parity;
  assign out_field_start = e_field_id;
  assign out_line_index  = e_line_id;
- assign out_y           = {e_slot_rel[7:0], 1'b0};
+ assign out_y           = PAL_MODE ? OUT_Y_W'({e_slot_rel[8:0], 1'b0}) : OUT_Y_W'({e_slot_rel[7:0], 1'b0});
 
  logic job_busy_80;
  logic job_start_tog_80, job_done_tog_80;
@@ -240,13 +274,13 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
 
  logic yh80_tog, yh240_tog;
  logic [1:0] yh80_bank;
- logic [9:0] yh80_addr;
+ logic [YH_ADDR_W-1:0] yh80_addr;
  logic signed [9:0] yh80_val;
 
  logic [2:0] lg_quad_buf;
  logic lg80_tog, lg240_tog;
  logic [1:0] lg80_bank;
- logic [9:0] lg80_addr;
+ logic [YH_ADDR_W-1:0] lg80_addr;
  logic [3:0] lg80_quad;
 
  // 80 MHz B5 7-tap [1,4,7,8,7,4,1]/32 Y_low/Y_hi splitter + back-porch MAD noise floor
@@ -280,13 +314,13 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
  logic [9:0] out_xfer_x;
 
  wire emit_busy = job_busy_80;
- wire eligible = in_field_known && in_slot >= 9'd21 && in_slot < 9'd261;
+ wire eligible = in_field_known && in_slot >= FIRST_SLOT && in_slot < END_SLOT;
  wire pre_flush_req = !collecting && have_cur &&
                       in_valid && in_pixel == 10'd0 && eligible &&
                       (in_field_start != cur_field_id || in_parity != cur_parity ||
                        in_slot != cur_slot + 9'd1);
  wire need_pre_flush = pre_flush_req && !emit_busy && !out_valid;
- wire end_of_line_wait = collecting && in_valid && in_pixel == 10'd909 && (emit_busy || out_valid);
+ wire end_of_line_wait = collecting && in_valid && in_pixel == LINE_LAST_PX && (emit_busy || out_valid);
 
  assign in_ready = !reset && !flush_after_emit && !clear_after_emit &&
                    !pre_flush_req && !end_of_line_wait;
@@ -299,8 +333,10 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
  wire signed [11:0] wr_i_q4 = q12_to_q4(in_i_iq);
  wire signed [11:0] wr_q_q4 = q12_to_q4(in_q_iq);
  wire [37:0] wr_word = {in_luma_good, in_good, wr_y_q4, wr_i_q4, wr_q_q4};
- wire wr_en = accepted && collecting && matches_line && in_pixel >= 10'd113 && in_pixel <= 10'd909;
- wire [9:0] wr_addr = in_pixel - 10'd113;
+ wire wr_en = accepted && collecting && matches_line && in_pixel >= IN_X_START && in_pixel <= IN_X_LAST;
+ wire [9:0] wr_addr = in_pixel - IN_X_START;
+ wire bp_en = accepted && collecting && matches_line && in_pixel >= BP_X_START && in_pixel <= IN_X_LAST;
+ wire [9:0] bp_x = in_pixel - BP_X_START;
 
  // 80 MHz Forward Chroma IIR preset parameters (Y is denoised exclusively by B5 f^2-Wiener!)
  logic [2:0]  iir_a_c_80;
@@ -339,7 +375,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
    cur_field_id <= 64'd0; cur_line_id <= 64'd0;
    flush_after_emit <= 1'b0; clear_after_emit <= 1'b0;
    e_top_bank <= 2'd0; e_mid_bank <= 2'd0; e_bot_bank <= 2'd0; e_mid_cbank <= 2'd0;
-   e_slot <= 9'd21; e_parity <= 1'b0; e_setup <= 1'b1;
+   e_slot <= FIRST_SLOT; e_parity <= 1'b0; e_setup <= !PAL_MODE;
    e_field_id <= 64'd0; e_line_id <= 64'd0;
    e_luma_gain <= 9'd256; e_chroma_gain <= 9'd256;
    y_mode_active <= 2'd0; c_mode_active <= 2'd0; dehalo_mode_active <= 2'd0; cti_mode_active <= 2'd0;
@@ -374,9 +410,9 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
     case (wr_addr[1:0])
      2'd0: begin
       lg_quad_buf[0] <= in_luma_good;
-      if (wr_addr == 10'd796) begin
+      if (wr_addr == MAX_WR_X) begin
        lg80_bank <= bank_wr;
-       lg80_addr <= 10'd999;
+       lg80_addr <= LG_TAIL;
        lg80_quad <= {3'b000, in_luma_good};
        lg80_tog  <= ~lg80_tog;
       end
@@ -385,7 +421,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
      2'd2: lg_quad_buf[2] <= in_luma_good;
      default: begin
       lg80_bank <= bank_wr;
-      lg80_addr <= 10'd800 + {2'd0, wr_addr[9:2]};
+      lg80_addr <= LG_BASE + YH_ADDR_W'(wr_addr[9:2]);
       lg80_quad <= {in_luma_good, lg_quad_buf};
       lg80_tog  <= ~lg80_tog;
      end
@@ -393,7 +429,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
    end
 
    // 80 MHz B5 7-tap [-1, 2, 9, 12, 9, 2, -1]/32 symmetric-factored splitter + 3-stage bp MAD
-   if (wr_en || b5_wr_flush != 2'd0) begin
+   if (bp_en || b5_wr_flush != 2'd0) begin
     logic signed [11:0] y_in_s, ys0, ys1, ys2, ys3, ys4, ys5, ys6;
     logic signed [12:0] s24, s15, s06;
     logic signed [17:0] yl_sum;
@@ -402,13 +438,13 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
     logic do_emit_yh;
     logic [1:0] yh_b_cur;
     logic [9:0] yh_a_cur;
-    y_in_s = wr_en ? wr_y_q4 : b5_flush_y;
-    if (wr_en && wr_addr == 10'd0) begin
+    y_in_s = bp_en ? wr_y_q4 : b5_flush_y;
+    if ((bp_en && bp_x == 10'd0) || (PAL_MODE && wr_en && wr_addr == 10'd0)) begin
      ys0 = y_in_s; ys1 = y_in_s; ys2 = y_in_s; ys3 = y_in_s;
      ys4 = y_in_s; ys5 = y_in_s; ys6 = y_in_s;
      do_emit_yh = 1'b0;
      yh_b_cur = bank_wr; yh_a_cur = 10'd0;
-     if (bp_new_field) begin
+     if (bp_en && bp_x == 10'd0 && bp_new_field) begin
       bp_have_field <= 1'b1;
       bp_new_field  <= 1'b0;
       bp_line_cnt <= 8'd0; bp_prev_slot <= 9'd0;
@@ -422,10 +458,13 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
      if (wr_en) begin
       do_emit_yh = (wr_addr >= 10'd3);
       yh_b_cur = bank_wr; yh_a_cur = wr_addr - 10'd3;
-      if (wr_addr == 10'd796) begin
+      if (wr_addr == MAX_WR_X) begin
        b5_wr_flush <= 2'd3; b5_flush_bank <= bank_wr;
-       b5_flush_addr <= 10'd794; b5_flush_y <= wr_y_q4;
+       b5_flush_addr <= FLUSH_WR_X; b5_flush_y <= wr_y_q4;
       end
+     end else if (bp_en) begin
+      do_emit_yh = 1'b0;
+      yh_b_cur = bank_wr; yh_a_cur = 10'd0;
      end else begin
       do_emit_yh = 1'b1;
       yh_b_cur = b5_flush_bank; yh_a_cur = b5_flush_addr;
@@ -444,18 +483,17 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
            + (18'(s15) <<< 1) - 18'(s06) + 18'sd16;
     yl_q4  = 12'(yl_sum >>> 5);
     yh_cur = clamp10s(14'(ys3) - 14'(yl_q4));
+    if (bp_en && bp_x >= 10'd11 && bp_x <= 10'd23 && bp_x[1:0] == 2'd3) begin
+     bp_s1_v    <= 1'b1;
+     bp_s1_yh   <= yh_cur;
+     bp_s1_lg   <= in_luma_good;
+     bp_s1_last <= (bp_x == 10'd23);
+    end
     if (do_emit_yh) begin
      yh80_bank <= yh_b_cur;
-     yh80_addr <= yh_a_cur;
+     yh80_addr <= YH_ADDR_W'(yh_a_cur);
      yh80_val  <= yh_cur;
      yh80_tog  <= ~yh80_tog;
-
-     if (wr_en && yh_a_cur >= 10'd8 && yh_a_cur <= 10'd20 && yh_a_cur[1:0] == 2'd0) begin
-      bp_s1_v    <= 1'b1;
-      bp_s1_yh   <= yh_cur;
-      bp_s1_lg   <= in_luma_good;
-      bp_s1_last <= (yh_a_cur == 10'd20);
-     end
     end
    end
 
@@ -505,7 +543,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
       bp_line_cnt <= 8'd1;
      end
      bp_prev_slot <= cap_slot;
-     if (!bp_updated && (cnt_n == 10'd512 || (cap_slot == 9'd260 && cnt_n >= 10'd16))) begin
+     if (!bp_updated && (cnt_n == 10'd512 || (cap_slot == LAST_SLOT && cnt_n >= 10'd16))) begin
       bp_s2_v    <= 1'b1;
       bp_s2_meas <= p2_hit ? p2_cl : bp_meas_p2;
      end
@@ -630,14 +668,14 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
     end else if (collecting) begin
      if (!matches_line) begin
       collecting <= 1'b0; line_rejected <= 1'b1;
-     end else if (in_pixel == 10'd909) begin
+     end else if (in_pixel == LINE_LAST_PX) begin
       collecting <= 1'b0;
       if (!have_cur) begin
        bank_cur <= bank_wr; c_bank_cur <= c_bank_wr;
        cur_slot <= cap_slot; cur_parity <= cap_parity;
        cur_setup <= cap_setup; cur_field_id <= cap_field_id; cur_line_id <= cap_line_id;
        bank_wr <= next_bank(bank_wr); c_bank_wr <= next_cbank(c_bank_wr);
-       if (cap_slot == 9'd260) begin
+       if (cap_slot == LAST_SLOT) begin
         have_cur <= 1'b1; have_prev <= 1'b0;
         e_top_bank <= bank_wr; e_mid_bank <= bank_wr; e_bot_bank <= bank_wr;
         e_mid_cbank <= c_bank_wr;
@@ -669,7 +707,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
        c_bank_cur <= c_bank_wr; c_bank_wr <= next_cbank(c_bank_wr);
        cur_slot <= cap_slot; cur_parity <= cap_parity; cur_setup <= cap_setup;
        cur_field_id <= cap_field_id; cur_line_id <= cap_line_id;
-       flush_after_emit <= (cap_slot == 9'd260); clear_after_emit <= 1'b0;
+       flush_after_emit <= (cap_slot == LAST_SLOT); clear_after_emit <= 1'b0;
        bwd_cbank_job <= c_bank_wr; bwd_fwd_bank_job <= bank_wr[0];
        bwd_first_line_job <= 1'b0; bwd_launch_prefill_job <= 1'b1;
        job_is_bwd <= iir_enabled; job_busy_80 <= 1'b1;
@@ -801,22 +839,26 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
  wire lg240_fire = !reset_f && !yh240_fire && (lg80_tog != lg240_tog);
  wire yh_wr_en   = yh240_fire || lg240_fire;
  wire [1:0] yh_wr_bank = yh240_fire ? yh80_bank : lg80_bank;
- wire [9:0] yh_wr_addr = yh240_fire ? yh80_addr : lg80_addr;
+ wire [YH_ADDR_W-1:0] yh_wr_addr = yh240_fire ? yh80_addr : lg80_addr;
  wire [9:0] yh_wr_data = yh240_fire ? 10'(yh80_val) : {6'd0, lg80_quad};
 
  wire b0_we = (w240_fire && w80_bank == 2'd0) || (bwd_we && f_bwd_cbank == 2'd0);
  wire b1_we = (w240_fire && w80_bank == 2'd1) || (bwd_we && f_bwd_cbank == 2'd1);
  wire b2_we = (w240_fire && w80_bank == 2'd2) || (bwd_we && f_bwd_cbank == 2'd2);
+ wire b3_we = PAL_MODE && ((w240_fire && w80_bank == 2'd3) || (bwd_we && f_bwd_cbank == 2'd3));
  wire [9:0]  b0_wa = (w240_fire && w80_bank == 2'd0) ? w80_addr : b3w_x;
  wire [9:0]  b1_wa = (w240_fire && w80_bank == 2'd1) ? w80_addr : b3w_x;
  wire [9:0]  b2_wa = (w240_fire && w80_bank == 2'd2) ? w80_addr : b3w_x;
+ wire [9:0]  b3_wa = (w240_fire && w80_bank == 2'd3) ? w80_addr : b3w_x;
  wire [37:0] b0_wd = (w240_fire && w80_bank == 2'd0) ? w80_word : b3b_wd;
  wire [37:0] b1_wd = (w240_fire && w80_bank == 2'd1) ? w80_word : b3b_wd;
  wire [37:0] b2_wd = (w240_fire && w80_bank == 2'd2) ? w80_word : b3b_wd;
+ wire [37:0] b3_wd = (w240_fire && w80_bank == 2'd3) ? w80_word : b3b_wd;
 
- logic [9:0] rd_addr, yh_rd_addr;
+ logic [9:0] rd_addr;
+ logic [YH_ADDR_W-1:0] yh_rd_addr;
  logic rd_en, yh_rd_en;
- logic [37:0] b0_q, b1_q, b2_q;
+ logic [37:0] b0_q, b1_q, b2_q, b3_q;
  logic [1:0][9:0] yh_b01_q, yh_b23_q;
  logic [19:0] iir_fwd_q;
  logic [39:0] iir_v_q;
@@ -825,10 +867,12 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
   if (b0_we) bank0[b0_wa] <= b0_wd;
   if (b1_we) bank1[b1_wa] <= b1_wd;
   if (b2_we) bank2[b2_wa] <= b2_wd;
+  if (PAL_MODE && b3_we) bank3[b3_wa] <= b3_wd;
   if (rd_en) begin
    b0_q <= bank0[rd_addr];
    b1_q <= bank1[rd_addr];
    b2_q <= bank2[rd_addr];
+   if (PAL_MODE) b3_q <= bank3[rd_addr];
   end
   if (yh_wr_en && yh_wr_bank == 2'd0) yh_b01[yh_wr_addr][0] <= yh_wr_data;
   if (yh_wr_en && yh_wr_bank == 2'd1) yh_b01[yh_wr_addr][1] <= yh_wr_data;
@@ -844,8 +888,10 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
   if (bwd_v_rd_en)   iir_v_q <= iir_v[b2m_x];
  end
 
- wire [37:0] mid_rd_word = pick_bank3(f_mid_cbank, b0_q, b1_q, b2_q);
- wire [37:0] bwd_rd_word = pick_bank3(f_bwd_cbank, b0_q, b1_q, b2_q);
+ wire [37:0] top_rd_word = PAL_MODE ? pick_bank4(f_top_bank,  b0_q, b1_q, b2_q, b3_q) : 38'd0;
+ wire [37:0] mid_rd_word = PAL_MODE ? pick_bank4(f_mid_bank,  b0_q, b1_q, b2_q, b3_q) : pick_bank3(f_mid_cbank, b0_q, b1_q, b2_q);
+ wire [37:0] bot_rd_word = PAL_MODE ? pick_bank4(f_bot_bank,  b0_q, b1_q, b2_q, b3_q) : 38'd0;
+ wire [37:0] bwd_rd_word = PAL_MODE ? pick_bank4(f_bwd_cbank, b0_q, b1_q, b2_q, b3_q) : pick_bank3(f_bwd_cbank, b0_q, b1_q, b2_q);
  wire signed [9:0] top_yh_rd = pick_yh_bank(f_top_bank, yh_b01_q, yh_b23_q);
  wire signed [9:0] mid_yh_rd = pick_yh_bank(f_mid_bank, yh_b01_q, yh_b23_q);
  wire signed [9:0] bot_yh_rd = pick_yh_bank(f_bot_bank, yh_b01_q, yh_b23_q);
@@ -870,28 +916,28 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
     rd_addr = bwd_x;
    end else if (emit_state == S_RUN && run_ph == 4'd1) begin
     rd_en = 1'b1;
-    rd_addr = (run_x > 10'd796) ? 10'd796 : run_x; // center pixel -> s2_pix_* at run_ph==2!
+    rd_addr = (run_x > MAX_WR_X) ? MAX_WR_X : run_x; // center pixel -> s2_pix_* at run_ph==2!
    end
   end
  end
 
- wire [9:0] run_nx_cl = (run_x + 10'd3 > 10'd796) ? 10'd796 : (run_x + 10'd3);
+ wire [9:0] run_nx_cl = (run_x + 10'd3 > MAX_WR_X) ? MAX_WR_X : (run_x + 10'd3);
  always_comb begin
   yh_rd_en = 1'b0;
-  yh_rd_addr = 10'd0;
+  yh_rd_addr = '0;
   if (pipe_en_f) begin
    if (emit_state == S_PREFILL && prefill_cnt == 4'd4) begin
     yh_rd_en = 1'b1;
-    yh_rd_addr = 10'd800; // 4-px lg quad for x=0..3!
+    yh_rd_addr = LG_BASE; // 4-px lg quad for x=0..3!
    end else if (emit_state == S_PREFILL && prefill_cnt >= 4'd5 && prefill_cnt <= 4'd9) begin
     yh_rd_en = 1'b1;
-    yh_rd_addr = (prefill_cnt <= 4'd7) ? 10'd0 : {6'd0, prefill_cnt - 4'd7}; // 0,0,0,1,2
-   end else if (emit_state == S_RUN && run_ph == 4'd10 && run_x < 10'd796) begin
+    yh_rd_addr = (prefill_cnt <= 4'd7) ? '0 : YH_ADDR_W'(prefill_cnt - 4'd7); // 0,0,0,1,2
+   end else if (emit_state == S_RUN && run_ph == 4'd10 && run_x < MAX_WR_X) begin
     yh_rd_en = 1'b1;
-    yh_rd_addr = 10'd800 + {2'd0, run_nx_cl[9:2]}; // 4-px lg quad for run_nx_cl!
+    yh_rd_addr = LG_BASE + YH_ADDR_W'(run_nx_cl[9:2]); // 4-px lg quad for run_nx_cl!
    end else if (emit_state == S_RUN && run_ph == 4'd12) begin
     yh_rd_en = 1'b1;
-    yh_rd_addr = run_nx_cl;
+    yh_rd_addr = YH_ADDR_W'(run_nx_cl);
    end
   end
  end
@@ -1011,6 +1057,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
  logic signed [11:0] dhb_l_hi3, dhb_l_lo3, dhb_l_bm2, dhb_l_pkn, dhb_l_peak;
  logic signed [11:0] dhb_r_hi3, dhb_r_lo3, dhb_r_bm2, dhb_r_pkn, dhb_r_peak;
  logic signed [11:0] dhb_bg_r, dhb_hi3_r, dhb_lo3_r, dhb_bgmax_r, dhb_pkn_r, dhb_peak_r;
+ logic signed [13:0] dhb_rim_pos_r, dhb_def_r, dhb_ratio_lim_r;
  logic [4:0] dhb_w_rim, dhb_w_flat, dhb_w_opp, dhb_w_near, dhb_w_depth;
  logic [4:0] dhb_w1, dhb_w2, dhb_w3, dhb_w4;
  logic [8:0] dhb_def_c, dhb_lift_l;
@@ -1137,7 +1184,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
    endcase
    px_i = $signed({2'd0, dh_cx}) + rel_d;
    if (px_i < 12'sd0) px_i = 12'sd0;
-   else if (px_i > 12'sd799) px_i = 12'sd799;
+   else if (px_i > $signed({2'd0, LAST_OUT_X})) px_i = $signed({2'd0, LAST_OUT_X});
    dh_raddr = px_i[4:0];
   end
  end
@@ -1325,7 +1372,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
 
        if (job_is_bwd) begin
         bwd_warmup_cnt <= 3'd6; bwd_rd_done <= 1'b0; bwd_ph <= 2'd0;
-        bwd_x <= 10'd796; b2m_x <= 10'd796; b3w_x <= 10'd796;
+        bwd_x <= MAX_WR_X; b2m_x <= MAX_WR_X; b3w_x <= MAX_WR_X;
         b0r_v <= 1'b0; b1a_v <= 1'b0; b1b_v <= 1'b0; b1c_v <= 1'b0;
         b2_v <= 1'b0; b2_ph <= 1'b0; b2m_v <= 1'b0; b2m_ph <= 1'b0; b2p_v <= 1'b0;
         b3a0_v <= 1'b0; b3a1_v <= 1'b0; b3a1_ph <= 1'b0; b3m_v <= 1'b0; b3m_ph <= 1'b0; b3b_v <= 1'b0;
@@ -1423,7 +1470,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
       s1_v <= 1'b1;
       if (run_ph == 4'd13) begin
        run_ph <= 4'd0;
-       if (run_x == 10'd799) begin
+       if (run_x == LAST_OUT_X) begin
         emit_state <= S_DRAIN;
         drain_cnt <= 8'd0;
        end else begin
@@ -1473,7 +1520,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
      dh_mem_we <= 1'b1;
      if (s4w_x == 10'd0) begin
       dh_tail <= 4'd0; dh_tail_ph <= 4'd0;
-     end else if (s4w_x == 10'd799) begin
+     end else if (s4w_x == LAST_OUT_X) begin
       dh_tail <= 4'd9; dh_tail_ph <= 4'd0;
       cfl_lp_flush <= 2'd3;
      end
@@ -1611,7 +1658,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
    case (emit_state)
     S_BWD: begin
      if (bwd_warmup_cnt == 3'd0 && !bwd_rd_done && bwd_ph == 2'd1) begin
-      b0r_first_px <= (bwd_x == 10'd796);
+      b0r_first_px <= (bwd_x == MAX_WR_X);
       b0r_last     <= (bwd_x == 10'd0);
       b0r_raw      <= bwd_rd_word;
      end
@@ -1736,13 +1783,13 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
      if (prefill_cnt >= 4'd1 && prefill_cnt <= 4'd7) begin
       s7_mb_r <= $signed({5'd0, (prefill_cnt == 4'd1) ? f_luma_gain : f_chroma_gain});
       case (prefill_cnt)
-       4'd1: s7_ma_r <= f_setup ? 14'sd2823  : 14'sd2611;
-       4'd2: s7_ma_r <= f_setup ? 14'sd2700  : 14'sd2497;
-       4'd3: s7_ma_r <= f_setup ? 14'sd1753  : 14'sd1621;
-       4'd4: s7_ma_r <= f_setup ? -14'sd769  : -14'sd712;
-       4'd5: s7_ma_r <= f_setup ? -14'sd1826 : -14'sd1689;
-       4'd6: s7_ma_r <= f_setup ? -14'sd3119 : -14'sd2885;
-       default: s7_ma_r <= f_setup ? 14'sd4802 : 14'sd4442;
+       4'd1: s7_ma_r <= PAL_MODE ? 14'sd2611  : (f_setup ? 14'sd2823  : 14'sd2611);
+       4'd2: s7_ma_r <= PAL_MODE ? 14'sd2977  : (f_setup ? 14'sd2700  : 14'sd2497);
+       4'd3: s7_ma_r <= PAL_MODE ? 14'sd0     : (f_setup ? 14'sd1753  : 14'sd1621);
+       4'd4: s7_ma_r <= PAL_MODE ? -14'sd1516 : (f_setup ? -14'sd769  : -14'sd712);
+       4'd5: s7_ma_r <= PAL_MODE ? -14'sd1030 : (f_setup ? -14'sd1826 : -14'sd1689);
+       4'd6: s7_ma_r <= PAL_MODE ? 14'sd0     : (f_setup ? -14'sd3119 : -14'sd2885);
+       default: s7_ma_r <= PAL_MODE ? 14'sd5306 : (f_setup ? 14'sd4802 : 14'sd4442);
       endcase
      end
     end
@@ -1766,12 +1813,30 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
       s2_pix_lg    <= mid_rd_word[37];
       s2_pix_cg    <= mid_rd_word[36];
       s2_pix_cy    <= $signed(mid_rd_word[35:24]);
-      s2_pix_ci    <= $signed(mid_rd_word[23:12]);
-      s2_pix_cq    <= $signed(mid_rd_word[11:0]);
+      if (PAL_MODE) begin
+       // Exact symmetric 3-line PAL-D delay-line demodulator [1, 2, 1]/4 on demodulated I (V) & Q (U)!
+       // Eliminates differential-phase Hannover bars with zero half-line vertical chroma shift;
+       // on top/bottom field edge lines, mirrors surviving neighbor -> (mid + neighbor)/2 cancels bars too!
+       logic signed [11:0] mi, mq, ti, tq, bi, bq;
+       logic t_ok, b_ok;
+       mi   = $signed(mid_rd_word[23:12]);
+       mq   = $signed(mid_rd_word[11:0]);
+       t_ok = (f_top_bank != f_mid_bank) && top_rd_word[36];
+       b_ok = (f_bot_bank != f_mid_bank) && bot_rd_word[36];
+       ti   = t_ok ? $signed(top_rd_word[23:12]) : (b_ok ? $signed(bot_rd_word[23:12]) : mi);
+       tq   = t_ok ? $signed(top_rd_word[11:0])  : (b_ok ? $signed(bot_rd_word[11:0])  : mq);
+       bi   = b_ok ? $signed(bot_rd_word[23:12]) : (t_ok ? $signed(top_rd_word[23:12]) : mi);
+       bq   = b_ok ? $signed(bot_rd_word[11:0])  : (t_ok ? $signed(top_rd_word[11:0])  : mq);
+       s2_pix_ci <= mid_rd_word[36] ? 12'((14'(ti) + (14'(mi) <<< 1) + 14'(bi) + 14'sd2) >>> 2) : mi;
+       s2_pix_cq <= mid_rd_word[36] ? 12'((14'(tq) + (14'(mq) <<< 1) + 14'(bq) + 14'sd2) >>> 2) : mq;
+      end else begin
+       s2_pix_ci    <= $signed(mid_rd_word[23:12]);
+       s2_pix_cq    <= $signed(mid_rd_word[11:0]);
+      end
       s2_pix_wh_c  <= wm_c;
       s2_pix_wh_v3 <= smin_v;
      end
-     if (run_ph == 4'd11 && run_x < 10'd796) begin
+     if (run_ph == 4'd11 && run_x < MAX_WR_X) begin
       lg_nxt_t <= top_yh_rd[run_nx_cl[1:0]];
       lg_nxt_m <= mid_yh_rd[run_nx_cl[1:0]];
       lg_nxt_b <= bot_yh_rd[run_nx_cl[1:0]];
@@ -1785,7 +1850,7 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
 
    // Unified 3x5 B5 y_hi + luma_good window shifter
    if ((emit_state == S_PREFILL && prefill_cnt >= 4'd6 && prefill_cnt <= 4'd10) ||
-       (emit_state == S_RUN && run_ph == 4'd13 && run_x < 10'd796)) begin
+       (emit_state == S_RUN && run_ph == 4'd13 && run_x < MAX_WR_X)) begin
     for (int k = 0; k < 4; k++) begin
      wh_top[k] <= wh_top[k + 1];
      wh_mid[k] <= wh_mid[k + 1];
@@ -1968,9 +2033,9 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
     s4w_x      <= s4_x;
    end
    if (s4w_v) begin
-    if (s4w_x == 10'd799) begin
-     dh_tail_cx <= 10'd791;
-     cfl_lp_fwa <= 5'd29;
+    if (s4w_x == LAST_OUT_X) begin
+     dh_tail_cx <= LAST_OUT_X - 10'd8;
+     cfl_lp_fwa <= LAST_OUT_X[4:0] - 5'd2;
     end
    end
 
@@ -2018,16 +2083,14 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
       4'd7: begin if (yn_k > dh_l_pkn) dh_l_pkn <= yn_k; end
       4'd8: begin if (yn_k > dh_l_pkn) dh_l_pkn <= yn_k; dh_r_bm2 <= yn_k; end
       4'd9: begin if (yn_k > dh_l_pkn) dh_l_pkn <= yn_k; dh_r_sum3 <= dh_r_sum3 + 14'(yn_k); if (yn_k > dh_r_hi3) dh_r_hi3 <= yn_k; if (yn_k < dh_r_lo3) dh_r_lo3 <= yn_k; end
-      4'd10: begin if (yn_k > dh_l_pkf) dh_l_pkf <= yn_k; dh_r_sum3 <= dh_r_sum3 + 14'(yn_k); if (yn_k > dh_r_hi3) dh_r_hi3 <= yn_k; if (yn_k < dh_r_lo3) dh_r_lo3 <= yn_k; end
+      4'd10: begin dh_l_pkf <= (yn_k > dh_l_pkn) ? yn_k : dh_l_pkn; dh_r_sum3 <= dh_r_sum3 + 14'(yn_k); if (yn_k > dh_r_hi3) dh_r_hi3 <= yn_k; if (yn_k < dh_r_lo3) dh_r_lo3 <= yn_k; end
       4'd11: begin if (yn_k > dh_l_pkf) dh_l_pkf <= yn_k; dh_r_sum3 <= dh_r_sum3 + 14'(yn_k); if (yn_k > dh_r_hi3) dh_r_hi3 <= yn_k; if (yn_k < dh_r_lo3) dh_r_lo3 <= yn_k; end
-      default: begin // dh_tap_ph==12: pre-compute l_peak & r_peak cleanly!
-       logic signed [11:0] l_pkf_fin;
-       l_pkf_fin = (yn_k > dh_l_pkf) ? yn_k : dh_l_pkf;
+      default: begin // dh_tap_ph==12: dh_l_pkf already folds dh_l_pkn (1 comparator level instead of 2 at 240 MHz!)
        dhb_c_lg   <= dh_c_lg; dhb_c_cg <= dh_c_cg;
        dhb_c_y    <= dh_c_y;  dhb_c_i  <= dh_c_i;  dhb_c_q <= dh_c_q;
        dhb_l_sum3 <= dh_l_sum3; dhb_l_hi3 <= dh_l_hi3; dhb_l_lo3 <= dh_l_lo3;
        dhb_l_bm2  <= dh_l_bm2;  dhb_l_pkn <= dh_l_pkn;
-       dhb_l_peak <= (dh_l_pkn > l_pkf_fin) ? dh_l_pkn : l_pkf_fin;
+       dhb_l_peak <= (yn_k > dh_l_pkf) ? yn_k : dh_l_pkf;
        dhb_r_sum3 <= dh_r_sum3; dhb_r_hi3 <= dh_r_hi3; dhb_r_lo3 <= dh_r_lo3;
        dhb_r_bm2  <= dh_r_bm2;  dhb_r_pkn <= dh_r_pkn;
        dhb_r_peak <= (dh_r_pkn > dh_r_pkf) ? dh_r_pkn : dh_r_pkf;
@@ -2074,26 +2137,30 @@ module ntsc_yiq_dnr_preview #(parameter bit USE_LINE_SETUP = 0, parameter bit OU
      end
      4'd1, 4'd8: begin
       logic signed [12:0] rim, spr, opp, near_d, def_d;
-      logic signed [13:0] rim_pos, ratio_lim;
       rim    = 13'(dhb_peak_r)  - 13'(dhb_bg_r);
       spr    = 13'(dhb_hi3_r)   - 13'(dhb_lo3_r);
       opp    = 13'(dhb_bgmax_r) - 13'(dhb_bg_r);
       near_d = 13'(dhb_pkn_r)   - 13'(dhb_c_y);
       def_d  = 13'(dhb_bg_r)    - 13'(dhb_c_y);
-      dhb_w_rim  <= clamp16((14'(rim) - 14'sd224) >>> 4);
-      dhb_w_flat <= clamp16((14'sd192 - 14'(spr)) >>> 3);
-      dhb_w_opp  <= clamp16((14'sd160 - 14'(opp)) >>> 3);
-      dhb_w_near <= clamp16((14'(near_d) - 14'sd32) >>> 3);
-      rim_pos    = (rim > 13'sd0) ? 14'(rim) : 14'sd0;
-      ratio_lim  = ((rim_pos <<< 1) + rim_pos) >>> 3;
-      dhb_w_depth <= clamp16((ratio_lim + 14'sd128 - 14'(def_d)) >>> 3);
+      dhb_w_rim     <= clamp16((14'(rim) - 14'sd224) >>> 4);
+      dhb_w_flat    <= clamp16((14'sd192 - 14'(spr)) >>> 3);
+      dhb_w_opp     <= clamp16((14'sd160 - 14'(opp)) >>> 3);
+      dhb_w_near    <= clamp16((14'(near_d) - 14'sd32) >>> 3);
+      dhb_rim_pos_r <= (rim > 13'sd0) ? 14'(rim) : 14'sd0;
+      dhb_def_r     <= 14'(def_d);
       if (def_d <= 13'sd0) dhb_def_c <= 9'd0;
       else if (def_d >= $signed({4'd0, f_dhb_cap_q4})) dhb_def_c <= f_dhb_cap_q4;
       else dhb_def_c <= def_d[8:0];
       if (dhb_step == 4'd8) dhb_lift_l <= 9'((dhb_lift_prod_r + 13'd8) >> 4);
      end
-     4'd2, 4'd9:  dhb_w1 <= m5_out;
-     4'd3, 4'd10: dhb_w2 <= m5_out;
+     4'd2, 4'd9: begin
+      dhb_w1          <= m5_out;
+      dhb_ratio_lim_r <= ((dhb_rim_pos_r <<< 1) + dhb_rim_pos_r) >>> 3;
+     end
+     4'd3, 4'd10: begin
+      dhb_w2      <= m5_out;
+      dhb_w_depth <= clamp16((dhb_ratio_lim_r + 14'sd128 - dhb_def_r) >>> 3);
+     end
      4'd4, 4'd11: dhb_w3 <= m5_out;
      4'd5, 4'd12: dhb_w4 <= m5_out;
      4'd6: begin

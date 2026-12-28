@@ -1,6 +1,9 @@
 // Board TBC/early-burst frontend. Raw pixels never wait for DDR processing.
 // Field descriptors and final measured/recovered phase join by full line ID.
-module comb3d_board_frontend(
+module comb3d_board_frontend #(
+ parameter COEFFICIENT_FILE="coefficients.bin",
+ parameter bit PAL_MODE=1'b0
+)(
  input wire sync_fast_clk,
  input wire clk,reset,finish,setup_75,
  input wire [17:0] rf_power, input wire burst_rf_valid,burst_rf_good,burst_rf_supported,
@@ -12,7 +15,7 @@ module comb3d_board_frontend(
  output wire out_good,out_repaired,out_shallow,out_known,out_parity,out_setup,
  output wire [63:0] out_field,out_line,output wire [8:0] out_slot,output wire [9:0] out_pixel,
  output wire signed [18:0] out_c2,output wire out_c2_good,
- output wire out_desc_valid,out_desc_good,output wire signed [15:0] out_desc_phase,
+ output wire out_desc_valid,out_desc_good,output wire out_desc_vswitch,output wire signed [15:0] out_desc_phase,
  output wire out_finish,drain_idle,protocol_error,line_dropped,meta_aborted,
  output wire [31:0] dropped_intervals,dropped_lines,
  output wire repair_vertical,output wire [141:0] audio_sync_bus,
@@ -24,13 +27,13 @@ module comb3d_board_frontend(
  output wire [23:0] ped_word,
  output wire [23:0] do_word
 );
- wire color_line_gap; wire tv,tg,tc,mv,mg,mk,mp,dp,dr,dm,di;
+ wire color_line_gap; wire tv,tg,tc,mv,mg,mk,mp,dp,dr,dm,di,sync_tip_v;
  wire signed [23:0] ts;wire [63:0] ti,tl,ml,mf;wire [7:0] tp;wire [9:0] tx;wire [8:0] ms;
- ntsc_video_early_tagged_av video(.sync_fast_clk,.clk,.reset,.in_valid,.in_ready,.in_good,.in_sample,.in_index,
+ ntsc_video_early_tagged_av #(.COEFFICIENT_FILE(PAL_MODE ? "coefficients_pal.bin" : COEFFICIENT_FILE),.PAL_MODE(PAL_MODE)) video(.sync_fast_clk,.clk,.reset,.in_valid,.in_ready,.in_good,.in_sample,.in_index,
   .out_valid(tv),.out_ready(1'b1),.out_sample(ts),.out_good(tg),.out_index(ti),.out_phase(tp),
   .out_pixel(tx),.out_line_index(tl),.out_cancel(tc),.line_dropped,.dropped_intervals,
   .meta_valid(mv),.meta_field_known(mk),.meta_line_good(mg),.meta_pair_allowed(),.meta_parity(mp),
-  .meta_aborted,.meta_field_start(mf),.meta_line_index(ml),.meta_slot(ms),.repair_vertical,.audio_sync_bus,.drain_idle(dp),
+  .meta_aborted,.meta_field_start(mf),.meta_line_index(ml),.meta_slot(ms),.repair_vertical,.audio_sync_bus,.sync_tip_valid(sync_tip_v),.drain_idle(dp),
   .parity_known(),.field_parity(),.field_start(),.field_valid(),.burst_line_index(),.burst_power(),
   .burst_correction(),.burst_phase(),.burst_state(),.burst_overrun(),.burst_reference_reset(),
   .burst_discontinuous(),.burst_good(),.burst_valid(),.request_expired(),.out_slope(),
@@ -39,21 +42,29 @@ module comb3d_board_frontend(
  rf_dropout_mask rf_mask(.clk,.reset,.valid(burst_rf_valid),.rf_index(burst_rf_index),
    .power_sample(rf_power),.rf_sample(burst_rf_sample),.fm_rep_valid,.fm_rep_group,.pixel_index(ti),
    .pixel_mask(rf_mask_q),.pixel_shallow(rf_shallow_q));
- wire fv,fg,f_strong; wire signed [15:0] fp; wire [7:0] f_amp; wire [63:0] fl;
- burst32_phase color_burst(.clk,.reset,.cancel(tc),.sample_valid(tv),.sample_good(tg),
+ wire fv,fg,f_strong,f_vswitch; wire signed [15:0] fp; wire [7:0] f_amp; wire [63:0] fl;
+ burst32_phase #(.PAL_MODE(PAL_MODE)) color_burst(.clk,.reset,.cancel(tc),.sample_valid(tv),.sample_good(tg),
   .sample_rf_bad_q(rf_mask_q),
   .line_gap(color_line_gap),.sample_data(ts),.pixel(tx),.sample_line(tl),
   .meta_valid(mv),.meta_good(mg),.meta_known(mk),.meta_parity(mp),.meta_slot(ms),.meta_line(ml),
-  .out_valid(fv),.out_good(fg),.out_strong(f_strong),.out_phase(fp),.out_amp(f_amp),.out_line(fl));
+  .out_valid(fv),.out_good(fg),.out_strong(f_strong),.out_vswitch(f_vswitch),.out_phase(fp),.out_amp(f_amp),.out_line(fl));
  wire [8:0] luma_gain_q8;
- comb3d_board_preprocess producer(.rf_mask_q,.rf_shallow_q,.fast_clk(sync_fast_clk),.clk,.reset,.source_restart(1'b0),.abort_capture(tc),
+ comb3d_board_preprocess #(
+  .WIDTH(PAL_MODE ? 1020 : 910),
+  .ACTIVE_START(PAL_MODE ? 60 : 134),
+  .ACTIVE_END(PAL_MODE ? 1012 : 894),
+  .FIRST_LINE(PAL_MODE ? 44 : 40),
+  .LAST_LINE(PAL_MODE ? 620 : 525),
+  .PAL_MODE(PAL_MODE)
+ ) producer(.rf_mask_q,.rf_shallow_q,.fast_clk(sync_fast_clk),.clk,.reset,.source_restart(1'b0),.abort_capture(tc),
   .finish(finish&&dp&&!fv),
-  .in_valid(tv),.in_sample(ts),.in_good(tg),.in_known(1'b0),.in_parity(1'b0),.in_setup(setup_75),
+  .in_valid(tv),.in_sample(ts),.in_good(tg),.in_known(1'b0),.in_parity(1'b0),.in_setup(PAL_MODE ? 1'b0 : setup_75),
   .in_field(64'd0),.in_line(tl),.in_slot(9'd0),.in_pixel(tx),
+  .sync_tip_valid(sync_tip_v),.sync_tip_good(tg),.sync_tip_idx(tx[3:0]),.sync_tip_sample(ts),
   .meta_valid(mv),.meta_known(mk),.meta_parity(mp),.meta_line(ml),.meta_field(mf),.meta_slot(ms),
-  .desc_valid(fv),.desc_good(fg),.desc_phase(fp),.desc_line(fl),
+  .desc_valid(fv),.desc_good(fg),.desc_vswitch(f_vswitch),.desc_phase(fp),.desc_line(fl),
   .out_valid,.out_ready,.out_sample,.out_good,.out_repaired,.out_shallow,.out_known,.out_parity,.out_setup,.out_field,.out_line,.out_slot,.out_pixel,
-  .out_c2,.out_c2_good,.out_desc_valid,.out_desc_good,.out_desc_phase,.out_finish,.idle(di),.dropped_lines,
+  .out_c2,.out_c2_good,.out_desc_valid,.out_desc_good,.out_desc_vswitch,.out_desc_phase,.out_finish,.idle(di),.dropped_lines,
   .out_luma_gain_q8(luma_gain_q8));
  // Field-averaged colorburst amplitude AGC (128 strong active bursts/field, 1/8 IIR).
  // Inner 20-sample flat burst core: nominal 40.00 IRE p-p burst = 131..132 in f_amp -> Q8 gain 256.
@@ -114,9 +125,9 @@ module comb3d_board_frontend(
     mv_slot_q <= ms;
     mv_known_q <= mk;
    end
-   if (fv && mv_known_q && mv_slot_q >= 9'd21 && mv_slot_q <= 9'd260) begin
+   if (fv && mv_known_q && mv_slot_q >= (PAL_MODE ? 9'd22 : 9'd21) && mv_slot_q <= (PAL_MODE ? 9'd309 : 9'd260)) begin
     last_burst_slot <= mv_slot_q;
-    if (mv_slot_q == 9'd21 || last_burst_slot == 9'd0 || mv_slot_q <= last_burst_slot) begin
+    if (mv_slot_q == (PAL_MODE ? 9'd22 : 9'd21) || last_burst_slot == 9'd0 || mv_slot_q <= last_burst_slot) begin
      if (burst_cnt == 8'd128) begin
       logic [7:0] field_mean, next_ref;
       logic signed [9:0] diff_ref;
@@ -126,7 +137,8 @@ module comb3d_board_frontend(
       burst_ref <= next_ref;
       have_burst_ref <= 1'b1;
       burst_miss_fields <= 3'd0;
-      chroma_gain_q8 <= chroma_gain_lut(next_ref);
+      // PAL LD lower-sideband burst reads ~16% below active chroma (~113 vs 131); +18 calibrates PAL AGC to 100% EBU spec.
+      chroma_gain_q8 <= chroma_gain_lut(PAL_MODE ? ((next_ref >= 8'd237) ? 8'd255 : (next_ref + 8'd18)) : next_ref);
      end else if (last_burst_slot != 9'd0) begin
       if (burst_miss_fields >= 3'd3) begin
        have_burst_ref <= 1'b0;
@@ -148,7 +160,7 @@ module comb3d_board_frontend(
  wire [23:0] vbi_f0_16, vbi_f0_17, vbi_f0_18, vbi_f1_16, vbi_f1_17, vbi_f1_18;
  wire [5:0]  vbi_valid_mask;
  wire [15:0] vbi_field_seq;
- vbi_philips_decoder vbi_dec(
+ vbi_philips_decoder #(.PAL_MODE(PAL_MODE)) vbi_dec(
   .clk, .reset,
   .in_valid(out_valid), .in_ready(out_ready), .in_good(out_good), .in_known(out_known),
   .in_parity(out_parity), .in_slot(out_slot), .in_pixel(out_pixel), .in_sample(out_sample),
@@ -158,7 +170,7 @@ module comb3d_board_frontend(
  );
  assign vbi_bus = {vbi_field_seq, vbi_valid_mask,
                    vbi_f1_18, vbi_f1_17, vbi_f1_16, vbi_f0_18, vbi_f0_17, vbi_f0_16};
- vbi_cc_wss_decoder vbi_cc_wss(
+ vbi_cc_wss_decoder #(.PAL_MODE(PAL_MODE)) vbi_cc_wss(
   .clk, .reset,
   .in_valid(out_valid), .in_ready(out_ready), .in_good(out_good), .in_known(out_known),
   .in_parity(out_parity), .in_slot(out_slot), .in_pixel(out_pixel), .in_sample(out_sample),

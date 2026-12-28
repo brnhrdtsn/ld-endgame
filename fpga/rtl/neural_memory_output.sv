@@ -10,7 +10,9 @@ module neural_memory_output #(
 
  parameter integer V_FRONT=10,V_SYNC=2,V_BACK=33,STALE_FRAMES=3,
  parameter integer PX_BITS=8,
- parameter bit     YCBCR10=1'b0
+ parameter bit     YCBCR10=1'b0,
+ parameter bit     DIRECT_480=1'b0,
+ parameter bit     PAL_MODE=(ROWS > 240)
 
 )(
 
@@ -53,7 +55,8 @@ module neural_memory_output #(
  input wire deint_clear = 1'b0,
  output wire [23:0] deint_status,
  input wire [8:0] zoom_ctrl = 9'd60,
- output logic [8:0] zoom_applied
+ output logic [8:0] zoom_applied,
+ output wire scan_480i_pixel
 
 );
 
@@ -61,11 +64,13 @@ module neural_memory_output #(
 
  // synthesis translate_off
 
- initial if(ROWS<4||ROWS>240||WIDTH<8||WIDTH>1024||WIDTH%8||WIDTH>2*H_ACTIVE)
+ initial if(ROWS<4||ROWS>288||WIDTH<8||WIDTH>1024||WIDTH%8||WIDTH>2*H_ACTIVE)
 
   $fatal(1,"Unsupported video memory dimensions");
 
  // synthesis translate_on
+
+ localparam integer ROW_W = (ROWS > 256) ? 9 : 8;
 
  wire cr,pr;
 
@@ -79,7 +84,7 @@ module neural_memory_output #(
 
  logic line_valid,line_ready,write_valid,write_ready,abort_line,seal_valid,seal_ready,seal_done,seal_good,seal_ack;
 
- logic [3:0] line_bank;logic [7:0] line_row;logic [PIX_W-1:0] write_data;
+ logic [3:0] line_bank;logic [ROW_W-1:0] line_row;logic [PIX_W-1:0] write_data;
 
  logic commit_valid,commit_ready,capture_busy,free_valid;logic [3:0] free_bank,commit_bank;
 
@@ -162,16 +167,17 @@ module neural_memory_output #(
  wire [3:0] picture_bank,decision_bank;
  wire accepted_field,decision_valid,decision_film,decision_emit,decision_long,decision_next;
  wire flush_windows=restart_sync||!memory_ready||fault;
- fallback_field_history windows(.clk,.reset(cr),.flush(flush_windows),
+ fallback_field_history #(.PAL_MODE(PAL_MODE)) windows(.clk,.reset(cr),.flush(flush_windows),
   .film_rate(1'b0),.suppress_jobs(1'b0),.commit_valid(accepted_field),.commit_complete(&cap_rows),
   .commit_parity(cap_parity),.commit_bank(cap_bank),.commit_time(cap_field),
   .job_valid(window_valid),.job_ready(window_ready),.job_banks(window_banks),
   .job_parity(window_parity),.job_midpoint(),.job_time(window_time),.next_time(second_time),
   .done(pair_done),.discard(),.cancel(window_cancel),.overrun(window_overrun),
   .pins(history_pins),.busy(window_busy),.discontinuity(window_gap));
+ wire z_scan_480i = DIRECT_480 && zoom_ctrl[0];
  bwdif_picture_queue pictures(.clk,.reset(cr),.flush(flush_windows||window_gap),
   .decision_previous(job_old),.decision_following(job_opposite),.decision_parity(job_parity),
-  .decision_valid,.decision_bank,.decision_film,.decision_emit,.decision_long,.decision_next,
+  .decision_valid,.decision_bank,.decision_film(decision_film && !z_scan_480i),.decision_emit(z_scan_480i ? 1'b1 : decision_emit),.decision_long(decision_long && !z_scan_480i),.decision_next,
   .sealed(accepted_field),.sealed_bank(cap_bank),.sealed_time(cap_field),
   .pair_start(window_valid&&window_ready),.window_banks,.bypass_filter,.single_filter,.filter_second,
   .picture_valid,.picture_ready,.picture_parity,.picture_bank,
@@ -218,7 +224,7 @@ wire fill_bready;
 neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(cad_araddr),.a_arlen(cad_arlen),.a_arvalid(cad_arvalid),.a_arready(cad_arready),.a_rdata(cad_rdata),.a_rresp(cad_rresp),.a_rid(cad_rid),.a_rvalid(cad_rvalid),.a_rlast(cad_rlast),.a_rready(cad_rready),.a_arsize(3'd5),.a_arburst(2'd1),.a_arid(7'd0),
 .b_araddr(pair_araddr),.b_arlen(pair_arlen),.b_arvalid(pair_arvalid),.b_arready(pair_arready),.b_rdata(pair_rdata),.b_rresp(pair_rresp),.b_rid(pair_rid),.b_rvalid(pair_rvalid),.b_rlast(pair_rlast),.b_rready(pair_rready),.b_arsize(3'd5),.b_arburst(2'd1),.b_arid(7'd0),
 .araddr(metric_araddr),.arlen(metric_arlen),.arvalid(metric_arvalid),.arready(metric_arready),.rdata(metric_rdata),.rresp(metric_rresp),.rid(metric_rid),.rvalid(metric_rvalid),.rlast(metric_rlast),.rready(metric_rready),.arsize(),.arburst(),.arid());
- ivtc_owner #(.WIDTH(WIDTH-32)) ownership(.clk,.reset(cr),.memory_ready,.fault,.source_restart(restart_sync),
+ ivtc_owner #(.WIDTH(WIDTH-32),.PAL_MODE(PAL_MODE)) ownership(.clk,.reset(cr),.memory_ready,.fault,.source_restart(restart_sync),
 
   .capture_start(start_valid&&!capture_busy&&memory_ready&&!fault&&free_valid),
 
@@ -293,39 +299,55 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
  wire [2:0] video_pixel_flags,video_flags_sync;
  // Synchronous clk-domain zoom control & windowed row-pair bounds for 3-mode Direct720 scaler.
+ // When DIRECT_480=1, all row pairs are always active (no vertical letterbox crop).
+ // In PAL_MODE, zoom_ctrl[6:0] encodes vstart in 2-line units (0..72 -> 0..144 lines, default 36 -> 72 lines).
+ localparam logic [6:0] ZOOM_VSTART_DEF = DIRECT_480 ? 7'd0 : (PAL_MODE ? 7'd36 : 7'd60);
+ localparam logic [6:0] ZOOM_VSTART_MAX = PAL_MODE ? 7'd72 : 7'd120;
  wire [1:0] z_req_mode   = (zoom_ctrl[8:7] <= 2'd2) ? zoom_ctrl[8:7] : 2'd0;
- wire [6:0] z_req_vstart = (zoom_ctrl[6:0] <= 7'd120) ? zoom_ctrl[6:0] : 7'd60;
- wire [8:0] z_need_lo    = (z_req_vstart >= 7'd2) ? (9'(z_req_vstart) - 9'd2) : 9'd0;
- wire [8:0] z_need_hi    = (z_req_vstart <= 7'd118) ? (9'(z_req_vstart) + 9'd361) : 9'd479;
- wire [7:0] z_pair_start = (z_req_mode == 2'd1) ? {z_need_lo[8:3], 2'b00} : 8'd0;
- wire [8:0] z_pair_end   = (z_req_mode == 2'd1) ? ({1'b0, z_need_hi[8:1]} + 9'd1) : 9'(ROWS);
+ wire [6:0] z_req_vstart = (zoom_ctrl[6:0] <= ZOOM_VSTART_MAX) ? zoom_ctrl[6:0] : ZOOM_VSTART_DEF;
+ wire [9:0] z_vstart_px  = PAL_MODE ? {2'b00, z_req_vstart, 1'b0} : {3'b000, z_req_vstart};
+ wire [9:0] z_need_lo    = (z_vstart_px >= 10'd2) ? (z_vstart_px - 10'd2) : 10'd0;
+ wire [9:0] z_need_hi    = PAL_MODE
+  ? ((z_vstart_px + 10'd433 <= 10'd575) ? (z_vstart_px + 10'd433) : 10'd575)
+  : ((z_vstart_px <= 10'd118) ? (z_vstart_px + 10'd361) : 10'd479);
+ wire [ROW_W-1:0] z_pair_start = (!DIRECT_480 && z_req_mode == 2'd1) ? ROW_W'({z_need_lo[9:3], 2'b00}) : ROW_W'(0);
+ wire [8:0] z_pair_end   = (!DIRECT_480 && z_req_mode == 2'd1) ? (z_need_hi[9:1] + 9'd1) : 9'(ROWS);
  logic [1:0] cycle_zoom_mode;
  logic [6:0] cycle_zoom_vstart;
- logic [7:0] cycle_pair_start;
+ logic [ROW_W-1:0] cycle_pair_start;
  logic [8:0] cycle_pair_end;
+ logic       req_is_480i, req_next_parity;
 
  logic cache_read,cache_valid;logic [1:0] cache_slot;logic [9:0] cache_x;logic [2*PIX_W-1:0] cache_data;
 
- neural_cached_raster #(.BOB(BOB),.WIDTH(WIDTH),.ROWS(ROWS),.H_ACTIVE(H_ACTIVE),.H_FRONT(H_FRONT),.H_SYNC(H_SYNC),.H_BACK(H_BACK),
-
-  .V_FRONT(V_FRONT),.V_SYNC(V_SYNC),.V_BACK(V_BACK),.STALE_FRAMES(STALE_FRAMES),.PX_BITS(PX_BITS),.YCBCR10(YCBCR10)) raster(.film_request,.film_mode,
-
-  .video_pixel_flags,.pixel_clk(pixel_clk),.reset(pr),.command(command),.command_valid(command_valid),.command_take(command_take),
-
-  .event_data(event_data),.event_valid(event_valid),.event_ready(event_ready),
-
-  .cache_read(cache_read),.cache_slot(cache_slot),.cache_x(cache_x),.cache_valid(cache_valid),.cache_data(cache_data),
-
-  .out_rgb(out_rgb),.out_de(out_de),.out_hsync_n(out_hsync_n),.out_vsync_n(out_vsync_n),.out_good(out_good),.out_colour_good(out_colour_good),
-
-  .out_frame_start(out_frame_start),.out_parity(out_parity),.out_field(out_field),.out_x(out_x),.out_y(out_y),
-
-  .row_underflows(row_underflows),.frames_repeated(frames_repeated),.signal_lost(signal_lost),.event_overflow(event_overflow),
-  .zoom_applied());
+ generate
+  if (DIRECT_480) begin : gen_direct480_raster
+   direct480_raster #(.BOB(BOB),.WIDTH(WIDTH),.ROWS(ROWS),.STALE_FRAMES(STALE_FRAMES),.PX_BITS(PX_BITS),.YCBCR10(YCBCR10)) raster(
+    .film_request,.film_mode,.video_pixel_flags,.pixel_clk(pixel_clk),.reset(pr),
+    .command(command),.command_valid(command_valid),.command_take(command_take),
+    .event_data(event_data),.event_valid(event_valid),.event_ready(event_ready),
+    .cache_read(cache_read),.cache_slot(cache_slot),.cache_x(cache_x),.cache_valid(cache_valid),.cache_data(cache_data),
+    .out_rgb(out_rgb),.out_de(out_de),.out_hsync_n(out_hsync_n),.out_vsync_n(out_vsync_n),.out_good(out_good),.out_colour_good(out_colour_good),
+    .out_frame_start(out_frame_start),.out_parity(out_parity),.out_field(out_field),.out_x(out_x),.out_y(out_y),
+    .row_underflows(row_underflows),.frames_repeated(frames_repeated),.signal_lost(signal_lost),.event_overflow(event_overflow),
+    .zoom_ctrl(zoom_ctrl),.zoom_applied(),.scan_480i_out(scan_480i_pixel));
+  end else begin : gen_direct720_raster
+   assign scan_480i_pixel = 1'b0;
+   neural_cached_raster #(.BOB(BOB),.WIDTH(WIDTH),.ROWS(ROWS),.H_ACTIVE(H_ACTIVE),.H_FRONT(H_FRONT),.H_SYNC(H_SYNC),.H_BACK(H_BACK),
+    .V_FRONT(V_FRONT),.V_SYNC(V_SYNC),.V_BACK(V_BACK),.STALE_FRAMES(STALE_FRAMES),.PX_BITS(PX_BITS),.YCBCR10(YCBCR10)) raster(.film_request,.film_mode,
+    .video_pixel_flags,.pixel_clk(pixel_clk),.reset(pr),.command(command),.command_valid(command_valid),.command_take(command_take),
+    .event_data(event_data),.event_valid(event_valid),.event_ready(event_ready),
+    .cache_read(cache_read),.cache_slot(cache_slot),.cache_x(cache_x),.cache_valid(cache_valid),.cache_data(cache_data),
+    .out_rgb(out_rgb),.out_de(out_de),.out_hsync_n(out_hsync_n),.out_vsync_n(out_vsync_n),.out_good(out_good),.out_colour_good(out_colour_good),
+    .out_frame_start(out_frame_start),.out_parity(out_parity),.out_field(out_field),.out_x(out_x),.out_y(out_y),
+    .row_underflows(row_underflows),.frames_repeated(frames_repeated),.signal_lost(signal_lost),.event_overflow(event_overflow),
+    .zoom_applied());
+  end
+ endgenerate
 
  logic fetch_valid,fetch_ready,fetch_done,fetch_good,fetch_ack,release_valid,memory_idle;
 
- logic [1:0] fetch_slot,done_slot,release_slot;logic [7:0] fetch_row;logic [63:0] fetch_tag,done_tag;
+ logic [1:0] fetch_slot,done_slot,release_slot;logic [ROW_W-1:0] fetch_row;logic [63:0] fetch_tag,done_tag;
 
  logic [3:0] cache_owned;
 
@@ -401,7 +423,7 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
   .fetch_bank(candidate_bank),.fetch_opposite(cycle_opposite),.fetch_neural(cycle_neural),.fetch_parity(cycle_parity),
 
-  .fetch_neighbour_good(cycle_rows[cycle_parity?(fetch_row==0?8'd0:fetch_row-8'd1):(fetch_row==ROWS-1?fetch_row:fetch_row+8'd1)]),.fetch_slot(fetch_slot),.fetch_row(fetch_row),.fetch_tag(fetch_tag),
+  .fetch_neighbour_good(cycle_rows[cycle_parity?(fetch_row==0?ROW_W'(0):fetch_row-ROW_W'(1)):(fetch_row==ROWS-1?fetch_row:fetch_row+ROW_W'(1))]),.fetch_slot(fetch_slot),.fetch_row(fetch_row),.fetch_tag(fetch_tag),
 
   .fetch_done(fetch_done),.fetch_good(fetch_good),.done_slot(done_slot),.done_tag(done_tag),.fetch_ack(fetch_ack),
 
@@ -448,10 +470,11 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
  logic cycle_active,frame_requested,header_sent,adopted,fetch_active;
  wire eligible;
- wire take_pending = pending_valid && !restart_sync && eligible;
+ wire parity_ok    = !(DIRECT_480 && z_scan_480i && req_is_480i) || (pending_parity == req_next_parity);
+ wire take_pending = pending_valid && !restart_sync && eligible && parity_ok;
  wire launch = !event_available && !fault && !cycle_active && frame_requested &&
                (take_pending || front_valid);
- ivtc_rf_age_gate age_gate(.clk,.reset(cr),.restart(restart_sync),.rf_taken,.rf_index,
+ ivtc_rf_age_gate #(.PAL_MODE(PAL_MODE)) age_gate(.clk,.reset(cr),.restart(restart_sync),.rf_taken,.rf_index,
      .request(event_available && event_q[17:16]==0),.launch,.take_pending,
      .pending_film(pending_neural),.pending_long,.pending_tag(pending_field[31:0]),
      .front_tag(front_field[31:0]),.eligible);
@@ -459,7 +482,7 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
  logic [7:0] epoch;logic [8:0] retired;logic [3:0] prepared;
 
- logic [1:0] active_slot;logic [7:0] active_row;
+ logic [1:0] active_slot;logic [ROW_W-1:0] active_row;
 
  logic select_valid;logic [1:0] selected_slot;logic [8:0] selected_row;
 
@@ -485,7 +508,7 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
  assign fetch_valid=!cr&&!fault&&!event_available&&cycle_active&&!fetch_active&&!tx_valid&&select_valid&&cycle_rows[selected_row];
 
- assign fetch_slot=selected_slot;assign fetch_row=selected_row[7:0];assign fetch_tag={48'd0,epoch,selected_row[7:0]};
+ assign fetch_slot=selected_slot;assign fetch_row=selected_row[ROW_W-1:0];assign fetch_tag={47'd0,epoch,9'(selected_row)};
 
  always_ff @(posedge clk) begin
 
@@ -505,8 +528,9 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
    epoch<=0;retired<=0;prepared<=0;active_slot<=0;active_row<=0;
 
    fetch_ack<=0;release_valid<=0;release_slot<=0;scheduler_fault<=0;
-   cycle_zoom_mode<=2'd0;cycle_zoom_vstart<=7'd60;cycle_pair_start<=8'd0;cycle_pair_end<=9'(ROWS);
-   zoom_applied<=9'd60;
+   cycle_zoom_mode<=2'd0;cycle_zoom_vstart<=ZOOM_VSTART_DEF;cycle_pair_start<=ROW_W'(0);cycle_pair_end<=9'(ROWS);
+   zoom_applied<={2'd0,ZOOM_VSTART_DEF};
+   req_is_480i<=1'b0;req_next_parity<=1'b0;
 
    for(integer s=0;s<4;s++) begin slot_state[s]<=EMPTY;slot_row[s]<=0;end
 
@@ -526,7 +550,7 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
    if(event_available) begin
 
-    if(event_q[17:16]==0) frame_requested<=1;
+    if(event_q[17:16]==0) begin frame_requested<=1;req_is_480i<=event_q[9];req_next_parity<=event_q[8];end
 
     if(event_q[17:16]==1&&event_q[15:8]==epoch&&cycle_active) begin
 
@@ -541,15 +565,15 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
     if(retiring&&cycle_active) begin
 
-     if({1'b0,retired_row}!=retired) scheduler_fault<=1;
+     if(retired_row!=retired[7:0]) scheduler_fault<=1;
 
-     retired<={1'b0,retired_row}+9'd1;slot_row[retired_slot]<={1'b0,retired_row}+9'd4;
+     retired<=retired+9'd1;slot_row[retired_slot]<=retired+9'd4;
 
      if(slot_state[retired_slot]!=WAITING) begin
 
       if(cache_owned[retired_slot]) begin release_valid<=1;release_slot<=retired_slot;end
 
-      slot_state[retired_slot]<=({1'b0,retired_row}+9'd4<cycle_pair_end)?NEED:EMPTY;
+      slot_state[retired_slot]<=(retired+9'd4<cycle_pair_end)?NEED:EMPTY;
 
      end
 
@@ -561,7 +585,7 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
     if(launch) begin
 
-     cycle_active<=1;frame_requested<=0;epoch<=epoch+8'd1;retired<={1'b0,z_pair_start};prepared<=0;header_sent<=0;adopted<=0;
+     cycle_active<=1;frame_requested<=0;epoch<=epoch+8'd1;retired<=9'(z_pair_start);prepared<=0;header_sent<=0;adopted<=0;
      cycle_zoom_mode<=z_req_mode;cycle_zoom_vstart<=z_req_vstart;
      cycle_pair_start<=z_pair_start;cycle_pair_end<=z_pair_end;
 
@@ -576,7 +600,7 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
      if(take_pending)pending_valid<=0;
 
-     for(integer s=0;s<4;s++) begin slot_state[s]<=NEED;slot_row[s]<={1'b0,z_pair_start}+9'(s);end
+     for(integer s=0;s<4;s++) begin slot_state[s]<=NEED;slot_row[s]<=9'(z_pair_start)+9'(s);end
 
     end
 
@@ -592,11 +616,11 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
      if(fetch_done&&fetch_active) begin
 
-      if(done_slot!=active_slot||done_tag!={48'd0,epoch,active_row}) scheduler_fault<=1;
+      if(done_slot!=active_slot||done_tag!={47'd0,epoch,9'(active_row)}) scheduler_fault<=1;
 
       fetch_ack<=1;fetch_active<=0;
 
-      if({1'b0,active_row}<retired) begin
+      if(9'(active_row)<retired) begin
 
        release_valid<=1;release_slot<=active_slot;
 
@@ -604,17 +628,17 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
       end else begin
 
-       tx_valid<=1;tx_data<={1'b0,epoch,51'd0,cycle_zoom_mode,cycle_zoom_vstart,active_row,active_slot,fetch_good};
+       tx_valid<=1;tx_data<={1'b0,epoch,50'd0,((ROW_W>8)?active_row[ROW_W-1]:1'b0),cycle_zoom_mode,cycle_zoom_vstart,active_row[7:0],active_slot,fetch_good};
 
-       slot_state[active_slot]<=SENT;if({1'b0,active_row}<{1'b0,cycle_pair_start}+9'd4) prepared[active_slot]<=1;
+       slot_state[active_slot]<=SENT;if(9'(active_row)<9'(cycle_pair_start)+9'd4) prepared[active_slot]<=1;
 
       end
 
      end else if(cycle_active&&select_valid&&!cycle_rows[selected_row]) begin
 
-      tx_valid<=1;tx_data<={1'b0,epoch,51'd0,cycle_zoom_mode,cycle_zoom_vstart,selected_row[7:0],selected_slot,1'b0};
+      tx_valid<=1;tx_data<={1'b0,epoch,50'd0,((ROW_W>8)?selected_row[8]:1'b0),cycle_zoom_mode,cycle_zoom_vstart,selected_row[7:0],selected_slot,1'b0};
 
-      slot_state[selected_slot]<=SENT;if(selected_row<{1'b0,cycle_pair_start}+9'd4) prepared[selected_slot]<=1;
+      slot_state[selected_slot]<=SENT;if(selected_row<9'(cycle_pair_start)+9'd4) prepared[selected_slot]<=1;
 
      end else if(cycle_active&&prepared==4'b1111&&!header_sent) begin
 
@@ -685,7 +709,7 @@ logic [15:0] diagnostic_complete,diagnostic_partial,diagnostic_bad_input;
 
    if(cap_commit&&!(&cap_rows)&&diagnostic_partial!=65535)diagnostic_partial<=diagnostic_partial+16'd1;
 
-   if(pixel_valid&&pixel_x>=16&&pixel_x<784&&!pixel_data[PIX_W-1]&&diagnostic_bad_input!=65535)diagnostic_bad_input<=diagnostic_bad_input+16'd1;
+   if(pixel_valid&&pixel_x>=16&&int'(pixel_x)<(WIDTH-16)&&!pixel_data[PIX_W-1]&&diagnostic_bad_input!=65535)diagnostic_bad_input<=diagnostic_bad_input+16'd1;
 
   end
 

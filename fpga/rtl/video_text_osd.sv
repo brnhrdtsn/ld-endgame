@@ -41,7 +41,8 @@ module video_text_osd #(
  parameter integer IDLE_Y0 = 24,
  parameter integer IDLE_SUB_X0 = 928,
  parameter integer IDLE_SUB_Y0 = 64,
- parameter integer IDLE_SUB_COLS = 20
+ parameter integer IDLE_SUB_COLS = 20,
+ parameter bit DIRECT_480 = 1'b0
 )(
  input wire bus_clk, bus_reset,
  input wire csr_read, csr_write,
@@ -52,6 +53,8 @@ module video_text_osd #(
  input wire pixel_clk, pixel_reset,
  input wire signal_lost = 1'b0,
  input wire zoom_wide = 1'b0,
+ input wire scan_480i = 1'b0,
+ input wire field_parity = 1'b0,
  input wire [23:0] rgb,
  input wire de, hsync_n, vsync_n, frame_start,
  output logic [23:0] out_rgb,
@@ -76,7 +79,7 @@ module video_text_osd #(
  wire osd_en_pix, osd_applied_bus, cc_en_pix, cc_applied_bus, hps_ready_pix, zoom_wide_pix;
  wire [1:0] edge_mask_gray_pix, edge_mask_gray_applied_bus;
  wire [1:0] edge_mask_pix, edge_mask_applied_bus;
- logic osd_en_frame, cc_en_frame, hps_ready_frame, zoom_wide_frame;
+ logic osd_en_frame, cc_en_frame, hps_ready_frame, zoom_wide_frame, scan_480i_frame, parity_frame;
  logic [1:0] edge_mask_frame, edge_mask_gray_frame;
 
  wire full_write = csr_write && !csr_read && (csr_byteenable == 4'hF);
@@ -147,47 +150,125 @@ module video_text_osd #(
  wire cc_en_now     = frame_start ? cc_en_pix : cc_en_frame;
  wire [1:0] mask_now = frame_start ? edge_mask_pix : edge_mask_frame;
  wire wide_now      = frame_start ? zoom_wide_pix : zoom_wide_frame;
+ wire scan_480i_now = DIRECT_480 ? (frame_start ? scan_480i : scan_480i_frame) : 1'b0;
+ wire parity_now    = DIRECT_480 ? (frame_start ? field_parity : parity_frame) : 1'b0;
  wire hps_ready_now = ENABLE_IDLE_TEXT ? (frame_start ? hps_ready_pix : hps_ready_frame) : 1'b0;
  wire choose_idle   = ENABLE_IDLE_TEXT ? (frame_start ?
                        (signal_lost ? (idle_r || (lost_count >= LOST_FRAMES - 1)) : 1'b0) : idle_r) : 1'b0;
 
+ // Normalized 720x480 coordinates when DIRECT_480=1:
+ //   - mask_y uses true interlaced scanline {px_y[8:0], parity_now} so overscan edge-masking
+ //     crops exact even+odd lines at top/bottom.
+ //   - norm_y uses field-paired {px_y[8:0], 1'b0} in 480i so BOTH Top and Bottom fields render
+ //     all 16 font rows (16 lines/field = 32 frame lines, matching Pioneer LD OSDs & NTSC CEA-608
+ //     with zero missing 1-px horizontal strokes and zero 30 Hz CRT interline twitter).
+ localparam integer SD_OSD_X0      = 32;
+ localparam integer SD_OSD_Y0      = 16;
+ localparam integer SD_OSD_W       = OSD_COLS * 10;       // 600 px (10x32 field-paired glyphs)
+ localparam integer SD_OSD_H       = OSD_ROWS * 32;       // 96 px (16 lines/field in 480i)
+ localparam integer SD_CC_X0       = 104;
+ localparam integer SD_CC_Y0       = 320;
+ localparam integer SD_CC_W        = CC_COLS * 16;        // 512 px (16x32 field-paired glyphs)
+ localparam integer SD_CC_H        = CC_ROWS * 32;        // 128 px (16 lines/field in 480i)
+ localparam integer SD_IDLE_X0     = 588;
+ localparam integer SD_IDLE_Y0     = 20;
+ localparam integer SD_IDLE_W      = IDLE_CHARS * 10;     // 100 px (right edge = 688)
+ localparam integer SD_IDLE_H      = 32;                  // 32 px (16 lines/field in 480i)
+ localparam integer SD_IDLE_SUB_X0 = 488;
+ localparam integer SD_IDLE_SUB_Y0 = 56;
+ localparam integer SD_IDLE_SUB_W  = IDLE_SUB_COLS * 10;  // 200 px (right edge = 688)
+
+ wire [10:0] norm_x = DIRECT_480 ? (scan_480i_now ? {1'b0, px_x[10:1]} : px_x) : px_x;
+ wire [10:0] mask_y = DIRECT_480 ? (scan_480i_now ? {1'b0, px_y[8:0], parity_now} : px_y) : px_y;
+ wire [10:0] norm_y = DIRECT_480 ? (scan_480i_now ? {1'b0, px_y[8:0], 1'b0}       : px_y) : px_y;
+
  // Clean configurable overscan edge masking (applied to active picture before OSD/CC overlay):
- //   mode 1 (Subtle): 6 px V / 8 px H; mode 2 (Standard): 12 px V / 16 px H; mode 3 (Wide): 18 px V / 24 px H
- wire [4:0] mask_vy = (mask_now == 2'd1) ? 5'd6  : (mask_now == 2'd2) ? 5'd12 : (mask_now == 2'd3) ? 5'd18 : 5'd0;
- wire [4:0] mask_hx = (mask_now == 2'd1) ? 5'd8  : (mask_now == 2'd2) ? 5'd16 : (mask_now == 2'd3) ? 5'd24 : 5'd0;
- wire [10:0] pic_x_lo = wide_now ? 11'd0    : 11'd160;
- wire [10:0] pic_x_hi = wide_now ? 11'd1280 : 11'd1120;
+ //   720p: mode 1: 6 V / 8 H; mode 2: 12 V / 16 H; mode 3: 18 V / 24 H
+ //   480:  mode 1: 4 V / 6 H; mode 2:  8 V / 12 H; mode 3: 12 V / 18 H (in normalized 720x480)
+ wire [4:0] mask_vy = DIRECT_480
+                      ? ((mask_now == 2'd1) ? 5'd4 : (mask_now == 2'd2) ? 5'd8  : (mask_now == 2'd3) ? 5'd12 : 5'd0)
+                      : ((mask_now == 2'd1) ? 5'd6 : (mask_now == 2'd2) ? 5'd12 : (mask_now == 2'd3) ? 5'd18 : 5'd0);
+ wire [4:0] mask_hx = DIRECT_480
+                      ? ((mask_now == 2'd1) ? 5'd6 : (mask_now == 2'd2) ? 5'd12 : (mask_now == 2'd3) ? 5'd18 : 5'd0)
+                      : ((mask_now == 2'd1) ? 5'd8 : (mask_now == 2'd2) ? 5'd16 : (mask_now == 2'd3) ? 5'd24 : 5'd0);
+ wire [10:0] pic_x_lo = DIRECT_480 ? 11'd0   : (wide_now ? 11'd0    : 11'd160);
+ wire [10:0] pic_x_hi = DIRECT_480 ? 11'd720 : (wide_now ? 11'd1280 : 11'd1120);
+ wire [10:0] pic_y_hi = DIRECT_480 ? 11'd480 : 11'd720;
  wire edge_masked_0 = (mask_now != 2'd0) && de &&
-                      ((px_y < {6'd0, mask_vy}) || (px_y >= (11'd720 - {6'd0, mask_vy})) ||
-                       (px_x < (pic_x_lo + {6'd0, mask_hx})) || (px_x >= (pic_x_hi - {6'd0, mask_hx})));
+                      ((mask_y < {6'd0, mask_vy}) || (mask_y >= (pic_y_hi - {6'd0, mask_vy})) ||
+                       (norm_x < (pic_x_lo + {6'd0, mask_hx})) || (norm_x >= (pic_x_hi - {6'd0, mask_hx})));
+
+ localparam integer EFF_OSD_X0      = DIRECT_480 ? SD_OSD_X0      : OSD_X0;
+ localparam integer EFF_OSD_Y0      = DIRECT_480 ? SD_OSD_Y0      : OSD_Y0;
+ localparam integer EFF_OSD_W       = DIRECT_480 ? SD_OSD_W       : OSD_W;
+ localparam integer EFF_OSD_H       = DIRECT_480 ? SD_OSD_H       : OSD_H;
+ localparam integer EFF_CC_X0       = DIRECT_480 ? SD_CC_X0       : CC_X0;
+ localparam integer EFF_CC_Y0       = DIRECT_480 ? SD_CC_Y0       : CC_Y0;
+ localparam integer EFF_CC_W        = DIRECT_480 ? SD_CC_W        : CC_W;
+ localparam integer EFF_CC_H        = DIRECT_480 ? SD_CC_H        : CC_H;
+ localparam integer EFF_IDLE_X0     = DIRECT_480 ? SD_IDLE_X0     : IDLE_X0;
+ localparam integer EFF_IDLE_Y0     = DIRECT_480 ? SD_IDLE_Y0     : IDLE_Y0;
+ localparam integer EFF_IDLE_W      = DIRECT_480 ? SD_IDLE_W      : IDLE_W;
+ localparam integer EFF_IDLE_H      = DIRECT_480 ? SD_IDLE_H      : IDLE_H;
+ localparam integer EFF_IDLE_SUB_X0 = DIRECT_480 ? SD_IDLE_SUB_X0 : IDLE_SUB_X0;
+ localparam integer EFF_IDLE_SUB_Y0 = DIRECT_480 ? SD_IDLE_SUB_Y0 : IDLE_SUB_Y0;
+ localparam integer EFF_IDLE_SUB_W  = DIRECT_480 ? SD_IDLE_SUB_W  : IDLE_SUB_W;
 
  wire in_osd_0 = osd_en_now && !choose_idle && de &&
-                 (px_x >= 11'(OSD_X0)) && (px_x < 11'(OSD_X0 + OSD_W)) &&
-                 (px_y >= 11'(OSD_Y0)) && (px_y < 11'(OSD_Y0 + OSD_H));
+                 (norm_x >= 11'(EFF_OSD_X0)) && (norm_x < 11'(EFF_OSD_X0 + EFF_OSD_W)) &&
+                 (norm_y >= 11'(EFF_OSD_Y0)) && (norm_y < 11'(EFF_OSD_Y0 + EFF_OSD_H));
  wire in_cc_0  = cc_en_now && !choose_idle && de &&
-                 (px_x >= 11'(CC_X0)) && (px_x < 11'(CC_X0 + CC_W)) &&
-                 (px_y >= 11'(CC_Y0)) && (px_y < 11'(CC_Y0 + CC_H));
+                 (norm_x >= 11'(EFF_CC_X0)) && (norm_x < 11'(EFF_CC_X0 + EFF_CC_W)) &&
+                 (norm_y >= 11'(EFF_CC_Y0)) && (norm_y < 11'(EFF_CC_Y0 + EFF_CC_H));
  wire in_box_0 = in_osd_0 || in_cc_0;
- wire [10:0] x_rel_0 = in_cc_0 ? (px_x - 11'(CC_X0)) : (px_x - 11'(OSD_X0));
- wire [10:0] y_rel_0 = in_cc_0 ? (px_y - 11'(CC_Y0)) : (px_y - 11'(OSD_Y0));
+ wire [10:0] x_rel_0 = in_cc_0 ? (norm_x - 11'(EFF_CC_X0)) : (norm_x - 11'(EFF_OSD_X0));
+ wire [10:0] y_rel_0 = in_cc_0 ? (norm_y - 11'(EFF_CC_Y0)) : (norm_y - 11'(EFF_OSD_Y0));
 
  wire in_idle_title_0 = choose_idle && de &&
-                        (px_x >= 11'(IDLE_X0)) && (px_x < 11'(IDLE_X0 + IDLE_W)) &&
-                        (px_y >= 11'(IDLE_Y0)) && (px_y < 11'(IDLE_Y0 + IDLE_H));
+                        (norm_x >= 11'(EFF_IDLE_X0)) && (norm_x < 11'(EFF_IDLE_X0 + EFF_IDLE_W)) &&
+                        (norm_y >= 11'(EFF_IDLE_Y0)) && (norm_y < 11'(EFF_IDLE_Y0 + EFF_IDLE_H));
  wire in_idle_boot_0  = choose_idle && !hps_ready_now && de &&
-                        (px_x >= 11'(IDLE_X0)) && (px_x < 11'(IDLE_X0 + IDLE_W)) &&
-                        (px_y >= 11'(IDLE_SUB_Y0)) && (px_y < 11'(IDLE_SUB_Y0 + IDLE_H));
+                        (norm_x >= 11'(EFF_IDLE_X0)) && (norm_x < 11'(EFF_IDLE_X0 + EFF_IDLE_W)) &&
+                        (norm_y >= 11'(EFF_IDLE_SUB_Y0)) && (norm_y < 11'(EFF_IDLE_SUB_Y0 + EFF_IDLE_H));
  wire in_idle_sub_0   = choose_idle && hps_ready_now && de &&
-                        (px_x >= 11'(IDLE_SUB_X0)) && (px_x < 11'(IDLE_SUB_X0 + IDLE_SUB_W)) &&
-                        (px_y >= 11'(IDLE_SUB_Y0)) && (px_y < 11'(IDLE_SUB_Y0 + IDLE_H));
- wire [10:0] idle_x_rel_0     = px_x - 11'(IDLE_X0);
- wire [10:0] idle_y_rel_0     = px_y - 11'(IDLE_Y0);
- wire [10:0] idle_sub_x_rel_0 = px_x - 11'(IDLE_SUB_X0);
- wire [10:0] idle_sub_y_rel_0 = px_y - 11'(IDLE_SUB_Y0);
+                        (norm_x >= 11'(EFF_IDLE_SUB_X0)) && (norm_x < 11'(EFF_IDLE_SUB_X0 + EFF_IDLE_SUB_W)) &&
+                        (norm_y >= 11'(EFF_IDLE_SUB_Y0)) && (norm_y < 11'(EFF_IDLE_SUB_Y0 + EFF_IDLE_H));
+ wire [10:0] idle_x_rel_0     = norm_x - 11'(EFF_IDLE_X0);
+ wire [10:0] idle_y_rel_0     = norm_y - 11'(EFF_IDLE_Y0);
+ wire [10:0] idle_sub_x_rel_0 = norm_x - 11'(EFF_IDLE_SUB_X0);
+ wire [10:0] idle_sub_y_rel_0 = norm_y - 11'(EFF_IDLE_SUB_Y0);
 
- wire [8:0] char_rd_addr = in_idle_sub_0 ? {3'd3, idle_sub_x_rel_0[9:4]} :
-                           in_cc_0       ? {1'b1, y_rel_0[6:5], 1'b0, x_rel_0[8:4]} :
-                                           {1'b0, y_rel_0[6:5], x_rel_0[9:4]};
+ // Shared exact /10 and %10 for DIRECT_480 10-px-wide cells (x in 0..599; 205/2048 exact for 0..1019, 0 DSPs):
+ wire [9:0]  x10_in_0  = (in_idle_title_0 || in_idle_boot_0) ? idle_x_rel_0[9:0] :
+                         (in_idle_sub_0 ? idle_sub_x_rel_0[9:0] : x_rel_0[9:0]);
+ wire [17:0] x10_mul_0 = ({1'b0, x10_in_0, 7'd0}) + ({2'd0, x10_in_0, 6'd0}) +
+                         ({5'd0, x10_in_0, 3'd0}) + ({6'd0, x10_in_0, 2'd0}) +
+                         {8'd0, x10_in_0};
+ wire [5:0]  col10_0     = x10_mul_0[16:11];
+ wire [9:0]  col10_x10_0 = ({1'b0, col10_0, 3'd0}) + ({3'd0, col10_0, 1'b0});
+ wire [3:0]  sub10_0     = 4'(x10_in_0 - col10_x10_0);
+
+ function automatic logic [2:0] map10_col(input logic [3:0] s);
+  case (s)
+   4'd0:    return 3'd0;
+   4'd1:    return 3'd1;
+   4'd2:    return 3'd2;
+   4'd3:    return 3'd3;
+   4'd4:    return 3'd3;
+   4'd5:    return 3'd4;
+   4'd6:    return 3'd5;
+   4'd7:    return 3'd6;
+   default: return 3'd7;
+  endcase
+ endfunction
+
+ wire [8:0] char_rd_addr = DIRECT_480
+  ? (in_idle_sub_0 ? {3'd3, col10_0} :
+     in_cc_0       ? {1'b1, y_rel_0[6:5], 1'b0, x_rel_0[8:4]} :
+                     {1'b0, y_rel_0[6:5], col10_0})
+  : (in_idle_sub_0 ? {3'd3, idle_sub_x_rel_0[9:4]} :
+     in_cc_0       ? {1'b1, y_rel_0[6:5], 1'b0, x_rel_0[8:4]} :
+                     {1'b0, y_rel_0[6:5], x_rel_0[9:4]});
 
  // -------------------------------------------------------------------------
  // 3. M20K #1: Dual-clock 512x10 character cell RAM (bus_clk -> pixel_clk, still 1 M20K!)
@@ -234,6 +315,7 @@ module video_text_osd #(
  logic [3:0]  idle_col_1;
  logic [3:0]  glyph_row_1;
  logic [2:0]  px_col_1, px_col_2;
+ logic        shadow_ok_1, shadow_ok_2;
  logic        bg_en_2;
  logic [1:0]  fg_color_2;
  logic [7:0]  font_byte_2;
@@ -300,7 +382,7 @@ module video_text_osd #(
 
  wire [2:0] bit_pos_2 = 3'd7 - px_col_2;
  wire fg_px_2     = font_byte_2[bit_pos_2];
- wire shadow_px_2 = (px_col_2 != 3'd0) && font_byte_2[bit_pos_2 + 3'd1];
+ wire shadow_px_2 = shadow_ok_2 && (px_col_2 != 3'd0) && font_byte_2[bit_pos_2 + 3'd1];
  wire [23:0] bg_dim_2 = {dim8(rgb_2[23:16]), dim8(rgb_2[15:8]), dim8(rgb_2[7:0])};
  wire [23:0] shadow_rgb = LIMITED_RANGE ? 24'h101010 : 24'h000000;
  wire [23:0] base_rgb_2 = (ENABLE_IDLE_TEXT && idle_2) ? shadow_rgb : rgb_2;
@@ -313,6 +395,8 @@ module video_text_osd #(
    edge_mask_frame <= 2'd0;
    edge_mask_gray_frame <= 2'd0;
    zoom_wide_frame <= 1'b0;
+   scan_480i_frame <= 1'b0;
+   parity_frame <= 1'b0;
    hps_ready_frame <= 1'b0;
    idle_r <= ENABLE_IDLE_TEXT;
    lost_count <= '0;
@@ -324,6 +408,7 @@ module video_text_osd #(
    in_idle_text_2 <= 1'b0;
    idle_col_1 <= 4'd0;
    glyph_row_1 <= 4'd0; px_col_1 <= 3'd0; px_col_2 <= 3'd0;
+   shadow_ok_1 <= 1'b1; shadow_ok_2 <= 1'b1;
    bg_en_2 <= 1'b0; fg_color_2 <= 2'd0;
    out_rgb <= 24'd0;
    {out_frame_start, out_vsync_n, out_hsync_n, out_de} <= 4'b0110;
@@ -335,6 +420,8 @@ module video_text_osd #(
     edge_mask_frame      <= edge_mask_pix;
     edge_mask_gray_frame <= {edge_mask_pix[1], edge_mask_pix[1] ^ edge_mask_pix[0]};
     zoom_wide_frame      <= zoom_wide_pix;
+    scan_480i_frame      <= scan_480i;
+    parity_frame         <= field_parity;
     if (ENABLE_IDLE_TEXT) begin
      hps_ready_frame <= hps_ready_pix;
      idle_r <= choose_idle;
@@ -365,11 +452,16 @@ module video_text_osd #(
    in_idle_title_1 <= in_idle_title_0;
    in_idle_boot_1  <= in_idle_boot_0;
    in_idle_sub_1   <= in_idle_sub_0;
-   idle_col_1      <= idle_x_rel_0[7:4];
+   idle_col_1      <= DIRECT_480 ? col10_0[3:0] : idle_x_rel_0[7:4];
    glyph_row_1     <= in_idle_title_0 ? idle_y_rel_0[4:1] :
                       ((in_idle_boot_0 || in_idle_sub_0) ? idle_sub_y_rel_0[4:1] : y_rel_0[4:1]);
-   px_col_1        <= (in_idle_title_0 || in_idle_boot_0) ? idle_x_rel_0[3:1] :
-                      (in_idle_sub_0 ? idle_sub_x_rel_0[3:1] : x_rel_0[3:1]);
+   px_col_1        <= DIRECT_480
+                      ? (in_cc_0 ? x_rel_0[3:1] : map10_col(sub10_0))
+                      : ((in_idle_title_0 || in_idle_boot_0) ? idle_x_rel_0[3:1] :
+                         (in_idle_sub_0 ? idle_sub_x_rel_0[3:1] : x_rel_0[3:1]));
+   shadow_ok_1     <= DIRECT_480
+                      ? (in_cc_0 ? (x_rel_0[3:1] != 3'd0) : (sub10_0 != 4'd0 && sub10_0 != 4'd4 && sub10_0 != 4'd9))
+                      : 1'b1;
 
    // Stage 1 -> Stage 2
    rgb_2          <= rgb_1;
@@ -378,6 +470,7 @@ module video_text_osd #(
    idle_2         <= idle_1;
    in_idle_text_2 <= in_idle_title_1 || in_idle_boot_1 || in_idle_sub_1;
    px_col_2       <= px_col_1;
+   shadow_ok_2    <= shadow_ok_1;
    bg_en_2        <= (ENABLE_IDLE_TEXT && (in_idle_title_1 || in_idle_boot_1 || in_idle_sub_1)) ? 1'b0 : char_q_1[9];
    fg_color_2     <= (ENABLE_IDLE_TEXT && in_idle_title_1) ? 2'd0 :
                      (ENABLE_IDLE_TEXT && in_idle_boot_1)  ? 2'd2 :

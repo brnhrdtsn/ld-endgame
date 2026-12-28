@@ -51,7 +51,9 @@ int main(int argc,char**argv){int fd=-1;try{
    return filter->sample((fraction*147u)>>20,window,good);
   };
  }
- analog_timeline::Timeline timeline(coeff,audio_first_44100?44100:48000,interpolate);if(!timeline.begin(epoch,origin))throw std::runtime_error("timeline begin");
+ const char* pal_env = std::getenv("ENDGAME_PAL_MODE");
+ const uint32_t line_ticks = (pal_env && std::string(pal_env) == "1") ? 1728u : 1716u;
+ analog_timeline::Timeline timeline(coeff,audio_first_44100?44100:48000,interpolate,line_ticks);if(!timeline.begin(epoch,origin))throw std::runtime_error("timeline begin");
  analog_timed::Reader reader;if(!reader.begin(session,epoch,origin))throw std::runtime_error("reader begin");
  uint64_t samples=0,frames=0,corrected=0,events=0,edges=0,fields=0,displays=0,mapped=0,invalid=0,checksum=0,blocks=0,stalls=0,next_stall=1600000;
  std::atomic<uint64_t> peak{0};

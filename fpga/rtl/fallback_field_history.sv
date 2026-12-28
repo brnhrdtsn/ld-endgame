@@ -2,7 +2,11 @@
 // fields overlap between their stencils. Retain the single-picture option
 // for comparing read service under otherwise identical traffic.
 // The reader pins its active window until its completion (including AXI drain).
-module fallback_field_history #(parameter bit PAIRED=1,localparam integer N=5+int'(PAIRED))(
+module fallback_field_history #(
+ parameter bit PAIRED=1,
+ parameter bit PAL_MODE=1'b0,
+ localparam integer N=5+int'(PAIRED)
+)(
  input wire clk,reset,flush,commit_valid,commit_complete,commit_parity,
  input wire film_rate,suppress_jobs,
  input wire [3:0] commit_bank,input wire [63:0] commit_time,
@@ -18,8 +22,10 @@ module fallback_field_history #(parameter bit PAIRED=1,localparam integer N=5+in
  logic skip_field;logic [2:0] film_phase;
  logic pending,active,invalidated;
  logic [15:0] pending_pins,active_pins,history_pins;
+ localparam logic [63:0] MIN_INTERVAL = PAL_MODE ? 64'd720000 : 64'd600000;
+ localparam logic [63:0] MAX_INTERVAL = PAL_MODE ? 64'd880000 : 64'd735000;
  wire [63:0] interval=commit_time-newest_time;
- wire follows=commit_parity!=prev_parity&&interval>=600000&&interval<=735000;
+ wire follows=commit_parity!=prev_parity&&interval>=MIN_INTERVAL&&interval<=MAX_INTERVAL;
  wire gap=commit_valid&&(!commit_complete||(count!=0&&!follows));
  assign discontinuity=gap;
  assign cancel=flush||gap||invalidated||suppress_jobs;

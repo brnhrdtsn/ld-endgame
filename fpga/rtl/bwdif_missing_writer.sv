@@ -1,10 +1,12 @@
 // Store only synthesized rows. Raw native rows remain in their sealed banks.
 // The derived row shares its native field's bank id in a separate DDR region.
 module bwdif_missing_writer #(parameter integer WIDTH=800,ROWS=240,PX_BITS=8,
- parameter logic [29:0] DERIVED_BASE=30'h10000000)(
+ parameter logic [29:0] DERIVED_BASE=30'h10000000,
+ localparam integer ROW_W = (ROWS > 256) ? 9 : 8
+)(
  input wire clk,reset,cancel,memory_ready,start,single,
  input wire [3:0] left_bank,right_bank,
- input wire valid,output wire ready,input wire second,input wire [7:0] row_index,
+ input wire valid,output wire ready,input wire second,input wire [ROW_W-1:0] row_index,
  input wire [9:0] x,input wire [1+3*PX_BITS:0] pixel,
  output logic done,good,fault,input wire done_ready,
  output logic [29:0] awaddr,output logic [7:0] awlen,output logic awvalid,input wire awready,
@@ -17,6 +19,7 @@ module bwdif_missing_writer #(parameter integer WIDTH=800,ROWS=240,PX_BITS=8,
  logic [1:0] occupied;
  logic [7:0] banks;
  localparam integer PIX_W = 2 + 3*PX_BITS;
+ localparam bit     PAL_MAP = (ROWS > 256) || (WIDTH > 800);
  // The folded BWDIF produces one pixel per six clocks. Collect the
  // synthesized scanlines directly in one 512xPIX_W M20K block. The read port
  // assembles one AXI beat while the next page is still being filled.
@@ -24,7 +27,7 @@ module bwdif_missing_writer #(parameter integer WIDTH=800,ROWS=240,PX_BITS=8,
  logic [PIX_W-1:0] read_pixel;
  logic [3:0] load_lane;
  logic [8*PIX_W-1:0] beat_q;
- logic [7:0] rows[2];
+ logic [ROW_W-1:0] rows[2];
  logic [2:0] stripes[2];
  logic last_page[2];
  logic plane;
@@ -45,7 +48,10 @@ module bwdif_missing_writer #(parameter integer WIDTH=800,ROWS=240,PX_BITS=8,
  assign bready=state==RESP&&!awvalid;
  wire stopping=cancel||aborted||!memory_ready||fault;
  function automatic logic [29:0] address(input logic p);
-  return DERIVED_BASE+{6'd0,(p?banks[7:4]:banks[3:0]),rows[head],stripes[head],9'd0};
+  if (PAL_MAP)
+   return 30'h0C000000+{4'd0,(p?banks[7:4]:banks[3:0]),9'(rows[head]),1'b0,stripes[head],9'd0};
+  else
+   return DERIVED_BASE+{6'd0,(p?banks[7:4]:banks[3:0]),8'(rows[head]),stripes[head],9'd0};
  endfunction
  always_ff @(posedge clk)begin
   if(reset)begin

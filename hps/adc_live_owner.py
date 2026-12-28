@@ -12,6 +12,7 @@ import subprocess
 import time
 from hps.audio_playback_owner import publish
 from hps.audio_web import Settings, audio_resampler, decoder_resampler, ethadc_enabled
+from hps.fpga_core import DEFAULT_ACTIVE_FILE, is_pal_core, read_active_core
 from hps.rf_source_owner import adc_lease, next_session, priority_waiting
 from hps.vbi_decoder import parse_vbi_sysfs
 
@@ -48,9 +49,10 @@ class TrackProbe:
     FLAG_AC3_ABSENT = 4
     FLAG_EFM_ABSENT = 8
 
-    def __init__(self, session=None, vbi_path=VBI_PATH):
+    def __init__(self, session=None, vbi_path=VBI_PATH, *, pal=False):
+        self.pal = bool(pal)
         self.selected = None
-        self.ac3_checked = False
+        self.ac3_checked = self.pal
         self.vbi_path = vbi_path
         self._last_cav_frame = None
         self._cav_still_hits = 0
@@ -69,7 +71,8 @@ class TrackProbe:
 
     def reset_disc(self):
         self.selected = None
-        self.ac3_checked = False
+        # PAL LaserDiscs never carried 2.88 MHz AC-3 RF; skip the AC-3 probe on PAL cores.
+        self.ac3_checked = self.pal
         self.no_fields = 0
         self.no_digital = 0
         self.no_ac3 = 0
@@ -158,7 +161,8 @@ class TrackProbe:
         if self.no_fields >= 3:
             was_auto_ac3 = (preference == 'auto' and source == 'ac3' and old_fields > 0)
             self.reset_disc()
-            return was_auto_ac3 or (source != ('ac3' if preference == 'auto' else preference))
+            default_auto_source = 'digital' if self.pal else 'ac3'
+            return was_auto_ac3 or (source != (default_auto_source if preference == 'auto' else preference))
         # Auto mode: probe AC-3 for 3 s of active video before moving to Digital/DTS/Analog.
         if preference == 'auto' and self.selected is None and source == 'ac3' and field_count >= 20:
             self.no_ac3 += 1
@@ -197,9 +201,11 @@ def main():
     parser.add_argument('--analog-binary', type=Path, default=Path('/run/endgame-analog-live/analog-adc'))
     parser.add_argument('--ac3-binary', type=Path, default=Path('/run/endgame-analog-live/ac3-adc'))
     parser.add_argument('--dts-binary', type=Path, default=Path('/run/endgame-analog-live/dts-adc'))
+    parser.add_argument('--active-core-file', type=Path, default=DEFAULT_ACTIVE_FILE)
     parser.add_argument('--settings', type=Path)
     args = parser.parse_args()
     settings = args.settings or args.runtime.with_name('settings.json')
+    pal_active = is_pal_core(read_active_core(args.active_core_file))
     stopping = False
     def stop(*_):
         nonlocal stopping
@@ -207,7 +213,7 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     args.directory.mkdir(parents=True, exist_ok=True)
-    probe = TrackProbe()
+    probe = TrackProbe(pal=pal_active)
     last_preference = None
     while not stopping:
         with adc_lease(args.runtime) as acquired, ExitStack() as decoder:
@@ -283,7 +289,9 @@ def main():
                     with log_path.open('w') as log:
                         if source == 'analog':
                             binary = args.analog_binary
-                            inputs = [str(binary.parent/name) for name in ('coeff.bin', 'coeff.txt')]
+                            pal_coeff = binary.parent / 'coeff_pal.bin'
+                            coeff_bin = pal_coeff if (pal_active and pal_coeff.is_file()) else (binary.parent / 'coeff.bin')
+                            inputs = [str(coeff_bin), str(binary.parent / 'coeff.txt')]
                         elif source == 'ac3':
                             binary = args.ac3_binary
                             inputs = [str(binary.parent/name) for name in ('coeff.bin', 'coeff.txt')]

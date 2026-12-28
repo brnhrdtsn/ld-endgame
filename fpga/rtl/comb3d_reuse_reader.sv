@@ -4,14 +4,15 @@
 // Cold reset and malformed-burst draining retain the existing contract.
 module comb3d_reuse_reader #(
  parameter integer WIDTH=910,
+ parameter integer BANK_BITS=3,
  parameter logic [29:0] BASE=30'h02000000
 )(
  input logic clk,reset,memory_ready,
  input logic fetch_valid,output logic fetch_ready,
- input logic [2:0] fetch_bank,input logic [8:0] fetch_row,input logic [4:0] fetch_slot,
+ input logic [BANK_BITS-1:0] fetch_bank,input logic [8:0] fetch_row,input logic [4:0] fetch_slot,
  input logic [63:0] fetch_field,fetch_generation,
  output logic fetch_done,fetch_good,input logic fetch_ack,
- output logic signed [15:0] fetch_phase,output logic fetch_phase_good,fetch_parity,fetch_setup,
+ output logic signed [15:0] fetch_phase,output logic fetch_phase_good,fetch_vswitch,fetch_parity,fetch_setup,
  output logic [63:0] fetch_line,
  output wire cache_valid,output wire [4:0] cache_slot,
  output wire [8:0] cache_address,output logic [79:0] cache_data,
@@ -79,7 +80,7 @@ module comb3d_reuse_reader #(
   if(reset)begin
    state<=R_IDLE;wp<=0;rp<=0;used<=0;head_valid<=0;count<=0;received<=0;offset<=0;decoded<=0;pair<=0;
    slot<=0;row<=0;field_id<=0;generation<=0;bad<=0;header_good<=0;fault<=0;
-   fetch_done<=0;fetch_good<=0;fetch_phase<=0;fetch_phase_good<=0;fetch_parity<=0;fetch_setup<=0;fetch_line<=0;
+   fetch_done<=0;fetch_good<=0;fetch_phase<=0;fetch_phase_good<=0;fetch_vswitch<=0;fetch_parity<=0;fetch_setup<=0;fetch_line<=0;
    araddr<=0;arlen<=0;arvalid<=0;
   end else begin
    if(!memory_ready&&!idle)fault<=1;
@@ -95,7 +96,7 @@ module comb3d_reuse_reader #(
     decoded<=8'd1;
     header_good<=rdata[255:224]==32'h43335231&&rdata[63:0]==field_id&&rdata[191:128]==generation&&rdata[216:208]==row&&rdata[218];
     if(rdata[255:224]!=32'h43335231||rdata[63:0]!=field_id||rdata[191:128]!=generation||rdata[216:208]!=row||!rdata[218])bad<=1;
-    fetch_phase<=rdata[207:192];fetch_phase_good<=rdata[219];fetch_parity<=rdata[217];fetch_setup<=rdata[220];fetch_line<=rdata[127:64];
+    fetch_phase<=rdata[207:192];fetch_phase_good<=rdata[219];fetch_vswitch<=rdata[221];fetch_parity<=rdata[217];fetch_setup<=rdata[220];fetch_line<=rdata[127:64];
    end
    if(malformed_push)bad<=1;
    case(state)
@@ -103,7 +104,7 @@ module comb3d_reuse_reader #(
      slot<=fetch_slot;row<=fetch_row;field_id<=fetch_field;generation<=fetch_generation;
      offset<=0;decoded<=0;pair<=0;bad<=0;header_good<=0;wp<=0;rp<=0;used<=0;head_valid<=0;
      count<=6'(TOTAL_BEATS>32?32:TOTAL_BEATS);received<=0;
-     araddr<=BASE+{5'd0,fetch_bank,fetch_row,13'd0};arlen<=8'((TOTAL_BEATS>32?32:TOTAL_BEATS)-1);arvalid<=1;state<=R_ADDR;
+     araddr<=BASE+(30'({fetch_bank,fetch_row})<<13);arlen<=8'((TOTAL_BEATS>32?32:TOTAL_BEATS)-1);arvalid<=1;state<=R_ADDR;
     end
     R_ADDR:if(arvalid&&arready)state<=R_DATA;
     R_DATA:if(rvalid&&rready)begin

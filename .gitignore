@@ -27,6 +27,9 @@
 /fpga/qdb/
 /fpga/dni/
 /fpga/output_files/
+/fpga/output_files_direct480/
+/fpga/output_files_pal/
+/fpga/output_files_pal_direct576/
 /fpga/tmp-clearbox/
 /fpga/hps-first/
 /fpga/ip/EMIF_Qsys_emif_io96b_lpddr4_0/
@@ -36,6 +39,8 @@
 /fpga/ip/audio_clk_mux/
 /fpga/ip/core_pll/
 /fpga/ip/pixel_pll/
+/fpga/ip/pixel_pll_27m/
+/fpga/ip/pixel_pll_74m25/
 /fpga/ip/pll/
 /fpga/ip/hps_subsys/hps_subsys/
 /fpga/ip/hps_subsys/ip/hps_subsys/agilex_hps/

@@ -3,8 +3,12 @@
 # Use its clock target rather than an RTL port optimized out of the netlist.
 derive_clock_uncertainty
 # Trace the actual PLL output net to the inverted forwarded clock.
-set pclk [get_clock_info -targets [get_clocks {video|pixel_clock|pixel_pll_outclk0}]]
+set pclk_col [get_clocks {video|*pixel_clock|pixel_pll*_outclk0}]
+if {[get_collection_size $pclk_col] != 1} {error "Missing pixel PLL output clock"}
+set pclk [get_clock_info -targets $pclk_col]
 if {[get_collection_size $pclk] != 1} {error "Missing pixel PLL output"}
+set prefclk [get_clocks {video|*pixel_clock|pixel_pll*_refclk}]
+if {[get_collection_size $prefclk] != 1} {error "Missing pixel PLL reference clock"}
 create_generated_clock -name hdmi_capture -source $pclk -divide_by 1 -invert [get_ports HDMI_TX_CLK]
 # ADV7513 Rev B requires setup 1.8 ns, hold 1.3 ns. Reserve another 0.5 ns
 # each direction for unmeasured board data/clock skew; qualify on hardware.
@@ -18,8 +22,8 @@ foreach chain {video|pixel_init video|control_init video|output_stage|output_res
 # Asynchronous arrival may occupy any phase of the 20 ns control cycle.
 # This bookkeeping window is not a synchronous peripheral guarantee;
 # the exceptions below end only at the first synchronizer stages.
-set_input_delay -clock [get_clocks {video|pixel_clock|pixel_pll_refclk}] -max 20 [get_ports {HDMI_I2C_SCL HDMI_I2C_SDA HDMI_TX_INT}]
-set_input_delay -clock [get_clocks {video|pixel_clock|pixel_pll_refclk}] -min 0 [get_ports {HDMI_I2C_SCL HDMI_I2C_SDA HDMI_TX_INT}]
+set_input_delay -clock $prefclk -max 20 [get_ports {HDMI_I2C_SCL HDMI_I2C_SDA HDMI_TX_INT}]
+set_input_delay -clock $prefclk -min 0 [get_ports {HDMI_I2C_SCL HDMI_I2C_SDA HDMI_TX_INT}]
 # Serial inputs are sampled through identified two-flop synchronizers.
 # Only entry paths are asynchronous; interstage paths retain timing.
 set serial_first [get_registers {video|bus|scl_sync[0] video|bus|sda_sync[0] video|control|irq_sync[0]}]
@@ -27,8 +31,8 @@ if {[get_collection_size $serial_first] != 3} {error "Missing serial input synch
 set_false_path -from [get_ports {HDMI_I2C_SCL HDMI_I2C_SDA HDMI_TX_INT}] -to $serial_first
 # Serial output propagation budget (not a synchronous sink sampling contract).
 # The bit engine provides microseconds of I2C setup/hold; reserve 2 ns of the 20 ns control cycle here.
-set_output_delay -clock [get_clocks {video|pixel_clock|pixel_pll_refclk}] -max 2 [get_ports {HDMI_I2C_SCL HDMI_I2C_SDA}]
-set_output_delay -clock [get_clocks {video|pixel_clock|pixel_pll_refclk}] -min 0 [get_ports {HDMI_I2C_SCL HDMI_I2C_SDA}]
+set_output_delay -clock $prefclk -max 2 [get_ports {HDMI_I2C_SCL HDMI_I2C_SDA}]
+set_output_delay -clock $prefclk -min 0 [get_ports {HDMI_I2C_SCL HDMI_I2C_SDA}]
 
 # EMIF and generated IOPLL supply their reference/output clock constraints.
 derive_pll_clocks
@@ -51,8 +55,8 @@ set_input_delay -clock debug_tck -clock_fall -min 0 [get_ports {altera_reserved_
 set_output_delay -clock debug_tck -max 10 [get_ports altera_reserved_tdo]
 set_output_delay -clock debug_tck -min 0 [get_ports altera_reserved_tdo]
 set_clock_groups -asynchronous -group [get_clocks debug_tck]
-set_clock_groups -asynchronous -group [get_clocks {video|pixel_clock|pixel_pll_refclk}] -group [get_clocks {video|pixel_clock|pixel_pll_outclk0 hdmi_capture}] -group $fabric_clocks -group [get_clocks {core_clock|core_pll_outclk0 core_clock|core_pll_outclk1}] -group [get_clocks {core_clock|core_pll_outclk2}]
+set_clock_groups -asynchronous -group $prefclk -group [add_to_collection $pclk_col [get_clocks {hdmi_capture}]] -group $fabric_clocks -group [get_clocks {core_clock|core_pll_outclk0 core_clock|core_pll_outclk1}] -group [get_clocks {core_clock|core_pll_outclk2}]
 # LED delays are bookkeeping for human indicators, not a synchronous receiver.
-set_output_delay -clock {video|pixel_clock|pixel_pll_refclk} -max 2 [get_ports {LED[*]}]
-set_output_delay -clock {video|pixel_clock|pixel_pll_refclk} -min 0 [get_ports {LED[*]}]
+set_output_delay -clock $prefclk -max 2 [get_ports {LED[*]}]
+set_output_delay -clock $prefclk -min 0 [get_ports {LED[*]}]
 set_false_path -to [get_ports {LED[*]}] ;# Human indicators, no synchronous receiver.

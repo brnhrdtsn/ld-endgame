@@ -4,7 +4,9 @@
 // Uses compact 10-bit Q2 IRE (0.25 IRE LSB, -128..+127.75 IRE) and shares the
 // 8-sample boxcar accumulator & slice threshold between mutually exclusive
 // Line 20 (slot 19) and Line 21 (slot 20) to stay ~150 ALMs, 1 M20K, 0 DSPs.
-module vbi_cc_wss_decoder (
+module vbi_cc_wss_decoder #(
+ parameter bit PAL_MODE = 1'b0
+)(
  input  logic               clk,
  input  logic               reset,
  input  logic               in_valid,
@@ -41,6 +43,22 @@ module vbi_cc_wss_decoder (
  localparam logic signed [9:0] CC_CRI_LO    = 10'sd72;  // 18 IRE
  localparam logic signed [9:0] CC_PP_MIN    = 10'sd80;  // >= 20 IRE CRI p-p
  localparam logic [11:0]       CC_BIT_Q4    = 12'd455;  // 28.4375 * 16 EXACT
+ // ITU-R BT.1119 PAL Line 23 WSS @ 17.734475 MHz:
+ //   5.0 MHz chip = 3.546895 samples = 908/256 (0.0027 sample error over 137 chips!)
+ //   24-chip start code = 24'h1E3C1F, followed by 14 x 6-chip biphase-L bits (0=000111, 1=111000)
+ localparam logic [11:0]       PAL_CHIP_Q8   = 12'd908;
+ localparam logic [11:0]       PAL_HALF_Q8   = 12'd454;
+ localparam logic [23:0]       PAL_START_SC  = 24'h1E3C1F;
+ localparam logic [8:0]        AGE_SLOT      = PAL_MODE ? 9'd22  : 9'd21;
+ localparam logic [8:0]        LATCH_SLOT    = PAL_MODE ? 9'd300 : 9'd253;
+ localparam logic [8:0]        ACT_SLOT_LO   = PAL_MODE ? 9'd23  : 9'd21;
+ localparam logic [8:0]        ACT_SLOT_HI   = PAL_MODE ? 9'd309 : 9'd260;
+ localparam logic [9:0]        ACT_PX_LO     = PAL_MODE ? 10'd84 : 10'd134;
+ localparam logic [9:0]        ACT_PX_HI     = PAL_MODE ? 10'd1008 : 10'd894;
+ localparam logic [8:0]        PED_SLOT_LO   = PAL_MODE ? 9'd30  : 9'd28;
+ localparam logic [8:0]        PED_SLOT_HI   = PAL_MODE ? 9'd300 : 9'd252;
+ localparam logic [9:0]        PED_PX_LO     = PAL_MODE ? 10'd140 : 10'd180;
+ localparam logic [9:0]        PED_PX_HI     = PAL_MODE ? 10'd950 : 10'd835;
 
  typedef enum logic [2:0] {
   S_IDLE   = 3'd0,
@@ -62,6 +80,12 @@ module vbi_cc_wss_decoder (
  logic [4:0]         v_bit_idx;  // WSS 0..19 or CC 0..16 (0=start bit, 1..16=data bits)
  logic [5:0]         w_crc;
  logic [15:0]        v_sr;       // shared shift register (14b WSS or 16b CC)
+ // PAL Line 23 WSS 5 MHz chip-slicer registers (unused/pruned in NTSC!)
+ logic [23:0]        pal_sc_sr;
+ logic [2:0]         pal_chip_sub;
+ logic               pal_chip_sampled;
+ logic               pal_bits_ok;
+ logic signed [14:0] pal_h1_acc, pal_h2_acc;
 
  // Line 20 WSS latched outputs
  logic               w_valid_r;
@@ -94,17 +118,19 @@ module vbi_cc_wss_decoder (
  logic [3:0]         do_sev_r;
  logic [15:0]        do_runs_r;
 
- wire is_wss_line = in_known && (in_slot == 9'd19);
- wire is_cc_line  = in_known && (in_slot == 9'd20);
+ wire is_wss_line = in_known && (PAL_MODE ? (!in_parity && in_slot == 9'd22) : (in_slot == 9'd19));
+ wire is_cc_line  = in_known && !PAL_MODE && (in_slot == 9'd20);
 
  wire signed [9:0] v_avg = v_acc[12:3];
  wire v_bit_val = (v_avg >= v_thr);
  wire w_crc_fb  = v_bit_val ^ w_crc[0];
  wire [5:0] w_crc_next = {w_crc_fb, w_crc[5] ^ w_crc_fb, w_crc[4:1]};
 
- wire signed [9:0] edge_hi = (st == S_C_STRT) ? (v_thr + 10'sd16) :
+ wire signed [9:0] edge_hi = (PAL_MODE && st == S_W_REF1) ? (v_thr + 10'sd16) :
+                             (st == S_C_STRT) ? (v_thr + 10'sd16) :
                              (st == S_C_CRI)  ? CC_CRI_HI : WSS_EDGE_HI;
- wire signed [9:0] edge_lo = (st == S_C_STRT) ? (v_thr - 10'sd16) :
+ wire signed [9:0] edge_lo = (PAL_MODE && st == S_W_REF1) ? (v_thr - 10'sd16) :
+                             (st == S_C_STRT) ? (v_thr - 10'sd16) :
                              (st == S_C_CRI)  ? CC_CRI_LO : WSS_EDGE_LO;
  wire next_slice = !in_good ? v_slice :
                    (smp_q2 >= edge_hi) ? 1'b1 :
@@ -134,6 +160,8 @@ module vbi_cc_wss_decoder (
    st <= S_IDLE; v_slice <= 1'b0; v_acc <= 13'sd0; v_thr <= 10'sd100;
    v_hi <= -10'sd256; v_lo <= 10'sd511;
    v_sub <= 5'd0; v_bit_idx <= 5'd0; w_crc <= 6'h3F; v_sr <= 16'd0;
+   pal_sc_sr <= 24'd0; pal_chip_sub <= 3'd0; pal_chip_sampled <= 1'b0;
+   pal_bits_ok <= 1'b0; pal_h1_acc <= 15'sd0; pal_h2_acc <= 15'sd0;
    w_valid_r <= 1'b0; w_data_r <= 14'd0; w_seq_r <= 5'd0; w_age_r <= 6'd0;
    c_cri_edges <= 4'd0; c_gap_run <= 6'd0; c_phase_q4 <= 12'd0;
    c_parity_r <= 1'b0; c_pres_age <= 6'd0; c_push_data <= 17'd0;
@@ -171,8 +199,8 @@ module vbi_cc_wss_decoder (
    end
 
    if (accepted) begin
-    // Field boundary aging on slot 21 pixel 0
-    if (in_known && in_slot == 9'd21 && in_pixel == 10'd0) begin
+    // Field boundary aging on slot 21 (NTSC) / slot 22 (PAL) pixel 0
+    if (in_known && in_slot == AGE_SLOT && in_pixel == 10'd0) begin
      if (w_age_r != 6'd0) begin
       w_age_r <= w_age_r - 6'd1;
       if (w_age_r == 6'd1) begin
@@ -202,7 +230,7 @@ module vbi_cc_wss_decoder (
      blk_sum     <= 14'sd0;
      if (in_known && in_slot < 9'd128) begin
       field_latched <= 1'b0;
-     end else if (in_known && in_slot >= 9'd253 && !field_latched) begin
+     end else if (in_known && in_slot >= LATCH_SLOT && !field_latched) begin
       field_latched <= 1'b1;
       ped_valid_r   <= 1'b1;
       ped_age_r     <= 6'd32;
@@ -216,15 +244,15 @@ module vbi_cc_wss_decoder (
       bin75_acc     <= 8'd0;
       do_lines_acc  <= 6'd0;
      end
-    end else if (in_known && in_slot >= 9'd21 && in_slot <= 9'd260 && in_pixel >= 10'd134 && in_pixel < 10'd894) begin
+    end else if (in_known && in_slot >= ACT_SLOT_LO && in_slot <= ACT_SLOT_HI && in_pixel >= ACT_PX_LO && in_pixel < ACT_PX_HI) begin
      prev_rep <= in_repaired;
      if (in_repaired && !prev_rep) do_runs_r <= do_runs_r + 16'd1;
      if (in_repaired && !line_had_do) begin
       line_had_do <= 1'b1;
       if (do_lines_acc != 6'd63) do_lines_acc <= do_lines_acc + 6'd1;
      end
-     // 16-pixel chroma-cancelled blocks across interior picture (lines 28..252, pixels 180..835)
-     if (in_slot >= 9'd28 && in_slot <= 9'd252 && in_pixel >= 10'd180 && in_pixel <= 10'd835) begin
+     // 16-pixel chroma-cancelled blocks across interior picture
+     if (in_slot >= PED_SLOT_LO && in_slot <= PED_SLOT_HI && in_pixel >= PED_PX_LO && in_pixel <= PED_PX_HI) begin
       logic signed [13:0] next_sum;
       logic               next_ok;
       next_sum = (blk_cnt == 4'd0) ? 14'(smp_q2) : (blk_sum + 14'(smp_q2));
@@ -273,74 +301,220 @@ module vbi_cc_wss_decoder (
      c_gap_run   <= 6'd0;
      c_phase_q4  <= 12'd0;
      c_parity_r  <= in_parity;
+     pal_sc_sr        <= 24'd0;
+     pal_chip_sub     <= 3'd0;
+     pal_chip_sampled <= 1'b0;
+     pal_bits_ok      <= 1'b1;
+     pal_h1_acc       <= 15'sd0;
+     pal_h2_acc       <= 15'sd0;
      st          <= is_wss_line ? S_W_WAIT : is_cc_line ? S_C_CRI : S_IDLE;
     end else if (st != S_IDLE) begin
      v_slice <= next_slice;
      case (st)
       S_W_WAIT: begin
-       if (!is_wss_line || in_pixel > 10'd220) begin
-        st <= S_IDLE;
-       end else if (in_pixel >= 10'd130 && !v_slice && next_slice) begin
-        v_sub <= 5'd1;
-        v_acc <= 13'sd0;
-        st    <= S_W_REF1;
+       if (PAL_MODE) begin
+        // Wait for first rising edge of ITU-R BT.1119 Line 23 WSS run-in (~px 95, window 60..170)
+        if (!is_wss_line || in_pixel > 10'd170) begin
+         st <= S_IDLE;
+        end else if (in_pixel >= 10'd60 && !v_slice && next_slice) begin
+         v_hi             <= smp_q2;
+         v_lo             <= 10'sd0;
+         v_thr            <= 10'sd120; // 30 IRE initial slice until run-in refines midpoint
+         c_phase_q4       <= 12'd256;  // 1 sample past rising edge
+         pal_sc_sr        <= 24'd0;
+         pal_chip_sampled <= 1'b0;
+         st               <= S_W_REF1;
+        end
+       end else begin
+        if (!is_wss_line || in_pixel > 10'd220) begin
+         st <= S_IDLE;
+        end else if (in_pixel >= 10'd130 && !v_slice && next_slice) begin
+         v_sub <= 5'd1;
+         v_acc <= 13'sd0;
+         st    <= S_W_REF1;
+        end
        end
       end
 
       S_W_REF1: begin
-       if (v_sub >= 5'd12 && v_sub <= 5'd19) v_acc <= v_acc + 13'(smp_q2);
-       if (v_sub == 5'd31) begin
-        if (v_avg >= WSS_REF1_MIN) begin
-         v_hi  <= v_avg;
-         v_acc <= 13'sd0;
-         v_sub <= 5'd0;
-         st    <= S_W_REF0;
-        end else begin
+       if (PAL_MODE) begin
+        // Edge-locked 5.0 MHz chip sampler over run-in + 24-chip start code (24'h1E3C1F)
+        if (!is_wss_line || in_pixel > 10'd340) begin
          st <= S_IDLE;
+        end else begin
+         logic [11:0] ph_next;
+         logic [23:0] sc_next;
+         if (in_good && in_pixel <= 10'd210) begin
+          if (smp_q2 > v_hi) v_hi <= smp_q2;
+          if (smp_q2 < v_lo) v_lo <= smp_q2;
+          if (in_pixel == 10'd190 && (11'(v_hi) - 11'(v_lo)) >= 11'sd120)
+           v_thr <= 10'((11'(v_hi) + 11'(v_lo)) >>> 1);
+         end
+         sc_next = pal_sc_sr;
+         ph_next = c_phase_q4 + 12'd256;
+         if (next_slice != v_slice) begin
+          // Complete any >half-elapsed chip on the old level before re-aligning to the new edge!
+          if (!pal_chip_sampled && c_phase_q4 >= PAL_HALF_Q8) begin
+           sc_next   = {pal_sc_sr[22:0], v_slice};
+           pal_sc_sr <= sc_next;
+          end
+          c_phase_q4       <= 12'd128; // +0.5 sample past detected edge
+          pal_chip_sampled <= 1'b0;
+         end else begin
+          if (!pal_chip_sampled && c_phase_q4 >= PAL_HALF_Q8) begin
+           sc_next          = {pal_sc_sr[22:0], next_slice};
+           pal_sc_sr        <= sc_next;
+           pal_chip_sampled <= 1'b1;
+          end
+          if (ph_next >= PAL_CHIP_Q8) begin
+           c_phase_q4       <= ph_next - PAL_CHIP_Q8;
+           pal_chip_sampled <= 1'b0;
+          end else begin
+           c_phase_q4 <= ph_next;
+          end
+         end
+         if (sc_next == PAL_START_SC && ((11'(v_hi) - 11'(v_lo)) >= 11'sd120)) begin
+          pal_chip_sub <= 3'd0;
+          v_bit_idx    <= 5'd0;
+          v_sr         <= 16'd0;
+          pal_h1_acc   <= 15'sd0;
+          pal_h2_acc   <= 15'sd0;
+          pal_bits_ok  <= 1'b1;
+          if (next_slice != v_slice) begin
+           // Edge into b0 already occurred: start b0 chip 0 immediately!
+           c_phase_q4 <= 12'd128;
+           st         <= S_W_BITS;
+          end else if (ph_next >= PAL_CHIP_Q8) begin
+           // Chip 23 already wrapped into b0 chip 0: start b0 immediately!
+           c_phase_q4 <= ph_next - PAL_CHIP_Q8;
+           st         <= S_W_BITS;
+          end else begin
+           // Finish remaining half-chip of start-code chip 23 in S_W_REF0
+           c_phase_q4 <= ph_next;
+           st         <= S_W_REF0;
+          end
+         end
         end
        end else begin
-        v_sub <= v_sub + 5'd1;
+        if (v_sub >= 5'd12 && v_sub <= 5'd19) v_acc <= v_acc + 13'(smp_q2);
+        if (v_sub == 5'd31) begin
+         if (v_avg >= WSS_REF1_MIN) begin
+          v_hi  <= v_avg;
+          v_acc <= 13'sd0;
+          v_sub <= 5'd0;
+          st    <= S_W_REF0;
+         end else begin
+          st <= S_IDLE;
+         end
+        end else begin
+         v_sub <= v_sub + 5'd1;
+        end
        end
       end
 
       S_W_REF0: begin
-       if (v_sub >= 5'd12 && v_sub <= 5'd19) v_acc <= v_acc + 13'(smp_q2);
-       if (v_sub == 5'd31) begin
-        if (v_avg <= WSS_REF0_MAX) begin
-         v_thr     <= 10'((11'(v_hi) + 11'(v_avg)) >>> 1);
-         v_acc     <= 13'sd0;
-         v_sub     <= 5'd0;
-         v_bit_idx <= 5'd0;
-         w_crc     <= 6'h3F;
-         st        <= S_W_BITS;
+       if (PAL_MODE) begin
+        // Finish trailing half of start-code chip 23 before launching b0..b13 biphase-L integration
+        if (c_phase_q4 + 12'd256 >= PAL_CHIP_Q8) begin
+         c_phase_q4   <= c_phase_q4 + 12'd256 - PAL_CHIP_Q8;
+         pal_chip_sub <= 3'd0;
+         pal_h1_acc   <= 15'sd0;
+         pal_h2_acc   <= 15'sd0;
+         st           <= S_W_BITS;
         end else begin
-         st <= S_IDLE;
+         c_phase_q4 <= c_phase_q4 + 12'd256;
         end
        end else begin
-        v_sub <= v_sub + 5'd1;
+        if (v_sub >= 5'd12 && v_sub <= 5'd19) v_acc <= v_acc + 13'(smp_q2);
+        if (v_sub == 5'd31) begin
+         if (v_avg <= WSS_REF0_MAX) begin
+          v_thr     <= 10'((11'(v_hi) + 11'(v_avg)) >>> 1);
+          v_acc     <= 13'sd0;
+          v_sub     <= 5'd0;
+          v_bit_idx <= 5'd0;
+          w_crc     <= 6'h3F;
+          st        <= S_W_BITS;
+         end else begin
+          st <= S_IDLE;
+         end
+        end else begin
+         v_sub <= v_sub + 5'd1;
+        end
        end
       end
 
       S_W_BITS: begin
-       if (v_sub >= 5'd12 && v_sub <= 5'd19) v_acc <= v_acc + 13'(smp_q2);
-       if (v_sub == 5'd31) begin
-        w_crc <= w_crc_next;
-        if (v_bit_idx < 5'd14) v_sr[v_bit_idx[3:0]] <= v_bit_val;
-        v_acc <= 13'sd0;
-        v_sub <= 5'd0;
-        if (v_bit_idx == 5'd19) begin
-         if (w_crc_next == 6'd0) begin
-          w_valid_r <= 1'b1;
-          w_data_r  <= v_sr[13:0];
-          w_seq_r   <= w_seq_r + 5'd1;
-          w_age_r   <= 6'd32;
+       if (PAL_MODE) begin
+        // 14 x 6-chip biphase-L data bits (b0..b13): chips 0..2 vs chips 3..5 differential correlation!
+        // Skip boundary transition edges by integrating interior chips {0,1,2} vs {3,4,5} weighted by mid-chip.
+        logic [11:0] ph_next;
+        logic signed [14:0] h1_next, h2_next;
+        h1_next = pal_h1_acc;
+        h2_next = pal_h2_acc;
+        if (pal_chip_sub == 3'd1 || (pal_chip_sub == 3'd0 && c_phase_q4 >= PAL_HALF_Q8) || (pal_chip_sub == 3'd2 && c_phase_q4 < PAL_HALF_Q8))
+         h1_next = pal_h1_acc + 15'(smp_q2);
+        else if (pal_chip_sub == 3'd4 || (pal_chip_sub == 3'd3 && c_phase_q4 >= PAL_HALF_Q8) || (pal_chip_sub == 3'd5 && c_phase_q4 < PAL_HALF_Q8))
+         h2_next = pal_h2_acc + 15'(smp_q2);
+        pal_h1_acc <= h1_next;
+        pal_h2_acc <= h2_next;
+        ph_next = c_phase_q4 + 12'd256;
+        if (ph_next >= PAL_CHIP_Q8) begin
+         c_phase_q4 <= ph_next - PAL_CHIP_Q8;
+         if (pal_chip_sub == 3'd5) begin
+          logic signed [15:0] diff_h;
+          logic [15:0] abs_diff;
+          logic b_dec, ok_now;
+          logic [13:0] sr_next;
+          diff_h   = 16'(h1_next) - 16'(h2_next);
+          abs_diff = diff_h[15] ? 16'(-diff_h) : 16'(diff_h);
+          b_dec    = !diff_h[15]; // 111000 (h1 > h2) = 1; 000111 (h2 > h1) = 0
+          ok_now   = pal_bits_ok && (abs_diff >= 16'd320); // >= ~11 IRE average half-bit contrast over ~7 samples
+          sr_next  = v_sr[13:0];
+          sr_next[v_bit_idx[3:0]] = b_dec;
+          v_sr[13:0]   <= sr_next;
+          pal_bits_ok  <= ok_now;
+          pal_chip_sub <= 3'd0;
+          pal_h1_acc   <= 15'sd0;
+          pal_h2_acc   <= 15'sd0;
+          if (v_bit_idx == 5'd13) begin
+           // ITU-R BT.1119 Group 1 odd parity check: b0 ^ b1 ^ b2 ^ b3 == 1
+           if (ok_now && (^(sr_next[3:0]))) begin
+            w_valid_r <= 1'b1;
+            w_data_r  <= sr_next;
+            w_seq_r   <= w_seq_r + 5'd1;
+            w_age_r   <= 6'd32;
+           end
+           st <= S_IDLE;
+          end else begin
+           v_bit_idx <= v_bit_idx + 5'd1;
+          end
+         end else begin
+          pal_chip_sub <= pal_chip_sub + 3'd1;
          end
-         st <= S_IDLE;
         end else begin
-         v_bit_idx <= v_bit_idx + 5'd1;
+         c_phase_q4 <= ph_next;
         end
        end else begin
-        v_sub <= v_sub + 5'd1;
+        if (v_sub >= 5'd12 && v_sub <= 5'd19) v_acc <= v_acc + 13'(smp_q2);
+        if (v_sub == 5'd31) begin
+         w_crc <= w_crc_next;
+         if (v_bit_idx < 5'd14) v_sr[v_bit_idx[3:0]] <= v_bit_val;
+         v_acc <= 13'sd0;
+         v_sub <= 5'd0;
+         if (v_bit_idx == 5'd19) begin
+          if (w_crc_next == 6'd0) begin
+           w_valid_r <= 1'b1;
+           w_data_r  <= v_sr[13:0];
+           w_seq_r   <= w_seq_r + 5'd1;
+           w_age_r   <= 6'd32;
+          end
+          st <= S_IDLE;
+         end else begin
+          v_bit_idx <= v_bit_idx + 5'd1;
+         end
+        end else begin
+         v_sub <= v_sub + 5'd1;
+        end
        end
       end
 

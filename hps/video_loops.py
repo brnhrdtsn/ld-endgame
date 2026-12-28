@@ -14,6 +14,7 @@ import threading
 import time
 from hps.cea608_decoder import parse_video_cc_sysfs
 from hps.disc_health import parse_video_health_sysfs
+from hps.fpga_core import is_pal_core
 from hps.osd_renderer import render_osd_payload
 from hps.rf_eq_solver import parse_video_rf_eq_sysfs, rho_db_to_b5_slope
 from hps.vbi_decoder import decode_vbi_frame, decode_wss_word, parse_vbi_sysfs, parse_wss_sysfs
@@ -22,6 +23,11 @@ ZOOM_MODES = (0, 1, 2)
 ZOOM_VSTART_MIN = 0
 ZOOM_VSTART_MAX = 120
 ZOOM_VSTART_DEFAULT = 60
+PAL_ZOOM_VSTART_MAX = 72
+PAL_ZOOM_VSTART_DEFAULT = 36
+DIRECT480_SCAN_MODES = (0, 1)
+DIRECT480_HMODES = (0, 1)
+DIRECT480_ASPECT_MODES = (0, 2)
 EDGE_MASK_MODES = (0, 1, 2, 3)
 DNR_MODES = (0, 1, 2, 3)
 
@@ -258,11 +264,11 @@ class VideoHardwareMixin:
             lines=self.cc_decoder.displayed_lines(),
         )
 
-    def _format_video_wss(self, wss, *, video_active=True):
+    def _format_video_wss(self, wss, *, video_active=True, pal=False):
         if wss is None:
             return None
         if not video_active:
-            wss = decode_wss_word(0, valid=False, seq=wss.get("seq", 0))
+            wss = decode_wss_word(0, valid=False, seq=wss.get("seq", 0), pal=pal)
         wss["auto_squeeze"] = bool(self.settings.auto_squeeze)
         wss["auto_engaged"] = bool(self._wss_auto_engaged)
         return wss
@@ -285,6 +291,33 @@ class VideoHardwareMixin:
             return vbi
         return decode_vbi_frame([0, 0, 0, 0, 0, 0], 0, vbi.get("seq", 0))
 
+    def is_direct480_active(self):
+        return self.fpga_core_info().get("active") == "direct480"
+
+    def is_pal_active(self):
+        return is_pal_core(self.fpga_core_info().get("active", ""))
+
+    def zoom_vstart_bounds(self):
+        if self.is_pal_active():
+            return (ZOOM_VSTART_MIN, PAL_ZOOM_VSTART_MAX, PAL_ZOOM_VSTART_DEFAULT, 2)
+        return (ZOOM_VSTART_MIN, ZOOM_VSTART_MAX, ZOOM_VSTART_DEFAULT, 1)
+
+    def _annotate_zoom_for_core(self, zoom):
+        if zoom is None:
+            return None
+        vmin, vmax, vdef, vstep = self.zoom_vstart_bounds()
+        return dict(zoom, vstart_min=vmin, vstart_max=vmax, vstart_default=vdef, vstart_step_lines=vstep)
+
+    def default_aspect_mode(self):
+        return self.settings.direct480_aspect if self.is_direct480_active() else self.settings.zoom_mode
+
+    @staticmethod
+    def _annotate_deint_for_core(deint, zoom, is_direct480):
+        if deint is not None and is_direct480 and zoom is not None and (zoom.get("vstart_applied", 0) & 1) == 1:
+            if deint.get("active"):
+                return dict(deint, mode="480i")
+        return deint
+
     def video_status_snapshot(self):
         """Return all video/audio hardware status fields for /api/status.
 
@@ -292,9 +325,12 @@ class VideoHardwareMixin:
         endgame_audio_return.ko driver, falling back transparently to individual
         sysfs attributes on older driver builds or unit-test mocks.
         """
+        is_d480 = self.is_direct480_active()
+        is_pal = self.is_pal_active()
         snap = self.read_video_snapshot()
         if snap is None:
-            deint = self.video_deint()
+            zoom = self._annotate_zoom_for_core(self.video_zoom())
+            deint = self._annotate_deint_for_core(self.video_deint(), zoom, is_d480)
             video_active = (deint is None) or bool(deint.get("active", True))
             return dict(
                 video_rate=self.video_rate(),
@@ -304,7 +340,7 @@ class VideoHardwareMixin:
                 video_rf_eq=self.video_rf_eq(video_active=video_active),
                 video_fm_wb=self.video_fm_wb(),
                 video_phase2=self.video_phase2(),
-                video_zoom=self.video_zoom(),
+                video_zoom=zoom,
                 audio_telemetry=self.audio_telemetry(),
                 audio_mode=self.audio_mode(),
                 vbi=self._mask_vbi_if_idle(self.vbi(), video_active),
@@ -317,7 +353,8 @@ class VideoHardwareMixin:
                 disc_health=self.disc_health_summary(),
             )
 
-        deint = parse_deint_text(snap.get("video_deint"))
+        zoom = self._annotate_zoom_for_core(parse_zoom_text(snap.get("video_zoom")))
+        deint = self._annotate_deint_for_core(parse_deint_text(snap.get("video_deint")), zoom, is_d480)
         video_active = (deint is None) or bool(deint.get("active", True))
 
         rf_eq = None
@@ -332,7 +369,7 @@ class VideoHardwareMixin:
             video_cc = self._format_video_cc_from_en(parse_switch_text(snap.get("video_cc_en")))
 
         vbi = self._mask_vbi_if_idle(parse_vbi_sysfs(snap["vbi"]) if "vbi" in snap else None, video_active)
-        wss = self._format_video_wss(parse_wss_sysfs(snap["video_wss"]), video_active=video_active) if "video_wss" in snap else None
+        wss = self._format_video_wss(parse_wss_sysfs(snap["video_wss"], pal=is_pal), video_active=video_active, pal=is_pal) if "video_wss" in snap else None
         health = self._format_video_health(parse_video_health_sysfs(snap["video_health"]), video_active=video_active) if "video_health" in snap else None
 
         return dict(
@@ -343,7 +380,7 @@ class VideoHardwareMixin:
             video_rf_eq=rf_eq,
             video_fm_wb=parse_switch_text(snap.get("video_fm_wb")),
             video_phase2=parse_phase2_text(snap.get("video_phase2")),
-            video_zoom=parse_zoom_text(snap.get("video_zoom")),
+            video_zoom=zoom,
             audio_telemetry=self.audio_telemetry(),
             audio_mode=parse_audio_mode_text(snap.get("audio_mode")),
             vbi=vbi,
@@ -405,9 +442,10 @@ class VideoHardwareMixin:
                 with self.video_phase2_lock:
                     if self.settings.b5_wiener == 1 and want_slope != self._p2_last_slope:
                         if self.phase2_state(self.video_phase2_path) is not None:
+                            hw_rfsic = 0 if self.is_pal_active() else self.settings.rfsic
                             try:
                                 self.video_phase2_path.write_text(
-                                    f"{self.settings.rfsic} {self.settings.yc_align} "
+                                    f"{hw_rfsic} {self.settings.yc_align} "
                                     f"{self.settings.asym_iq} {self.settings.cfl} "
                                     f"{self.settings.b5_wiener} {want_slope}\n"
                                 )
@@ -423,7 +461,8 @@ class VideoHardwareMixin:
             self._p2_last_slope = state["b5_slope"]
             if self.settings.b5_wiener == 1:
                 self.ensure_rf_eq_thread()
-            if (state["rfsic"] == self.settings.rfsic and
+            hw_rfsic = 0 if self.is_pal_active() else self.settings.rfsic
+            if (state["rfsic"] == hw_rfsic and
                     state["yc_align"] == self.settings.yc_align and
                     state["asym_iq"] == self.settings.asym_iq and
                     state["cfl"] == self.settings.cfl and
@@ -431,7 +470,7 @@ class VideoHardwareMixin:
                 return
             try:
                 self.video_phase2_path.write_text(
-                    f"{self.settings.rfsic} {self.settings.yc_align} "
+                    f"{hw_rfsic} {self.settings.yc_align} "
                     f"{self.settings.asym_iq} {self.settings.cfl} "
                     f"{self.settings.b5_wiener} {self._p2_last_slope}\n"
                 )
@@ -474,7 +513,11 @@ class VideoHardwareMixin:
         else:
             snap = self.read_video_snapshot()
             if snap is not None:
-                deint = parse_deint_text(snap.get("video_deint"))
+                deint = self._annotate_deint_for_core(
+                    parse_deint_text(snap.get("video_deint")),
+                    parse_zoom_text(snap.get("video_zoom")),
+                    self.is_direct480_active(),
+                )
                 video_active = (deint is None) or bool(deint.get("active", True))
                 vbi = self._mask_vbi_if_idle(parse_vbi_sysfs(snap["vbi"]) if "vbi" in snap else None, video_active)
                 dnr = parse_dnr_text(snap.get("video_dnr"))
@@ -589,16 +632,18 @@ class VideoHardwareMixin:
                 self.cc_decoder.present = present
 
     def restore_video_wss(self):
+        pal = self.is_pal_active()
         try:
-            wss = parse_wss_sysfs(self.video_wss_path.read_text())
+            wss = parse_wss_sysfs(self.video_wss_path.read_text(), pal=pal)
         except OSError:
             return
         if wss is not None and self.settings.auto_squeeze:
             self.ensure_osd_thread()
 
     def poll_video_wss(self):
+        pal = self.is_pal_active()
         try:
-            wss = parse_wss_sysfs(self.video_wss_path.read_text())
+            wss = parse_wss_sysfs(self.video_wss_path.read_text(), pal=pal)
         except OSError:
             return
         if wss is None:
@@ -629,7 +674,7 @@ class VideoHardwareMixin:
                 if self._wss_clear_hits >= 3:
                     self._wss_manual_override = False
                     if self._wss_auto_engaged:
-                        restore_mode = self.settings.zoom_mode if self._wss_saved_zoom_mode is None else self._wss_saved_zoom_mode
+                        restore_mode = self.default_aspect_mode() if self._wss_saved_zoom_mode is None else self._wss_saved_zoom_mode
                         cur = self.zoom_state(self.video_zoom_path)
                         if cur is not None:
                             try:
@@ -652,7 +697,11 @@ class VideoHardwareMixin:
         snap = self.read_video_snapshot()
         if snap is not None:
             health = parse_video_health_sysfs(snap["video_health"]) if "video_health" in snap else None
-            deint = parse_deint_text(snap.get("video_deint"))
+            deint = self._annotate_deint_for_core(
+                parse_deint_text(snap.get("video_deint")),
+                parse_zoom_text(snap.get("video_zoom")),
+                self.is_direct480_active(),
+            )
         else:
             try:
                 health = parse_video_health_sysfs(self.video_health_path.read_text())
@@ -665,7 +714,8 @@ class VideoHardwareMixin:
                 health = dict(health, ped_valid=False)
             with self.video_health_lock:
                 self._video_health_last = health
-                target = self.auto_ire0_ctrl.observe(health, self.settings.ire0) if (video_active and self.settings.ire0_auto) else None
+                allow_auto_ire0 = video_active and self.settings.ire0_auto and not self.is_pal_active()
+                target = self.auto_ire0_ctrl.observe(health, self.settings.ire0) if allow_auto_ire0 else None
             if target is not None:
                     with self.video_dnr_lock:
                         if self.settings.ire0_auto:
@@ -779,11 +829,19 @@ class VideoHardwareMixin:
             state = self.zoom_state(self.video_zoom_path)
             if state is None:
                 return
-            if (state["mode_requested"] == self.settings.zoom_mode and
-                    state["vstart_requested"] == self.settings.zoom_vstart):
+            if self.is_direct480_active():
+                want_mode = self.settings.direct480_aspect
+                want_vstart = (self.settings.direct480_hmode << 1) | self.settings.direct480_scan
+            elif self.is_pal_active():
+                want_mode = self.settings.zoom_mode
+                want_vstart = self.settings.zoom_vstart_pal
+            else:
+                want_mode = self.settings.zoom_mode
+                want_vstart = self.settings.zoom_vstart
+            if state["mode_requested"] == want_mode and state["vstart_requested"] == want_vstart:
                 return
             try:
-                self.video_zoom_path.write_text(f"{self.settings.zoom_mode} {self.settings.zoom_vstart}\n")
+                self.video_zoom_path.write_text(f"{want_mode} {want_vstart}\n")
             except OSError:
                 pass
 
@@ -832,7 +890,10 @@ class VideoHardwareMixin:
             return None
 
     def video_deint(self):
-        return self.deint_state(self.video_deint_path)
+        deint = self.deint_state(self.video_deint_path)
+        if deint is not None and self.is_direct480_active():
+            return self._annotate_deint_for_core(deint, self.video_zoom(), True)
+        return deint
 
     def video_osd(self):
         return self.switch_state(self.video_osd_path)
@@ -845,11 +906,12 @@ class VideoHardwareMixin:
         return self.edge_mask_state(self.video_edge_mask_path)
 
     def video_wss(self, *, video_active=True):
+        pal = self.is_pal_active()
         try:
-            wss = parse_wss_sysfs(self.video_wss_path.read_text())
+            wss = parse_wss_sysfs(self.video_wss_path.read_text(), pal=pal)
         except OSError:
             return None
-        return self._format_video_wss(wss, video_active=video_active)
+        return self._format_video_wss(wss, video_active=video_active, pal=pal)
 
     def video_health(self, *, video_active=True):
         try:

@@ -11,7 +11,9 @@
 //      blending causal fwd_pred -> future clean bwd_pred across scratches up to 33 samples
 //      (825 ns) while preserving 100% bit-exact passthrough on clean samples and exact
 //      sync-tip protection. Total latency = 68 RF samples (1.70 us).
-module fm_repair_1fsc_bridge (
+module fm_repair_1fsc_bridge #(
+    parameter bit PAL_MODE = 1'b0
+) (
     input  wire               clk,
     input  wire               reset,
     input  wire               finish,
@@ -157,20 +159,30 @@ module fm_repair_1fsc_bridge (
     logic signed [23:0] fwd_d11, fwd_d12;
     logic [6:0]         bridge_run;
 
-    wire [3:0] fwd_raddr = fwd_wp - 4'd10;
+    wire [3:0] fwd_raddr = fwd_wp - (PAL_MODE ? 4'd8 : 4'd10);
+    wire signed [30:0] fwd_pal_sum = (31'(fwd_d11) <<< 6) - 31'(fwd_d11) + 31'(fwd_d12) + 31'sd32;
     wire signed [28:0] fwd_13  = (29'(fwd_d11) <<< 3) + (29'(fwd_d11) <<< 2) + 29'(fwd_d11);
     wire signed [28:0] fwd_3   = (29'(fwd_d12) <<< 1) + 29'(fwd_d12);
     wire signed [28:0] fwd_sum = fwd_13 + fwd_3 + 29'sd8;
-    wire signed [23:0] fwd_pred = fwd_sum[27:4];
+    wire signed [23:0] fwd_pred = PAL_MODE ? fwd_pal_sum[29:6] : fwd_sum[27:4];
 
+    // In PAL_MODE, pre-emphasized 4.43 MHz chroma swings +-110 IRE (dipping below -24 IRE on every
+    // negative half-cycle of saturated bars), whereas 0.5*fsc = 4.51 samples cancels chroma >20 dB
+    // while preserving 100% of flat -42.86 IRE HSYNC pulses!
+    logic signed [11:0] raw_ire_sr  [0:4];
+    logic signed [11:0] pred_ire_sr [0:4];
     wire signed [11:0] s2_raw_ire   = s2_raw_sample[23:12];
     wire signed [11:0] fwd_pred_ire = fwd_pred[23:12];
-    wire               raw_in_sync  = (s2_raw_ire >= -12'sd56) && (s2_raw_ire <= -12'sd24);
-    wire               pred_in_sync = (fwd_pred_ire < -12'sd24);
+    wire signed [12:0] pal_raw_dc2  = 13'(s2_raw_ire)   + 13'(raw_ire_sr[3]);
+    wire signed [12:0] pal_pred_dc2 = 13'(fwd_pred_ire) + 13'(pred_ire_sr[3]);
+    wire signed [11:0] chk_raw_ire  = PAL_MODE ? 12'(pal_raw_dc2  >>> 1) : s2_raw_ire;
+    wire signed [11:0] chk_pred_ire = PAL_MODE ? 12'(pal_pred_dc2 >>> 1) : fwd_pred_ire;
+    wire               raw_in_sync  = (chk_raw_ire >= (PAL_MODE ? -12'sd60 : -12'sd56)) && (chk_raw_ire <= -12'sd24);
+    wire               pred_in_sync = (chk_pred_ire < -12'sd24);
     wire               sync_veto    = raw_in_sync || pred_in_sync;
     wire               bridge_cap_ok = (bridge_run < MAX_BRIDGE[6:0]);
 
-    wire               s2_repaired = s2_bad && (fwd_warm >= 4'd12) && !sync_veto && bridge_cap_ok;
+    wire               s2_repaired = s2_bad && (fwd_warm >= (PAL_MODE ? 4'd10 : 4'd12)) && !sync_veto && bridge_cap_ok;
     wire               s2_clean    = !s2_bad && !raw_in_sync && s2_supported;
     wire signed [23:0] fwd_val = s2_repaired ? fwd_pred : s2_raw_sample;
 
@@ -179,6 +191,12 @@ module fm_repair_1fsc_bridge (
             fwd_buf[fwd_wp] <= fwd_val;
             fwd_d11 <= fwd_buf[fwd_raddr];
             fwd_d12 <= fwd_d11;
+            raw_ire_sr[0]  <= s2_raw_ire;
+            pred_ire_sr[0] <= fwd_pred_ire;
+            for (int k = 1; k < 5; k++) begin
+                raw_ire_sr[k]  <= raw_ire_sr[k - 1];
+                pred_ire_sr[k] <= pred_ire_sr[k - 1];
+            end
         end
     end
 
@@ -250,31 +268,60 @@ module fm_repair_1fsc_bridge (
         for (int d = 56; d >= 1; d = d - 1) begin
             if (!la_rep_sr[56 - d]) rem_c = 6'(d);
         end
-        ok11 = la_clean_sr[45] && la_clean_sr[44]; // n+11, n+12
-        ok22 = la_clean_sr[34] && la_clean_sr[33]; // n+22, n+23
-        ok33 = la_clean_sr[23] && la_clean_sr[22]; // n+33, n+34
-        ok44 = la_clean_sr[12] && la_clean_sr[11]; // n+44, n+45
-        ok55 = la_clean_sr[1]  && la_clean_sr[0];  // n+55, n+56
-        la_bwd_ok_c   = 1'b0;
-        la_bwd_mode_c = 3'd0;
-        la_bwd_off_c  = 6'd12;
-        if (la_rep_sr[56] && (rem_c <= 6'd55) && (la_pos <= 6'd55)) begin
-            tot_c = {1'b0, la_pos} + {1'b0, rem_c};
-            if (tot_c >= 7'd1 && tot_c <= 7'd55) begin
-                if (rem_c <= 6'd11 && ok11) begin
-                    la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd0; la_bwd_off_c = 6'd12;
-                end else if (rem_c <= 6'd22 && ok22) begin
-                    la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd1; la_bwd_off_c = 6'd23;
-                end else if (rem_c <= 6'd33 && ok33) begin
-                    la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd2; la_bwd_off_c = 6'd34;
-                end else if (rem_c <= 6'd44 && ok44) begin
-                    la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd3; la_bwd_off_c = 6'd45;
-                end else if (rem_c <= 6'd55 && ok55) begin
-                    la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd4; la_bwd_off_c = 6'd56;
+        if (PAL_MODE) begin
+            ok11 = la_clean_sr[47] && la_clean_sr[46]; // n+9,  n+10 (1*fsc = 9.022)
+            ok22 = la_clean_sr[38] && la_clean_sr[37]; // n+18, n+19 (2*fsc = 18.044)
+            ok33 = la_clean_sr[29] && la_clean_sr[28]; // n+27, n+28 (3*fsc = 27.066)
+            ok44 = la_clean_sr[20] && la_clean_sr[19]; // n+36, n+37 (4*fsc = 36.088)
+            ok55 = la_clean_sr[11] && la_clean_sr[10]; // n+45, n+46 (5*fsc = 45.110)
+            la_bwd_ok_c   = 1'b0;
+            la_bwd_mode_c = 3'd0;
+            la_bwd_off_c  = 6'd10;
+            if (la_rep_sr[56] && (rem_c <= 6'd45) && (la_pos <= 6'd45)) begin
+                tot_c = {1'b0, la_pos} + {1'b0, rem_c};
+                if (tot_c >= 7'd1 && tot_c <= 7'd45) begin
+                    if (rem_c <= 6'd9 && ok11) begin
+                        la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd0; la_bwd_off_c = 6'd10;
+                    end else if (rem_c <= 6'd18 && ok22) begin
+                        la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd1; la_bwd_off_c = 6'd19;
+                    end else if (rem_c <= 6'd27 && ok33) begin
+                        la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd2; la_bwd_off_c = 6'd28;
+                    end else if (rem_c <= 6'd36 && ok44) begin
+                        la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd3; la_bwd_off_c = 6'd37;
+                    end else if (rem_c <= 6'd45 && ok55) begin
+                        la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd4; la_bwd_off_c = 6'd46;
+                    end
                 end
+            end else begin
+                tot_c = 7'd1;
             end
         end else begin
-            tot_c = 7'd1;
+            ok11 = la_clean_sr[45] && la_clean_sr[44]; // n+11, n+12
+            ok22 = la_clean_sr[34] && la_clean_sr[33]; // n+22, n+23
+            ok33 = la_clean_sr[23] && la_clean_sr[22]; // n+33, n+34
+            ok44 = la_clean_sr[12] && la_clean_sr[11]; // n+44, n+45
+            ok55 = la_clean_sr[1]  && la_clean_sr[0];  // n+55, n+56
+            la_bwd_ok_c   = 1'b0;
+            la_bwd_mode_c = 3'd0;
+            la_bwd_off_c  = 6'd12;
+            if (la_rep_sr[56] && (rem_c <= 6'd55) && (la_pos <= 6'd55)) begin
+                tot_c = {1'b0, la_pos} + {1'b0, rem_c};
+                if (tot_c >= 7'd1 && tot_c <= 7'd55) begin
+                    if (rem_c <= 6'd11 && ok11) begin
+                        la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd0; la_bwd_off_c = 6'd12;
+                    end else if (rem_c <= 6'd22 && ok22) begin
+                        la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd1; la_bwd_off_c = 6'd23;
+                    end else if (rem_c <= 6'd33 && ok33) begin
+                        la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd2; la_bwd_off_c = 6'd34;
+                    end else if (rem_c <= 6'd44 && ok44) begin
+                        la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd3; la_bwd_off_c = 6'd45;
+                    end else if (rem_c <= 6'd55 && ok55) begin
+                        la_bwd_ok_c = 1'b1; la_bwd_mode_c = 3'd4; la_bwd_off_c = 6'd56;
+                    end
+                end
+            end else begin
+                tot_c = 7'd1;
+            end
         end
         // Within any repaired run of length L <= 55, tot_c == L is invariant across the run,
         // so (la_pos + 1) * inv_len_q8(L) is an exact per-sample accumulator (0 fabric mults!).
@@ -319,13 +366,23 @@ module fm_repair_1fsc_bridge (
 
     logic signed [5:0] bwd_w0;
     always_comb begin
-        case (s3a_bwd_mode)
-            3'd0:    bwd_w0 = 6'sd13; // 1-fsc: 13*x0 + 3*x1
-            3'd1:    bwd_w0 = 6'sd10; // 2-fsc: 10*x0 + 6*x1
-            3'd2:    bwd_w0 = 6'sd7;  // 3-fsc:  7*x0 + 9*x1
-            3'd3:    bwd_w0 = 6'sd4;  // 4-fsc:  4*x0 + 12*x1
-            default: bwd_w0 = 6'sd1;  // 5-fsc:  1*x0 + 15*x1
-        endcase
+        if (PAL_MODE) begin
+            case (s3a_bwd_mode)
+                3'd0:    bwd_w0 = 6'sd16; // 1-fsc: 16*x0 + 0*x1 (9.022)
+                3'd1:    bwd_w0 = 6'sd15; // 2-fsc: 15*x0 + 1*x1 (18.044)
+                3'd2:    bwd_w0 = 6'sd15; // 3-fsc: 15*x0 + 1*x1 (27.066)
+                3'd3:    bwd_w0 = 6'sd15; // 4-fsc: 15*x0 + 1*x1 (36.088)
+                default: bwd_w0 = 6'sd14; // 5-fsc: 14*x0 + 2*x1 (45.110)
+            endcase
+        end else begin
+            case (s3a_bwd_mode)
+                3'd0:    bwd_w0 = 6'sd13; // 1-fsc: 13*x0 + 3*x1
+                3'd1:    bwd_w0 = 6'sd10; // 2-fsc: 10*x0 + 6*x1
+                3'd2:    bwd_w0 = 6'sd7;  // 3-fsc:  7*x0 + 9*x1
+                3'd3:    bwd_w0 = 6'sd4;  // 4-fsc:  4*x0 + 12*x1
+                default: bwd_w0 = 6'sd1;  // 5-fsc:  1*x0 + 15*x1
+            endcase
+        end
     end
     wire signed [20:0] bwd_dx = 21'(bwd_x0) - 21'(bwd_x1);
     (* multstyle = "dsp" *) wire signed [26:0] bwd_prod = bwd_dx * bwd_w0;

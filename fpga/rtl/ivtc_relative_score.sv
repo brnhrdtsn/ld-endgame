@@ -1,9 +1,12 @@
 // Average four horizontal luma samples before taking their same-parity
 // difference. All 8 columns per strip contribute (two 4-px cells = 2x SNR,
 // 0 extra DDR reads) across 32 central field rows.
-module ivtc_relative_score(
+module ivtc_relative_score #(
+    parameter integer ROW_W = 8
+)(
     input wire clk, start, accepted,
-    input wire [7:0] column, columns, row_index,
+    input wire [7:0] column, columns,
+    input wire [ROW_W-1:0] row_index,
     input wire [23:0] previous_rgb, next_rgb,
     output wire [9:0] score
 );
@@ -13,7 +16,7 @@ module ivtc_relative_score(
     endfunction
 
     wire inside_row = column >= 1 && column <= columns;
-    wire selected_row = row_index >= 56 && row_index < 184 && row_index[1:0] == 2;
+    wire selected_row = int'(row_index) >= 56 && int'(row_index) < 184 && row_index[1:0] == 2;
     // Column 1 is the first actual pixel after the left halo. Every strip
     // starts on an eight-pixel boundary; both 4-px halves are accumulated.
     wire signed [8:0] delta = $signed({1'b0,luma(previous_rgb)})

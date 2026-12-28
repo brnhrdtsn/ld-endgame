@@ -1,6 +1,6 @@
 // Fractional -20 IRE crossing, matched retrospectively to a qualified H pulse.
 // Eight restoring-division cycles; nearest Q8 position, ties upward.
-module ntsc_edge_refine #(parameter bit SYNC_HOLD=0) (
+module ntsc_edge_refine #(parameter bit SYNC_HOLD=0, parameter bit PAL_MODE=1'b0) (
     input wire hold_crossing, pulse_estimated,
     input logic clk, reset,
     input logic in_strobe, in_good,
@@ -39,9 +39,13 @@ module ntsc_edge_refine #(parameter bit SYNC_HOLD=0) (
     wire ps_in_window=((|pulse_start[63:4]) || pulse_start[3:0]>=4'd12) && !(&pulse_start)
         && !ps_diff[64] && !(|ps_diff[63:4]) && ps_diff[3:0]<=4'd13;
     wire estimate_good=SYNC_HOLD && pulse_estimated && measured_run==2 && ps_in_window;
+    localparam logic signed [23:0] CROSS_NEG = PAL_MODE ? -24'sd87040 : -24'sd81920;
+    localparam logic [24:0]        CROSS_POS = PAL_MODE ? 25'd87040   : 25'd81920;
+    localparam logic [19:0]        ED_MIN    = PAL_MODE ? 20'd624640  : 20'd620032;
+    localparam logic [19:0]        ED_MAX    = PAL_MODE ? 20'd686080  : 20'd681472;
     wire[71:0] measured_edge={refined_index,refined_phase};
     wire[71:0] edge_delta=measured_edge-trusted_edge;
-    wire edge_delta_ok=!(|edge_delta[71:20]) && edge_delta[19:0]>=20'd620032 && edge_delta[19:0]<=20'd681472;
+    wire edge_delta_ok=!(|edge_delta[71:20]) && edge_delta[19:0]>=ED_MIN && edge_delta[19:0]<=ED_MAX;
     // Mirror the sync detector's hysteresis. Once a pulse reaches -25 IRE,
     // preserve its leading crossing until it ends at -15 IRE. Interior ringing
     // must not replace that crossing; ambiguity before pulse entry still fails
@@ -92,10 +96,10 @@ module ntsc_edge_refine #(parameter bit SYNC_HOLD=0) (
                 end else if (in_sample <= -24'sd102400 && pulse_armed) begin
                     pulse_armed <= 0; pulse_low <= 1;
                 end
-                if (!pulse_low && have_previous && previous_sample >= -24'sd81920 && in_sample < -24'sd81920) begin
+                if (!pulse_low && have_previous && previous_sample >= CROSS_NEG && in_sample < CROSS_NEG) begin
                     older_gap <= since_cross; since_cross <= 4'd1; have_older <= have_cross;
                     cross_index <= previous_index; have_cross <= 1;
-                    remainder_value <= {previous_sample[23],previous_sample} + 25'd81920;
+                    remainder_value <= {previous_sample[23],previous_sample} + CROSS_POS;
                     denominator <= {previous_sample[23],previous_sample} - {in_sample[23],in_sample};
                     quotient <= 0; bits_left <= 8; dividing <= 1; result_ready <= 0;
                 end else if (have_cross && since_cross != 4'd15) begin

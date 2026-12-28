@@ -12,7 +12,8 @@
 //      using ONE 7-to-1 integer-lag tap per channel feeding a 3-tap shift register (eliminates 75% of muxes!)
 //      and 3 Agilex 5 DSPs (0 LUT mults!), while delaying Y by an exact 5-pixel integer tap.
 module yc_auto_align #(
-    parameter integer MIN_SAMPLES = 4096 // minimum active pixels per field to update estimate
+    parameter integer MIN_SAMPLES = 4096, // minimum active pixels per field to update estimate
+    parameter bit     PAL_MODE    = 1'b0
 )(
     input  logic        clk,
     input  logic        reset,
@@ -204,9 +205,14 @@ module yc_auto_align #(
     logic [22:0]        cm_sum; // sum of 1.0-IRE chroma mag (cm_cur >> 3)
     logic [15:0]        cm_cnt;
 
+    localparam logic [9:0] LAST_PIXEL  = PAL_MODE ? 10'd1019 : 10'd909;
+    localparam logic [8:0] ROI_SLOT_HI = PAL_MODE ? 9'd280   : 9'd230;
+    localparam logic [9:0] ROI_X_LO    = PAL_MODE ? 10'd120  : 10'd165;
+    localparam logic [9:0] ROI_X_HI    = PAL_MODE ? 10'd965  : 10'd875; // 845 px in PAL: gcd(7, 845) = 1!
+
     wire in_meas_roi = emit_now && l_field_known && lg_sr[5] && cg_sr[5]
-                    && (l_slot >= 9'd45) && (l_slot < 9'd230)
-                    && (emit_x >= 10'd165) && (emit_x < 10'd875);
+                    && (l_slot >= 9'd45) && (l_slot < ROI_SLOT_HI)
+                    && (emit_x >= ROI_X_LO) && (emit_x < ROI_X_HI);
 
     // -------------------------------------------------------------------------
     // 3. Compact Sequential VSYNC Solver (shared 24-bit subtractor, 0 dividers!)
@@ -493,7 +499,7 @@ module yc_auto_align #(
                     cr_ph         <= 1'b0;
                 end else if (accept_in && line_active) begin
                     if (in_pixel >= 10'd6) emit_x <= emit_x + 10'd1;
-                    if (in_pixel == 10'd909) begin
+                    if (in_pixel == LAST_PIXEL) begin
                         flushing  <= 1'b1;
                         flush_rem <= 3'd6;
                     end

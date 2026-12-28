@@ -1,6 +1,8 @@
 // Completed-line descriptors for a future line-buffered comb stage.
 // Conservative field slots; unknown identity stays unknown until a new field.
-module ntsc_line_metadata (
+module ntsc_line_metadata #(
+    parameter bit PAL_MODE = 1'b0
+) (
     input logic clk,reset,field_valid,field_parity,parity_known,
     input logic [63:0] field_start,
     input logic in_strobe,in_good,in_discontinuous,in_reference_reset,in_cancel,in_slope,
@@ -37,7 +39,13 @@ module ntsc_line_metadata (
     logic [9:0] advanced_slot;
     logic current_consistent,finished_good;
 
-    // meta_line_index and meta_field_start update on the exact same pixel-909
+    localparam logic [9:0]  LAST_PIXEL = PAL_MODE ? 10'd1019 : 10'd909;
+    localparam integer      STEP_MIN   = PAL_MODE ? 2440     : 2422;
+    localparam integer      STEP_MAX   = PAL_MODE ? 2680     : 2662;
+    localparam logic [9:0]  MAX_SLOT   = PAL_MODE ? 10'd311  : 10'd261;
+    wire spatial_parity = PAL_MODE ? !selected_parity : selected_parity;
+
+    // meta_line_index and meta_field_start update on the exact same LAST_PIXEL
     // edge as previous_index and previous_field; share the 128 register bits.
     assign meta_line_index = previous_index;
     assign meta_field_start = previous_field;
@@ -65,24 +73,47 @@ module ntsc_line_metadata (
             if(use_prev_delta) begin
                 if(!delta_sub[64] && delta_sub[63:15]==49'd0) begin
                     for(int m=1;m<=8;m++)
-                        if(delta_sub[14:0]>=15'(2422*m) && delta_sub[14:0]<=15'(2662*m)) steps=4'(m);
+                        if(delta_sub[14:0]>=15'(STEP_MIN*m) && delta_sub[14:0]<=15'(STEP_MAX*m)) steps=4'(m);
                 end
                 advanced_slot={1'b0,previous_slot}+{6'd0,steps};
                 mapping_slot=steps==0 ? 9'd0 : advanced_slot>511 ? 9'd511 : advanced_slot[8:0];
-                mapping_known=selected_known && steps!=0 && advanced_slot<=261;
+                mapping_known=selected_known && steps!=0 && advanced_slot<=MAX_SLOT;
             end else if(!have_previous || !previous_selected || previous_field!=selected_start) begin
-                anchor_numerator={1'b0,delta_sub[15:0]}+(selected_parity?17'd0:17'd1271);
-                // Exact floor(n/2542) for every unsigned 17-bit n.
-                anchor_product=anchor_numerator*18'd211201;
-                anchor_slot=9'(anchor_product>>29);
-                // Equivalent to testing all 17 qualified slot windows (k=0..16):
-                // odd: [2542k+635, 2542k+1907]; even: [max(0,2542k-636), 2542k+636].
-                // Since anchor_numerator = delta + (even ? 1271 : 0), remainder
-                // mod 2542 falls in [635, 1907] iff delta is in the qualified window.
-                anchor_rem=12'(anchor_numerator - (17'(anchor_slot[4:0]) * 17'd2542));
-                anchor_window=(anchor_slot<=9'd16) && (anchor_rem>=12'd635) && (anchor_rem<=12'd1907);
-                mapping_slot=(delta_sub[63:16]!=48'd0 || delta_sub[15:0]>16'd43863) ? 9'd511 : anchor_slot;
-                mapping_known=selected_known && (delta_sub[63:16]==48'd0 && delta_sub[15:0]<=16'd43863) && anchor_window;
+                if (PAL_MODE) begin
+                    // ITU-R BT.1700 625/50 PAL alignment (2560 == 5 << 9, 5120 == 20 << 8, 6400 == 25 << 8):
+                    //   selected_parity==1 (ITU Field 1 / Top, spatial_parity==0): HSYNC(slot) = first_eq + (slot + 2.5)*2560
+                    //   selected_parity==0 (ITU Field 2 / Bot, spatial_parity==1): HSYNC(slot) = first_eq + (slot + 3.0)*2560
+                    // Exact 0-DSP shift-and-div5 replacement for floor(n / 2560) and n % 2560 across all 16-bit delta_sub.
+                    logic [7:0] pal_diff8;
+                    logic [6:0] pal_hi7;
+                    logic [14:0] pal_prod15;
+                    logic [4:0] pal_q5;
+                    logic [2:0] pal_r5;
+                    pal_diff8     = (delta_sub[15:8] >= 8'd25)
+                                  ? (delta_sub[15:8] - (selected_parity ? 8'd20 : 8'd25))
+                                  : 8'd0;
+                    pal_hi7       = pal_diff8[7:1];
+                    pal_prod15    = ({1'b0, pal_hi7, 7'd0} + {2'b0, pal_hi7, 6'd0})
+                                  + ({5'd0, pal_hi7, 3'd0} + {6'd0, pal_hi7, 2'd0} + {8'd0, pal_hi7});
+                    pal_q5        = pal_prod15[14:10];
+                    pal_r5        = 3'(pal_hi7 - ({pal_q5, 2'b00} + {2'b00, pal_q5}));
+                    anchor_slot   = {4'd0, pal_q5};
+                    anchor_rem    = {pal_r5, pal_diff8[0], delta_sub[7:0]};
+                    anchor_window = !delta_sub[64] && (delta_sub[15:8] >= 8'd25) &&
+                                    (anchor_slot >= 9'd4) && (anchor_slot <= 9'd18) &&
+                                    (anchor_rem >= 12'd640) && (anchor_rem <= 12'd1920);
+                    mapping_slot  = (delta_sub[64] || delta_sub[63:16] != 48'd0 || delta_sub[15:8] < 8'd25 || delta_sub[15:0] > 16'd55680) ? 9'd511 : anchor_slot;
+                    mapping_known = selected_known && !delta_sub[64] && (delta_sub[63:16] == 48'd0 && delta_sub[15:0] <= 16'd55680) && anchor_window;
+                end else begin
+                    anchor_numerator={1'b0,delta_sub[15:0]}+(selected_parity?17'd0:17'd1271);
+                    // Exact floor(n/2542) for every unsigned 17-bit n.
+                    anchor_product=anchor_numerator*18'd211201;
+                    anchor_slot=9'(anchor_product>>29);
+                    anchor_rem=12'(anchor_numerator - (17'(anchor_slot[4:0]) * 17'd2542));
+                    anchor_window=(anchor_slot<=9'd16) && (anchor_rem>=12'd635) && (anchor_rem<=12'd1907);
+                    mapping_slot=(delta_sub[63:16]!=48'd0 || delta_sub[15:0]>16'd43863) ? 9'd511 : anchor_slot;
+                    mapping_known=selected_known && (delta_sub[63:16]==48'd0 && delta_sub[15:0]<=16'd43863) && anchor_window;
+                end
             end
         end
         current_consistent=in_pixel==expected_pixel && in_line_index==line_index
@@ -118,12 +149,12 @@ module ntsc_line_metadata (
                     active<=1; line_good<=in_good; line_known<=mapping_known;
                     line_slope<=in_slope;
                     line_index<=in_line_index; line_field<=selected_start; line_slot<=mapping_slot;
-                    line_parity<=selected_parity; line_gap<=in_discontinuous;
+                    line_parity<=spatial_parity; line_gap<=in_discontinuous;
                     line_restart<=in_reference_reset; line_state<=in_burst_state; expected_pixel<=1;
                 end else if(active) begin
                     line_consistent<=line_consistent && current_consistent;
                     line_good<=finished_good; expected_pixel<=in_pixel+10'd1;
-                    if(in_pixel==909) begin
+                    if(in_pixel==LAST_PIXEL) begin
                         active<=0; meta_valid<=1;
                         meta_slot<=line_slot; meta_parity<=line_parity;
                         meta_field_known<=line_known && line_consistent && current_consistent; meta_line_good<=finished_good;

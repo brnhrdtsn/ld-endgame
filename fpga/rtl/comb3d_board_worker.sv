@@ -1,13 +1,16 @@
 // Twelve rows: three current + four temporal, with one prefetch slot per role.
 module comb3d_board_worker #(
- parameter integer FIRST_SLOT=11,LAST_SLOT=260
+ parameter integer FIRST_SLOT=11,LAST_SLOT=260,
+ parameter bit PAL_MODE=1'b0,
+ localparam integer BANK_BITS = PAL_MODE ? 4 : 3,
+ localparam integer REF_CNT   = PAL_MODE ? 8 : 6
 )(
  output wire [7:0] status_observe,
  input logic fast_clk,
  input logic clk,reset,memory_ready,
  input wire job_valid,output wire job_ready,
- input wire [2:0] job_bank[0:5],output wire [2:0] lookup_bank,input wire [63:0] lookup_field,input wire [31:0] lookup_sequence,job_epoch,
- input wire [1:0] job_scene_pair_good,input wire [5:0] job_reference_valid,input wire job_cancel,
+ input wire [BANK_BITS-1:0] job_bank[0:REF_CNT-1],output wire [BANK_BITS-1:0] lookup_bank,input wire [63:0] lookup_field,input wire [31:0] lookup_sequence,job_epoch,
+ input wire [1:0] job_scene_pair_good,input wire [REF_CNT-1:0] job_reference_valid,input wire job_cancel,
  input wire [3:0] job_scene_gain_even=4'd8,input wire [3:0] job_scene_gain_odd=4'd8,
  input wire [1:0] job_dup_prev=2'b00,input wire [1:0] job_dup_next=2'b00,
  output logic job_done,output wire idle,fault,
@@ -20,7 +23,7 @@ module comb3d_board_worker #(
  output wire out_scene_region,
  output wire signed [6:0] out_hd_delta,
  output wire out_scene_good,output wire [3:0] out_scene_gain,
- output wire desc_valid,desc_good,output wire signed [15:0] desc_phase,
+ output wire desc_valid,desc_good,output wire desc_vswitch,output wire signed [15:0] desc_phase,
  output wire [29:0] araddr,output wire [7:0] arlen,
  output wire [2:0] arsize,output wire [1:0] arburst,output wire [6:0] arid,
  output wire arvalid,input wire arready,
@@ -34,17 +37,20 @@ module comb3d_board_worker #(
  logic [63:0] centre_even,centre_odd;
  logic [1:0] scenes,dup_prev_r,dup_next_r;
  logic [3:0] scene_gains[0:1];
+ localparam integer SLOT_MAX   = PAL_MODE ? 312 : 263;
+ localparam logic [9:0] ACT_Y_LO = PAL_MODE ? 10'd44  : 10'd40;
+ localparam logic [9:0] ACT_Y_HI = PAL_MODE ? 10'd620 : 10'd525;
  logic lookup_loaded;
- logic parity;logic [5:0] references;logic [8:0] row;
+ logic parity;logic [REF_CNT-1:0] references;logic [8:0] row;
  logic [1:0] heads[0:4];
  logic loading,waiting,load_mode,prefetch_complete,line_finished;
  logic [4:0] load_index;
  logic [4:0] target_slot;
  integer target_row,group_id,field_number;
- logic [11:0] slot_good,slot_phase_good,slot_setup,slot_y_in_active;
+ logic [11:0] slot_good,slot_phase_good,slot_vswitch,slot_setup,slot_y_in_active;
  logic signed [15:0] slot_phase[0:11];logic [63:0] slot_line[0:3];
  wire fetch_valid,fetch_ready,fetch_done,fetch_good;
- wire signed [15:0] fetch_phase;wire fetch_phase_good,fetch_parity,fetch_setup;wire [63:0] fetch_line;
+ wire signed [15:0] fetch_phase;wire fetch_phase_good,fetch_vswitch,fetch_parity,fetch_setup;wire [63:0] fetch_line;
  wire reader_fault,reader_idle;
  wire fetched_identity_good=references[field_number]&&fetch_done&&fetch_good&&fetch_parity==1'(field_number);
  wire cache_write;wire [4:0] write_slot;wire [8:0] write_address;wire [79:0] write_data;wire [15:0] residual_data;
@@ -52,13 +58,15 @@ module comb3d_board_worker #(
  wire signed [5:0] original_residual=$signed(original_res_word[5:0]);
  wire original_repaired=original_res_word[6];
  wire original_shallow=original_res_word[7];
- wire [19:0] row_data[0:16];wire [16:0] row_valid,row_phase_good;wire signed [15:0] row_phase[0:16];
+ wire [19:0] row_data[0:16];wire [16:0] row_valid,row_phase_good,row_vswitch;wire signed [15:0] row_phase[0:16];
  logic [4:0] map[0:16];
  wire line_ready,line_done,line_fault;wire [31:0] elapsed_clocks;
+ // In PAL_MODE, swapping 1 & 2 yields exact delta_k = -312 for t-1 (group 1) and +312 for t+1 (group 2):
+ // 312 * 283.7516 = 88530.4992 turns (180 +- 0.288 deg) with SAME V-switch ((-1)^312 = +1)!
  function automatic integer centre_row(input integer group_number);
   case(group_number)
-   1:return int'(row)-(parity?0:1);
-   2:return int'(row)+(parity?1:0);
+   1:return PAL_MODE ? (int'(row)+(parity?1:0)) : (int'(row)-(parity?0:1));
+   2:return PAL_MODE ? (int'(row)-(parity?0:1)) : (int'(row)+(parity?1:0));
    default:return int'(row);
   endcase
  endfunction
@@ -77,8 +85,8 @@ module comb3d_board_worker #(
   end
   case(group_id)
    0:field_number=2+int'(parity);
-   1:field_number=1+int'(parity);
-   2:field_number=3+int'(parity);
+   1:field_number=PAL_MODE ? (parity ? 2 : 7) : (1+int'(parity));
+   2:field_number=PAL_MODE ? (parity ? 6 : 3) : (3+int'(parity));
    3:field_number=int'(parity);
    default:field_number=4+int'(parity);
   endcase
@@ -88,15 +96,19 @@ module comb3d_board_worker #(
   if(state==READ_EVEN)centre_even<=lookup_field;
   if(state==READ_ODD)centre_odd<=lookup_field;
  end
- assign fetch_valid=lookup_loaded&&loading&&!waiting&&!job_cancel&&target_row>=0&&target_row<263&&references[field_number];
- wire load_finished=loading&&((!waiting&&(target_row<0||target_row>=263||!references[field_number]))||(waiting&&fetch_done));
+ assign fetch_valid=lookup_loaded&&loading&&!waiting&&!job_cancel&&target_row>=0&&target_row<SLOT_MAX&&references[field_number];
+ wire load_finished=loading&&((!waiting&&(target_row<0||target_row>=SLOT_MAX||!references[field_number]))||(waiting&&fetch_done));
  assign job_ready=state==IDLE&&!reset&&memory_ready&&!fault;
  assign idle=state==IDLE&&reader_idle&&line_ready;
  assign fault=reader_fault||line_fault;
- comb3d_reuse_reader reader(.clk,.reset,.memory_ready,.fetch_valid,.fetch_ready,
+ comb3d_reuse_reader #(
+  .WIDTH(PAL_MODE ? 1020 : 910),
+  .BANK_BITS(BANK_BITS),
+  .BASE(PAL_MODE ? 30'h04000000 : 30'h02000000)
+ ) reader(.clk,.reset,.memory_ready,.fetch_valid,.fetch_ready,
   .fetch_bank(job_bank[field_number]),.fetch_row(9'(target_row)),.fetch_slot(target_slot),
   .fetch_field(lookup_field),.fetch_generation({job_epoch,lookup_sequence}),
-  .fetch_done,.fetch_good,.fetch_ack(fetch_done),.fetch_phase,.fetch_phase_good,.fetch_parity,.fetch_setup,.fetch_line,
+  .fetch_done,.fetch_good,.fetch_ack(fetch_done),.fetch_phase,.fetch_phase_good,.fetch_vswitch,.fetch_parity,.fetch_setup,.fetch_line,
   .cache_valid(cache_write),.cache_slot(write_slot),.cache_address(write_address),.cache_data(write_data),.cache_residual(residual_data),
   .fault(reader_fault),.idle(reader_idle),.*);
  comb3d_reuse_cache cache(.clk,.write(cache_write),.write_slot,.write_address,.write_data,.read(cache_read),.read_address(cache_x),.q(cache_q));
@@ -106,11 +118,17 @@ module comb3d_board_worker #(
  localparam integer CENTRE[0:6]='{2,1,3,6,9,12,15};
  for(genvar i=0;i<17;i++)begin: mapped_rows
   assign row_data[i]=cache_q[map[i]][19:0];assign row_valid[i]=slot_good[map[i]];
-  assign row_phase[i]=slot_phase[map[i]];assign row_phase_good[i]=slot_phase_good[map[i]]&&slot_good[map[i]]&&slot_y_in_active[map[i]];
+  assign row_phase[i]=slot_phase[map[i]];assign row_vswitch[i]=slot_vswitch[map[i]];
+  assign row_phase_good[i]=slot_phase_good[map[i]]&&slot_good[map[i]]&&slot_y_in_active[map[i]];
  end
  for(genvar i=0;i<7;i++)assign cached_c2[i]={cache_q[map[CENTRE[i]]][39]&&slot_good[map[CENTRE[i]]],cache_q[map[CENTRE[i]]][38:20]};
- comb3d_board_line line_engine(.fast_clk,.clk,.reset(reset||job_cancel),.start(state==START_LINE&&line_ready&&!job_cancel),.ready(line_ready),
-  .cached_c2,.row_data,.row_valid,.row_phase_good,.row_phase,.original_residual,.original_repaired,.original_shallow,.scene_pair_good(scenes[parity]),
+ comb3d_board_line #(
+  .WIDTH(PAL_MODE ? 1020 : 910),
+  .ACTIVE_START(PAL_MODE ? 60 : 134),
+  .ACTIVE_END(PAL_MODE ? 1012 : 894),
+  .PAL_MODE(PAL_MODE)
+ ) line_engine(.fast_clk,.clk,.reset(reset||job_cancel),.start(state==START_LINE&&line_ready&&!job_cancel),.ready(line_ready),
+  .cached_c2,.row_data,.row_valid,.row_phase_good,.row_vswitch,.row_phase,.original_residual,.original_repaired,.original_shallow,.scene_pair_good(scenes[parity]),
   .dup_prev(dup_prev_r[parity]),.dup_next(dup_next_r[parity]),
   .out_decision,.out_difference_previous,.out_difference_next,.out_scene_region,.out_hd_delta,
   .cache_read,.cache_x,.out_valid,.out_ready,.out_y,.out_c,.out_good,.out_pixel,.done(line_done),.fault(line_fault),.elapsed_clocks);
@@ -120,12 +138,13 @@ module comb3d_board_worker #(
  assign out_setup=slot_setup[map[2]];
  assign desc_valid=out_valid&&out_ready&&out_pixel==103;
  assign desc_good=slot_good[map[2]]&&slot_phase_good[map[2]];
+ assign desc_vswitch=slot_vswitch[map[2]];
  assign desc_phase=slot_phase[map[2]];
  wire [9:0] target_y = {9'(target_row), 1'(field_number)};
  always_ff @(posedge clk)begin
   if(reset)begin
    lookup_loaded<=0;state<=IDLE;references<=0;parity<=0;row<=9'(FIRST_SLOT);loading<=0;waiting<=0;load_mode<=0;load_index<=0;
-   prefetch_complete<=0;line_finished<=0;slot_good<=0;slot_phase_good<=0;slot_setup<=0;slot_y_in_active<=0;scenes<=0;dup_prev_r<=2'b00;dup_next_r<=2'b00;scene_gains[0]<=4'd0;scene_gains[1]<=4'd0;job_done<=0;
+   prefetch_complete<=0;line_finished<=0;slot_good<=0;slot_phase_good<=0;slot_vswitch<=0;slot_setup<=0;slot_y_in_active<=0;scenes<=0;dup_prev_r<=2'b00;dup_next_r<=2'b00;scene_gains[0]<=4'd0;scene_gains[1]<=4'd0;job_done<=0;
    for(int j=0;j<5;j++)heads[j]<=0;
    for(int j=0;j<12;j++)slot_phase[j]<=0;
    for(int j=0;j<4;j++)slot_line[j]<=0;
@@ -137,9 +156,10 @@ module comb3d_board_worker #(
     waiting<=0;
     slot_good[target_slot]<=fetched_identity_good;
     slot_phase_good[target_slot]<=fetched_identity_good&&fetch_phase_good;
+    slot_vswitch[target_slot]<=fetch_done&&fetch_vswitch;
     slot_setup[target_slot]<=fetch_done&&fetch_setup;
     slot_phase[target_slot]<=fetch_done?fetch_phase:16'sd0;
-    slot_y_in_active[target_slot]<=(target_y>=10'd40)&&(target_y<10'd525);
+    slot_y_in_active[target_slot]<=(target_y>=ACT_Y_LO)&&(target_y<ACT_Y_HI);
     if(target_slot<4)slot_line[target_slot[1:0]]<=fetch_done?fetch_line:64'd0;
     if((!load_mode&&load_index==6)||(load_mode&&load_index==4))begin
      loading<=0;

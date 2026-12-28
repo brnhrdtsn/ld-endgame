@@ -21,13 +21,16 @@ module ivtc_metric_reader #(parameter integer WIDTH=720, ROWS=240)(
  localparam integer LUMA_BYTE_OFFSET=(WIDTH+32)*4;
  localparam integer ROW_BEATS=(15+WIDTH+2+31)/32;
  localparam integer TILES=WIDTH/16;
+ localparam integer ROW_W = (ROWS > 256) ? 9 : 8;
+ localparam bit     PAL_MAP = (ROWS > 256) || (WIDTH > 768);
+ localparam logic [ROW_W-1:0] COMB_HI = (ROWS > 256) ? ROW_W'(266) : ROW_W'(218);
  typedef enum logic [2:0] {IDLE,ISSUE,ADDRESS,RECEIVE,SCAN,FINISH_ROW} state_t;
  state_t state;
  logic [3:0] banks[3];
  logic job_parity_r;
  logic [2:0] read_step;
  logic upper,aborted,all_good;
- logic [7:0] row_index;
+ logic [ROW_W-1:0] row_index;
  logic [3:0] beat;
  logic [9:0] column,delayed_column;
  logic [2:0] scan_sub,delayed_sub;
@@ -44,25 +47,25 @@ module ivtc_metric_reader #(parameter integer WIDTH=720, ROWS=240)(
  assign job_ready=state==IDLE&&!done&&!reset&&!cancel&&memory_ready&&!fault;
  wire start=job_valid&&job_ready;
 
- // Sparse stride-16 comb-check rows (26..218 step 16, strictly inside [1..ROWS-2])
- wire comb_row = (row_index >= 8'd26) && (row_index <= 8'd218) &&
+ // Sparse stride-16 comb-check rows (26..COMB_HI step 16, strictly inside [1..ROWS-2])
+ wire comb_row = (row_index >= ROW_W'(26)) && (row_index <= COMB_HI) &&
                  (row_index[3:0] == 4'd10) && (int'(row_index) + 1 < ROWS);
- wire [7:0] r_adj = job_parity_r ? (row_index + 8'd1) : (row_index - 8'd1);
+ wire [ROW_W-1:0] r_adj = job_parity_r ? (row_index + ROW_W'(1)) : (row_index - ROW_W'(1));
  wire [2:0] max_read_step = comb_row ? 3'd6 : 3'd1;
 
  // Map read_step (0..6) -> (bank 0..2, row); stored directly in unified words[{read_step, upper, beat}]
  // Slots 5 & 6 hold same-field vertical neighbors center[r-1] & center[r+1] (0 extra M20Ks, 7/8 slots used!)
  logic [3:0] issue_bank;
- logic [7:0] issue_row;
+ logic [ROW_W-1:0] issue_row;
  always_comb begin
   case (read_step)
-   3'd0: begin issue_bank=banks[0]; issue_row=row_index;        end // prev[r]
-   3'd1: begin issue_bank=banks[1]; issue_row=row_index;        end // next[r]
-   3'd2: begin issue_bank=banks[2]; issue_row=row_index;        end // center[r]
-   3'd3: begin issue_bank=banks[0]; issue_row=r_adj;            end // prev[r_adj]
-   3'd4: begin issue_bank=banks[1]; issue_row=r_adj;            end // next[r_adj]
-   3'd5: begin issue_bank=banks[2]; issue_row=row_index - 8'd1; end // center[r-1]
-   default: begin issue_bank=banks[2]; issue_row=row_index + 8'd1; end // center[r+1]
+   3'd0: begin issue_bank=banks[0]; issue_row=row_index;            end // prev[r]
+   3'd1: begin issue_bank=banks[1]; issue_row=row_index;            end // next[r]
+   3'd2: begin issue_bank=banks[2]; issue_row=row_index;            end // center[r]
+   3'd3: begin issue_bank=banks[0]; issue_row=r_adj;                end // prev[r_adj]
+   3'd4: begin issue_bank=banks[1]; issue_row=r_adj;                end // next[r_adj]
+   3'd5: begin issue_bank=banks[2]; issue_row=row_index - ROW_W'(1); end // center[r-1]
+   default: begin issue_bank=banks[2]; issue_row=row_index + ROW_W'(1); end // center[r+1]
   endcase
  end
 
@@ -84,7 +87,7 @@ module ivtc_metric_reader #(parameter integer WIDTH=720, ROWS=240)(
  end
  wire base_valid = sample_valid && (delayed_sub == 3'd1);
  wire [9:0] score_x=delayed_column-10'd1;
- ivtc_relative_score score(.clk,.start(reset||start),
+ ivtc_relative_score #(.ROW_W(ROW_W)) score(.clk,.start(reset||start),
   .accepted(base_valid&&delayed_column>=1&&int'(delayed_column)<=WIDTH),
   .column({5'd0,score_x[2:0]}+8'd1),.columns(8'd8),.row_index,
   .previous_rgb({3{luma_p0}}),.next_rgb({3{luma_q}}),.score(relative_score));
@@ -254,20 +257,23 @@ module ivtc_metric_reader #(parameter integer WIDTH=720, ROWS=240)(
   end
  end
 
- // Even when peak==48 (high-motion field), always visit all stride-16 comb_rows (26, 42, ..., 202, 218)
- // plus the central relative_score band (58..182) so 60i lower-third credits/subtitles are never missed.
- logic [7:0] next_row;
+ // Even when peak==48 (high-motion field), always visit all stride-16 comb_rows (26, 42, ..., COMB_HI)
+ // plus the central relative_score band (58..182) so 60i/50i lower-third credits/subtitles are never missed.
+ logic [ROW_W-1:0] next_row;
  always_comb begin
   if (peak == 6'd48) begin
-   if      (row_index < 8'd26  && 27  < ROWS) next_row = 8'd26;
-   else if (row_index < 8'd42  && 43  < ROWS) next_row = 8'd42;
-   else if (row_index < 8'd58  && 58  < ROWS) next_row = 8'd58;
-   else if (row_index < 8'd186)               next_row = row_index + 8'd4;
-   else if (row_index < 8'd202 && 203 < ROWS) next_row = 8'd202;
-   else if (row_index < 8'd218 && 219 < ROWS) next_row = 8'd218;
-   else                                       next_row = row_index + 8'd4;
+   if      (row_index < ROW_W'(26)  && 27  < ROWS) next_row = ROW_W'(26);
+   else if (row_index < ROW_W'(42)  && 43  < ROWS) next_row = ROW_W'(42);
+   else if (row_index < ROW_W'(58)  && 58  < ROWS) next_row = ROW_W'(58);
+   else if (row_index < ROW_W'(186))               next_row = row_index + ROW_W'(4);
+   else if (row_index < ROW_W'(202) && 203 < ROWS) next_row = ROW_W'(202);
+   else if (row_index < ROW_W'(218) && 219 < ROWS) next_row = ROW_W'(218);
+   else if (ROWS > 256 && int'(row_index) < 234 && 235 < ROWS) next_row = ROW_W'(234);
+   else if (ROWS > 256 && int'(row_index) < 250 && 251 < ROWS) next_row = ROW_W'(250);
+   else if (ROWS > 256 && int'(row_index) < 266 && 267 < ROWS) next_row = ROW_W'(266);
+   else                                            next_row = row_index + ROW_W'(4);
   end else begin
-   next_row = row_index + 8'd4;
+   next_row = row_index + ROW_W'(4);
   end
  end
  // Two-path combing detector:
@@ -297,11 +303,13 @@ module ivtc_metric_reader #(parameter integer WIDTH=720, ROWS=240)(
     IDLE:if(start)begin
      banks[0]<=previous_bank;banks[1]<=next_bank;banks[2]<=center_bank;job_parity_r<=parity;
      all_good<=sealed_luma_good;
-     aborted<=0;job_cycles<=0;row_index<=8'd2;read_step<=0;upper<=0;scan_sub<=0;state<=ISSUE;
+     aborted<=0;job_cycles<=0;row_index<=ROW_W'(2);read_step<=0;upper<=0;scan_sub<=0;state<=ISSUE;
     end
     ISSUE:if(stop)begin good<=0;done<=1;state<=IDLE;end
           else begin
-           araddr<={6'd0,issue_bank,issue_row,12'd0}+30'(LUMA_BYTE_OFFSET)+(upper?30'd512:30'd0);
+           araddr<=(PAL_MAP ? {4'h2,issue_bank,9'(issue_row),13'd0}
+                            : {6'd0,issue_bank,8'(issue_row),12'd0})
+                  +30'(LUMA_BYTE_OFFSET)+(upper?30'd512:30'd0);
            arlen<=upper?8'(ROW_BEATS-17):8'((ROW_BEATS>16?16:ROW_BEATS)-1);
            beat<=0;state<=ADDRESS;
           end
@@ -321,7 +329,7 @@ module ivtc_metric_reader #(parameter integer WIDTH=720, ROWS=240)(
           if(int'(column)==WIDTH+1)state<=FINISH_ROW;else column<=column+1'b1;
          end else scan_sub<=scan_sub+3'd1;
     FINISH_ROW:if(!sample_valid && !en_pend)begin
-     if(stop||(int'(row_index)+4>=ROWS)||(peak==6'd48&&row_index>=8'd218))begin
+     if(stop||(int'(row_index)+4>=ROWS)||(peak==6'd48&&row_index>=COMB_HI))begin
       good<=all_good&&!stop;repeat_peak<=peak;
       previous_peak<=comb_bad_p ? 5'd31 : ((tot_cnt_p >= 12'd30) ? 5'd30 : tot_cnt_p[4:0]);
       next_peak    <=comb_bad_n ? 5'd31 : ((tot_cnt_n >= 12'd30) ? 5'd30 : tot_cnt_n[4:0]);

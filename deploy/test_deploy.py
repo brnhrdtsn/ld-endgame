@@ -73,9 +73,14 @@ class DeployTests(unittest.TestCase):
             self.assertEqual(set(artifacts), {"sd_bundle", "core_rbf", "qspi_jic", "sha256sums"})
             self.assertEqual(pr.audit_tar_hygiene(artifacts["sd_bundle"]), [])
 
+            prefix = "ld-endgame-v1.0.0-test-de25-sd-bundle"
             with tarfile.open(artifacts["sd_bundle"], "r:gz") as tf:
                 names = set(tf.getnames())
-            prefix = "ld-endgame-v1.0.0-test-de25-sd-bundle"
+                rt_f = tf.extractfile(f"{prefix}/runtime/runtime.tar.gz")
+                self.assertIsNotNone(rt_f)
+                with tarfile.open(fileobj=rt_f, mode="r:gz") as rtf:
+                    rt_names = set(rtf.getnames())
+            self.assertIn("endgame-analog-live/coeff_pal.bin", rt_names)
             for expected in (
                 f"{prefix}/install.sh",
                 f"{prefix}/SHA256SUMS",
@@ -111,77 +116,89 @@ class DeployTests(unittest.TestCase):
             self.assertIn("dashboard.key", joined)
             self.assertIn("192.168.1.150", joined)
 
-    def test_multi_persona_registry_and_packaging_p5(self):
-        from hps import persona
+    def test_multi_core_registry_and_packaging_p5(self):
+        from hps import fpga_core
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fw = root / "fw"
-            pdir = fw / "personas"
-            pdir.mkdir(parents=True)
-            ntsc = pdir / "ntsc.core.rbf"
-            pal = pdir / "pal.core.rbf"
+            cdir = fw / "cores"
+            cdir.mkdir(parents=True)
+            ntsc = cdir / "ntsc.core.rbf"
+            pal = cdir / "pal.core.rbf"
             ntsc.write_bytes(b"NTSC-RBF-BYTES")
             pal.write_bytes(b"PAL-RBF-BYTES")
             (fw / "SHA256SUMS").write_text(
-                f"{persona.sha256_file(ntsc)}  personas/ntsc.core.rbf\n"
-                f"{persona.sha256_file(pal)}  personas/pal.core.rbf\n",
+                f"{fpga_core.sha256_file(ntsc)}  cores/ntsc.core.rbf\n"
+                f"{fpga_core.sha256_file(pal)}  cores/pal.core.rbf\n",
                 encoding="utf-8",
             )
-            pfile = root / "state" / "persona"
-            afile = root / "run" / "endgame-persona"
+            cfile = root / "state" / "fpga-core"
+            afile = root / "run" / "endgame-fpga-core"
             afile.parent.mkdir(parents=True)
             afile.write_text("ntsc\n", encoding="utf-8")
 
-            st = persona.persona_status(fw, pfile, afile)
+            st = fpga_core.core_status(fw, cfile, afile)
             self.assertEqual(st["installed"], ["ntsc", "pal"])
             self.assertEqual(st["active"], "ntsc")
+            self.assertFalse(st["is_pal"])
             self.assertEqual(st["selected"], "ntsc")
             self.assertFalse(st["pending_reboot"])
 
             # Valid SHA-verified selection succeeds and sets pending_reboot=True
-            persona.write_selected_persona("pal", firmware_dir=fw, persona_file=pfile)
-            st2 = persona.persona_status(fw, pfile, afile)
+            fpga_core.write_selected_core("pal", firmware_dir=fw, core_file=cfile)
+            st2 = fpga_core.core_status(fw, cfile, afile)
             self.assertEqual(st2["selected"], "pal")
+            self.assertFalse(st2["is_pal"])
             self.assertTrue(st2["pending_reboot"])
+            afile.write_text("pal\n", encoding="utf-8")
+            self.assertTrue(fpga_core.core_status(fw, cfile, afile)["is_pal"])
+            afile.write_text("pal_direct576\n", encoding="utf-8")
+            self.assertTrue(fpga_core.core_status(fw, cfile, afile)["is_pal"])
+            afile.write_text("ntsc\n", encoding="utf-8")
 
-            # Corrupted persona fails closed on SHA-256 check
+            # Corrupted FPGA core fails closed on SHA-256 check
             pal.write_bytes(b"TAMPERED-BYTES")
             with self.assertRaises(ValueError):
-                persona.write_selected_persona("pal", firmware_dir=fw, persona_file=pfile)
+                fpga_core.write_selected_core("pal", firmware_dir=fw, core_file=cfile)
 
-            # Uninstalled or invalid persona name rejected
+            # Uninstalled or invalid FPGA core name rejected
             with self.assertRaises(ValueError):
-                persona.write_selected_persona("secam", firmware_dir=fw, persona_file=pfile)
+                fpga_core.write_selected_core("secam", firmware_dir=fw, core_file=cfile)
             with self.assertRaises(ValueError):
-                persona.write_selected_persona("../evil", firmware_dir=fw, persona_file=pfile)
+                fpga_core.write_selected_core("../evil", firmware_dir=fw, core_file=cfile)
 
             # Missing active_file defaults active to 'ntsc', not selected ('pal')
             afile.unlink()
-            st_no_active = persona.persona_status(fw, pfile, afile)
+            st_no_active = fpga_core.core_status(fw, cfile, afile)
             self.assertEqual(st_no_active["active"], "ntsc")
             self.assertEqual(st_no_active["selected"], "pal")
             self.assertTrue(st_no_active["pending_reboot"])
 
-            # Multi-persona package_release bundles firmware/personas/*.core.rbf cleanly
+            # Multi-core package_release bundles firmware/cores/*.core.rbf cleanly
             arm64 = root / "arm64"
             arm64.mkdir()
             for name in pr.REQUIRED_ARM64_ARTIFACTS:
                 (arm64 / name).write_bytes(b"ELF-" + name.encode("ascii"))
+            d480 = cdir / "direct480.core.rbf"
+            d480.write_bytes(b"DIRECT480-RBF-BYTES")
             pal.write_bytes(b"PAL-RBF-BYTES")
             artifacts = pr.package_release(
                 version="v1.2.0-test",
                 repo_root=REPO,
                 arm64_dir=arm64,
                 core_rbf=ntsc,
-                extra_personas={"pal": pal},
+                extra_cores={"direct480": d480, "pal": pal},
                 out_dir=root / "out",
             )
             self.assertEqual(pr.audit_tar_hygiene(artifacts["sd_bundle"]), [])
+            self.assertTrue(artifacts["core_direct480_rbf"].is_file())
+            self.assertIn("ld-endgame-v1.2.0-test-direct480.core.rbf", artifacts["sha256sums"].read_text(encoding="utf-8"))
             with tarfile.open(artifacts["sd_bundle"], "r:gz") as tf:
                 names = set(tf.getnames())
             prefix = "ld-endgame-v1.2.0-test-de25-sd-bundle"
-            self.assertIn(f"{prefix}/firmware/personas/ntsc.core.rbf", names)
-            self.assertIn(f"{prefix}/firmware/personas/pal.core.rbf", names)
+            self.assertIn(f"{prefix}/firmware/cores/ntsc.core.rbf", names)
+            self.assertIn(f"{prefix}/firmware/cores/direct480.core.rbf", names)
+            self.assertIn(f"{prefix}/firmware/cores/pal.core.rbf", names)
             self.assertIn(f"{prefix}/firmware/playback.core.rbf", names)
             self.assertIn(f"{prefix}/ethadc/rf_gap_diagnostics.py", names)
             with self.assertRaises(ValueError):
@@ -190,7 +207,7 @@ class DeployTests(unittest.TestCase):
                     repo_root=REPO,
                     arm64_dir=arm64,
                     core_rbf=ntsc,
-                    extra_personas={"ntsc": pal},
+                    extra_cores={"ntsc": pal},
                     out_dir=root / "out2",
                 )
 

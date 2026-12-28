@@ -25,9 +25,11 @@ from hps.disc_health import AutoIre0Controller, DiscHealthLogger, parse_video_he
 from hps.osd_renderer import render_osd_payload
 from hps.rf_eq_solver import RfEqAutoController, parse_video_rf_eq_sysfs, rho_db_to_b5_slope
 from hps.vbi_decoder import parse_vbi_sysfs, parse_wss_sysfs
-from hps.persona import DEFAULT_ACTIVE_FILE, DEFAULT_FIRMWARE_DIR, DEFAULT_PERSONA_FILE, persona_status
+from hps.fpga_core import DEFAULT_ACTIVE_FILE, DEFAULT_CORE_FILE, DEFAULT_FIRMWARE_DIR, core_status, write_selected_core
 from hps.video_loops import (
-    DNR_MODES, EDGE_MASK_MODES, ZOOM_MODES, ZOOM_VSTART_DEFAULT, ZOOM_VSTART_MAX, ZOOM_VSTART_MIN,
+    DIRECT480_ASPECT_MODES, DIRECT480_HMODES, DIRECT480_SCAN_MODES,
+    DNR_MODES, EDGE_MASK_MODES, PAL_ZOOM_VSTART_DEFAULT, PAL_ZOOM_VSTART_MAX,
+    ZOOM_MODES, ZOOM_VSTART_DEFAULT, ZOOM_VSTART_MAX, ZOOM_VSTART_MIN,
     VideoHardwareMixin, detect_local_ipv4, format_web_address, parse_video_snapshot,
 )
 from hps.web_assets import JS, PAGE
@@ -111,6 +113,10 @@ class Settings:
         self.lip_sync_ms = 0
         self.zoom_mode = 0
         self.zoom_vstart = ZOOM_VSTART_DEFAULT
+        self.zoom_vstart_pal = PAL_ZOOM_VSTART_DEFAULT
+        self.direct480_scan = 0
+        self.direct480_hmode = 0
+        self.direct480_aspect = 0
         self.dnr_y = 0
         self.dnr_c = 0
         self.dehalo = 0
@@ -143,6 +149,10 @@ class Settings:
             self.lip_sync_ms = data.get("lip_sync_ms", 0)
             self.zoom_mode = data.get("zoom_mode", 0)
             self.zoom_vstart = data.get("zoom_vstart", ZOOM_VSTART_DEFAULT)
+            self.zoom_vstart_pal = data.get("zoom_vstart_pal", PAL_ZOOM_VSTART_DEFAULT)
+            self.direct480_scan = data.get("direct480_scan", 0)
+            self.direct480_hmode = data.get("direct480_hmode", 0)
+            self.direct480_aspect = data.get("direct480_aspect", 0)
             self.dnr_y = data.get("dnr_y", 0)
             self.dnr_c = data.get("dnr_c", 0)
             self.dehalo = data.get("dehalo", 0)
@@ -179,6 +189,14 @@ class Settings:
                 raise ValueError("Invalid saved zoom mode")
             if type(self.zoom_vstart) is not int or not (ZOOM_VSTART_MIN <= self.zoom_vstart <= ZOOM_VSTART_MAX):
                 raise ValueError("Invalid saved zoom vertical offset")
+            if type(self.zoom_vstart_pal) is not int or not (ZOOM_VSTART_MIN <= self.zoom_vstart_pal <= PAL_ZOOM_VSTART_MAX):
+                raise ValueError("Invalid saved PAL zoom vertical offset")
+            if type(self.direct480_scan) is not int or self.direct480_scan not in DIRECT480_SCAN_MODES:
+                raise ValueError("Invalid saved direct480 scan mode")
+            if type(self.direct480_hmode) is not int or self.direct480_hmode not in DIRECT480_HMODES:
+                raise ValueError("Invalid saved direct480 horizontal mode")
+            if type(self.direct480_aspect) is not int or self.direct480_aspect not in DIRECT480_ASPECT_MODES:
+                raise ValueError("Invalid saved direct480 aspect mode")
             if type(self.dnr_y) is not int or self.dnr_y not in DNR_MODES:
                 raise ValueError("Invalid saved luma DNR mode")
             if type(self.dnr_c) is not int or self.dnr_c not in DNR_MODES:
@@ -211,7 +229,7 @@ class Settings:
             if type(self.edge_mask) is not int or self.edge_mask not in EDGE_MASK_MODES:
                 raise ValueError("Invalid saved overscan edge mask mode")
 
-    def save(self, preference=None, *, resampler=None, analog_resampler=None, ac3_output=None, dts_output=None, analog_cx=None, analog_channel=None, lip_sync_ms=None, zoom_mode=None, zoom_vstart=None, dnr_y=None, dnr_c=None, dehalo=None, cti=None, rf_mtf=None, ire0=None, ire0_auto=None, rf_eq=None, fm_wb=None, rfsic=None, yc_align=None, asym_iq=None, cfl=None, b5_wiener=None, osd=None, cc_mode=None, auto_squeeze=None, edge_mask=None):
+    def save(self, preference=None, *, resampler=None, analog_resampler=None, ac3_output=None, dts_output=None, analog_cx=None, analog_channel=None, lip_sync_ms=None, zoom_mode=None, zoom_vstart=None, zoom_vstart_pal=None, direct480_scan=None, direct480_hmode=None, direct480_aspect=None, dnr_y=None, dnr_c=None, dehalo=None, cti=None, rf_mtf=None, ire0=None, ire0_auto=None, rf_eq=None, fm_wb=None, rfsic=None, yc_align=None, asym_iq=None, cfl=None, b5_wiener=None, osd=None, cc_mode=None, auto_squeeze=None, edge_mask=None):
         if analog_resampler is not None and analog_resampler not in RESAMPLERS:
             raise ValueError("Unknown analog resampler")
         if resampler is not None and resampler not in RESAMPLERS:
@@ -230,6 +248,14 @@ class Settings:
             raise ValueError("Unknown zoom mode")
         if zoom_vstart is not None and (type(zoom_vstart) is not int or not (ZOOM_VSTART_MIN <= zoom_vstart <= ZOOM_VSTART_MAX)):
             raise ValueError("Unknown zoom vertical offset")
+        if zoom_vstart_pal is not None and (type(zoom_vstart_pal) is not int or not (ZOOM_VSTART_MIN <= zoom_vstart_pal <= PAL_ZOOM_VSTART_MAX)):
+            raise ValueError("Unknown PAL zoom vertical offset")
+        if direct480_scan is not None and (type(direct480_scan) is not int or direct480_scan not in DIRECT480_SCAN_MODES):
+            raise ValueError("Unknown direct480 scan mode")
+        if direct480_hmode is not None and (type(direct480_hmode) is not int or direct480_hmode not in DIRECT480_HMODES):
+            raise ValueError("Unknown direct480 horizontal mode")
+        if direct480_aspect is not None and (type(direct480_aspect) is not int or direct480_aspect not in DIRECT480_ASPECT_MODES):
+            raise ValueError("Unknown direct480 aspect mode")
         if preference is not None and preference not in PREFERENCES:
             raise ValueError("Unknown preference")
         if dnr_y is not None and (type(dnr_y) is not int or dnr_y not in DNR_MODES):
@@ -273,6 +299,10 @@ class Settings:
             lip_sync_ms = self.lip_sync_ms if lip_sync_ms is None else lip_sync_ms
             zoom_mode = self.zoom_mode if zoom_mode is None else zoom_mode
             zoom_vstart = self.zoom_vstart if zoom_vstart is None else zoom_vstart
+            zoom_vstart_pal = self.zoom_vstart_pal if zoom_vstart_pal is None else zoom_vstart_pal
+            direct480_scan = self.direct480_scan if direct480_scan is None else direct480_scan
+            direct480_hmode = self.direct480_hmode if direct480_hmode is None else direct480_hmode
+            direct480_aspect = self.direct480_aspect if direct480_aspect is None else direct480_aspect
             dnr_y = self.dnr_y if dnr_y is None else dnr_y
             dnr_c = self.dnr_c if dnr_c is None else dnr_c
             dehalo = self.dehalo if dehalo is None else dehalo
@@ -299,7 +329,9 @@ class Settings:
                                    analog_resampler=analog_resampler, ac3_output=ac3_output,
                                    dts_output=dts_output, analog_cx=analog_cx,
                                    analog_channel=analog_channel, lip_sync_ms=lip_sync_ms,
-                                   zoom_mode=zoom_mode, zoom_vstart=zoom_vstart,
+                                   zoom_mode=zoom_mode, zoom_vstart=zoom_vstart, zoom_vstart_pal=zoom_vstart_pal,
+                                   direct480_scan=direct480_scan, direct480_hmode=direct480_hmode,
+                                   direct480_aspect=direct480_aspect,
                                    dnr_y=dnr_y, dnr_c=dnr_c, dehalo=dehalo, cti=cti,
                                    rf_mtf=rf_mtf, ire0=ire0, ire0_auto=ire0_auto, rf_eq=rf_eq, fm_wb=fm_wb,
                                    rfsic=rfsic, yc_align=yc_align, asym_iq=asym_iq,
@@ -322,6 +354,10 @@ class Settings:
             self.lip_sync_ms = lip_sync_ms
             self.zoom_mode = zoom_mode
             self.zoom_vstart = zoom_vstart
+            self.zoom_vstart_pal = zoom_vstart_pal
+            self.direct480_scan = direct480_scan
+            self.direct480_hmode = direct480_hmode
+            self.direct480_aspect = direct480_aspect
             self.dnr_y = dnr_y
             self.dnr_c = dnr_c
             self.dehalo = dehalo
@@ -356,7 +392,9 @@ class Settings:
                     return dict(preference=self.preference, resampler=self.resampler, analog_resampler=self.analog_resampler,
                                 ac3_output=self.ac3_output, dts_output=self.dts_output, analog_cx=self.analog_cx,
                                 analog_channel=self.analog_channel, lip_sync_ms=self.lip_sync_ms,
-                                zoom_mode=self.zoom_mode, zoom_vstart=self.zoom_vstart,
+                                zoom_mode=self.zoom_mode, zoom_vstart=self.zoom_vstart, zoom_vstart_pal=self.zoom_vstart_pal,
+                                direct480_scan=self.direct480_scan, direct480_hmode=self.direct480_hmode,
+                                direct480_aspect=self.direct480_aspect,
                                 cc_mode=self.cc_mode, auto_squeeze=self.auto_squeeze, edge_mask=self.edge_mask,
                                 ire0_auto=self.ire0_auto,
                                 active_analog_resampler=state.get("analog_resampler") if active and (source == "analog" or (source == "ac3" and self.ac3_output == "stereo")) else None,
@@ -371,7 +409,7 @@ class Settings:
                                 sources={s:dict(available=None, reason=("Selected decoder; track availability not independently qualified" if active and s==source else "Not monitored")) for s in SOURCES})
                 except (OSError, ValueError, KeyError, TypeError):
                     pass
-            return dict(preference=self.preference, resampler=self.resampler, analog_resampler=self.analog_resampler, ac3_output=self.ac3_output, dts_output=self.dts_output, analog_cx=self.analog_cx, analog_channel=self.analog_channel, lip_sync_ms=self.lip_sync_ms, zoom_mode=self.zoom_mode, zoom_vstart=self.zoom_vstart, cc_mode=self.cc_mode, auto_squeeze=self.auto_squeeze, edge_mask=self.edge_mask, ire0_auto=self.ire0_auto, active_resampler=None, active_analog_resampler=None, selected=None, switching_available=False,
+            return dict(preference=self.preference, resampler=self.resampler, analog_resampler=self.analog_resampler, ac3_output=self.ac3_output, dts_output=self.dts_output, analog_cx=self.analog_cx, analog_channel=self.analog_channel, lip_sync_ms=self.lip_sync_ms, zoom_mode=self.zoom_mode, zoom_vstart=self.zoom_vstart, zoom_vstart_pal=self.zoom_vstart_pal, direct480_scan=self.direct480_scan, direct480_hmode=self.direct480_hmode, direct480_aspect=self.direct480_aspect, cc_mode=self.cc_mode, auto_squeeze=self.auto_squeeze, edge_mask=self.edge_mask, ire0_auto=self.ire0_auto, active_resampler=None, active_analog_resampler=None, selected=None, switching_available=False,
                         state="Hardware control not connected",
                         message="Preference saved for future audio switching. Current playback is unchanged.",
                         sources={s: dict(available=None, reason="Not monitored") for s in SOURCES})
@@ -441,9 +479,10 @@ class Server(VideoHardwareMixin, ThreadingHTTPServer):
                  video_health_path=None,
                  video_zoom_path=None,
                  video_snapshot_path=None,
-                 persona_firmware_dir=DEFAULT_FIRMWARE_DIR,
-                 persona_file=DEFAULT_PERSONA_FILE,
-                 persona_active_file=DEFAULT_ACTIVE_FILE,
+                 core_firmware_dir=DEFAULT_FIRMWARE_DIR,
+                 core_file=DEFAULT_CORE_FILE,
+                 core_active_file=DEFAULT_ACTIVE_FILE,
+                 reboot_fn=None,
                  audio_ctrl_path=None,
                  audio_telemetry_path=None,
                  web_address_fn=None):
@@ -491,9 +530,11 @@ class Server(VideoHardwareMixin, ThreadingHTTPServer):
         self._video_health_last = None
         self.video_zoom_path = base_sysfs / 'video_zoom' if video_zoom_path is None else video_zoom_path
         self.video_snapshot_path = base_sysfs / 'video_snapshot' if video_snapshot_path is None else video_snapshot_path
-        self.persona_firmware_dir = persona_firmware_dir
-        self.persona_file = persona_file
-        self.persona_active_file = persona_active_file
+        self.core_firmware_dir = core_firmware_dir
+        self.core_file = core_file
+        self.core_active_file = core_active_file
+        self.reboot_fn = reboot_fn
+        self.core_lock = threading.Lock()
         self.video_zoom_lock = threading.Lock()
         self.cc_decoder = Cea608Decoder(channel=self.settings.cc_mode)
         self._cc_last_payload = None
@@ -539,8 +580,17 @@ class Server(VideoHardwareMixin, ThreadingHTTPServer):
             self._rf_eq_thread.join(timeout=1.0)
         super().server_close()
 
-    def persona_info(self):
-        return persona_status(self.persona_firmware_dir, self.persona_file, self.persona_active_file)
+    def fpga_core_info(self):
+        return core_status(self.core_firmware_dir, self.core_file, self.core_active_file)
+
+    def schedule_reboot(self):
+        if self.reboot_fn is not None:
+            self.reboot_fn()
+            return
+        def _do_reboot():
+            time.sleep(0.6)
+            subprocess.run(["systemctl", "reboot"], check=False)
+        threading.Thread(target=_do_reboot, name="endgame-reboot", daemon=True).start()
 
     def handle_error(self, request, client_address):
         import sys
@@ -613,7 +663,7 @@ class Handler(BaseHTTPRequestHandler):
                 token=self.server.token,
                 cpu_percent=self.server.cpu_meters.sample(),
                 ethadc_cubic=bool(self.server.ethadc and ethadc_enabled(self.server.ethadc.path)),
-                persona=self.server.persona_info(),
+                fpga_core=self.server.fpga_core_info(),
                 **self.server.video_status_snapshot(),
             ))
         if self.path == '/api/disc-health/report.json':
@@ -674,7 +724,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.valid_host():
             return self.reply(403, {"error": "Use the device address"})
-        if self.path not in ("/api/preference", "/api/resampler", "/api/ac3-output", "/api/dts-output", "/api/analog-cx", "/api/analog-channel", "/api/lip-sync", '/api/rf/capture', '/api/rf/discard', '/api/video-rate', '/api/video-zoom', '/api/video-edge-mask', '/api/video-auto-squeeze', '/api/video-ire0-auto', '/api/disc-health/reset', '/api/rf-correction', '/api/video-dnr', '/api/video-cti', '/api/video-rf-eq', '/api/video-fm-wb', '/api/video-phase2', '/api/video-preset', '/api/video-deint/reset', '/api/video-osd', '/api/video-cc', '/api/ethadc'):
+        if self.path not in ("/api/preference", "/api/resampler", "/api/ac3-output", "/api/dts-output", "/api/analog-cx", "/api/analog-channel", "/api/lip-sync", '/api/rf/capture', '/api/rf/discard', '/api/video-rate', '/api/video-zoom', '/api/direct480', '/api/fpga-core', '/api/reboot', '/api/video-edge-mask', '/api/video-auto-squeeze', '/api/video-ire0-auto', '/api/disc-health/reset', '/api/rf-correction', '/api/video-dnr', '/api/video-cti', '/api/video-rf-eq', '/api/video-fm-wb', '/api/video-phase2', '/api/video-preset', '/api/video-deint/reset', '/api/video-osd', '/api/video-cc', '/api/ethadc'):
             return self.reply(404, {"error": "Not found"})
         if not secrets.compare_digest(self.headers.get("X-Endgame-Token", ""), self.server.token):
             return self.reply(403, {"error": "Reload this device page"})
@@ -767,7 +817,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.server._wss_squeeze_hits = 0
                     self.server._wss_clear_hits = 0
                     if not want and self.server._wss_auto_engaged:
-                        restore_mode = self.server.settings.zoom_mode if self.server._wss_saved_zoom_mode is None else self.server._wss_saved_zoom_mode
+                        restore_mode = self.server.default_aspect_mode() if self.server._wss_saved_zoom_mode is None else self.server._wss_saved_zoom_mode
                         cur = self.server.zoom_state(self.server.video_zoom_path)
                         if cur is not None:
                             try:
@@ -954,12 +1004,13 @@ class Handler(BaseHTTPRequestHandler):
                                     slope = rho_db_to_b5_slope(tel.rho_db)
                             except (OSError, ValueError):
                                 pass
+                    hw_rfsic = 0 if self.server.is_pal_active() else rfsic
                     try:
-                        path.write_text(f"{rfsic} {yc_align} {asym_iq} {cfl} {b5_wiener} {slope}\n")
+                        path.write_text(f"{hw_rfsic} {yc_align} {asym_iq} {cfl} {b5_wiener} {slope}\n")
                     except OSError:
                         return self.reply(503, {'error': 'Phase 2 PQ write failed'})
                     state = self.server.phase2_state(path)
-                    if (state is None or state['rfsic'] != rfsic or state['yc_align'] != yc_align or
+                    if (state is None or state['rfsic'] != hw_rfsic or state['yc_align'] != yc_align or
                             state['asym_iq'] != asym_iq or state['cfl'] != cfl or
                             state['b5_wiener'] != b5_wiener or state['b5_slope'] != slope):
                         return self.reply(503, {'error': 'Phase 2 PQ readback failed'})
@@ -1041,14 +1092,15 @@ class Handler(BaseHTTPRequestHandler):
                                     slope = rho_db_to_b5_slope(tel.rho_db)
                             except (OSError, ValueError):
                                 pass
+                        hw_rfsic = 0 if self.server.is_pal_active() else p['rfsic']
                         try:
                             self.server.video_phase2_path.write_text(
-                                f"{p['rfsic']} {p['yc_align']} {p['asym_iq']} {p['cfl']} {p['b5_wiener']} {slope}\n"
+                                f"{hw_rfsic} {p['yc_align']} {p['asym_iq']} {p['cfl']} {p['b5_wiener']} {slope}\n"
                             )
                         except OSError:
                             return self.reply(503, {'error': 'Preset Advanced PQ write failed'})
                         p2_st = self.server.phase2_state(self.server.video_phase2_path)
-                        if (p2_st is None or p2_st['rfsic'] != p['rfsic'] or
+                        if (p2_st is None or p2_st['rfsic'] != hw_rfsic or
                                 p2_st['yc_align'] != p['yc_align'] or p2_st['asym_iq'] != p['asym_iq'] or
                                 p2_st['cfl'] != p['cfl'] or p2_st['b5_wiener'] != p['b5_wiener']):
                             return self.reply(503, {'error': 'Preset Advanced PQ readback failed'})
@@ -1131,10 +1183,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, self.server.settings.status())
             if self.path == '/api/video-zoom':
                 allowed = {'mode', 'vstart'}
+                is_pal = self.server.is_pal_active()
+                vmin, vmax, _, _ = self.server.zoom_vstart_bounds()
                 if (not isinstance(data, dict) or not data or not set(data).issubset(allowed) or
                         ('mode' in data and (type(data['mode']) is not int or data['mode'] not in ZOOM_MODES)) or
-                        ('vstart' in data and (type(data['vstart']) is not int or not (ZOOM_VSTART_MIN <= data['vstart'] <= ZOOM_VSTART_MAX)))):
-                    return self.reply(400, {'error': 'Expected mode (0..2) and/or vstart (0..120)'})
+                        ('vstart' in data and (type(data['vstart']) is not int or not (vmin <= data['vstart'] <= vmax)))):
+                    return self.reply(400, {'error': f'Expected mode (0..2) and/or vstart ({vmin}..{vmax})'})
                 path = self.server.video_zoom_path
                 with self.server.video_zoom_lock:
                     cur = self.server.zoom_state(path)
@@ -1150,10 +1204,11 @@ class Handler(BaseHTTPRequestHandler):
                     if state is None or state['mode_requested'] != mode or state['vstart_requested'] != vstart:
                         return self.reply(503, {'error': 'Display zoom readback failed'})
                     try:
+                        vkw = {'zoom_vstart_pal': vstart} if is_pal else {'zoom_vstart': vstart}
                         if 'mode' in data:
-                            self.server.settings.save(zoom_mode=mode, zoom_vstart=vstart)
+                            self.server.settings.save(zoom_mode=mode, **vkw)
                         else:
-                            self.server.settings.save(zoom_vstart=vstart)
+                            self.server.settings.save(**vkw)
                     except OSError:
                         return self.reply(503, {'error': 'Could not persist display zoom setting'})
                     if 'mode' in data:
@@ -1162,7 +1217,78 @@ class Handler(BaseHTTPRequestHandler):
                         self.server._wss_squeeze_hits = 0
                         wss_sq = bool(self.server._wss_last and self.server._wss_last.get('valid') and self.server._wss_last.get('is_squeeze'))
                         self.server._wss_manual_override = bool(wss_sq and mode != 2)
-                return self.reply(200, state)
+                return self.reply(200, self.server._annotate_zoom_for_core(state))
+            if self.path == '/api/direct480':
+                allowed = {'scan', 'hmode', 'aspect'}
+                if (not isinstance(data, dict) or not data or not set(data).issubset(allowed) or
+                        ('scan' in data and (type(data['scan']) is not int or data['scan'] not in DIRECT480_SCAN_MODES)) or
+                        ('hmode' in data and (type(data['hmode']) is not int or data['hmode'] not in DIRECT480_HMODES)) or
+                        ('aspect' in data and (type(data['aspect']) is not int or data['aspect'] not in DIRECT480_ASPECT_MODES))):
+                    return self.reply(400, {'error': 'Expected scan (0..1), hmode (0..1), and/or aspect (0 or 2)'})
+                if not self.server.is_direct480_active():
+                    return self.reply(409, {'error': 'Direct 480p/480i FPGA core is not active'})
+                path = self.server.video_zoom_path
+                with self.server.video_zoom_lock:
+                    cur = self.server.zoom_state(path)
+                    if cur is None:
+                        return self.reply(409, {'error': 'Direct 480 display control is unavailable'})
+                    scan = data.get('scan', self.server.settings.direct480_scan)
+                    hmode = data.get('hmode', self.server.settings.direct480_hmode)
+                    aspect = data.get('aspect', self.server.settings.direct480_aspect)
+                    hw_mode = 2 if (self.server._wss_auto_engaged and 'aspect' not in data) else aspect
+                    hw_vstart = (hmode << 1) | scan
+                    try:
+                        path.write_text(f"{hw_mode} {hw_vstart}\n")
+                    except OSError:
+                        return self.reply(503, {'error': 'Direct 480 display write failed'})
+                    state = self.server.zoom_state(path)
+                    if state is None or state['mode_requested'] != hw_mode or state['vstart_requested'] != hw_vstart:
+                        return self.reply(503, {'error': 'Direct 480 display readback failed'})
+                    try:
+                        self.server.settings.save(
+                            direct480_scan=scan,
+                            direct480_hmode=hmode,
+                            direct480_aspect=aspect,
+                        )
+                    except OSError:
+                        return self.reply(503, {'error': 'Could not persist Direct 480 settings'})
+                    if 'aspect' in data:
+                        self.server._wss_auto_engaged = False
+                        self.server._wss_saved_zoom_mode = None
+                        self.server._wss_squeeze_hits = 0
+                        wss_sq = bool(self.server._wss_last and self.server._wss_last.get('valid') and self.server._wss_last.get('is_squeeze'))
+                        self.server._wss_manual_override = bool(wss_sq and aspect != 2)
+                return self.reply(200, dict(state, scan=scan, hmode=hmode, aspect=aspect))
+            if self.path == '/api/fpga-core':
+                if not isinstance(data, dict) or set(data) != {'core'} or not isinstance(data['core'], str):
+                    return self.reply(400, {'error': 'Expected FPGA core name'})
+                with self.server.core_lock:
+                    try:
+                        write_selected_core(
+                            data['core'].strip(),
+                            firmware_dir=self.server.core_firmware_dir,
+                            core_file=self.server.core_file,
+                            verify_sha=True,
+                        )
+                    except FileNotFoundError as exc:
+                        return self.reply(409, {'error': str(exc)})
+                    except ValueError as exc:
+                        return self.reply(400, {'error': str(exc)})
+                    except OSError:
+                        return self.reply(503, {'error': 'Could not persist selected FPGA core'})
+                    cinfo = self.server.fpga_core_info()
+                return self.reply(200, cinfo)
+            if self.path == '/api/reboot':
+                if not isinstance(data, dict) or data:
+                    return self.reply(400, {'error': 'Expected empty JSON object'})
+                if self.server.capture is not None:
+                    cap_phase = self.server.capture.status().get('phase')
+                    if cap_phase not in (None, 'idle', 'ready', 'unavailable'):
+                        return self.reply(409, {'error': 'Wait for active RF capture to finish before rebooting'})
+                cinfo = self.server.fpga_core_info()
+                self.reply(200, {'ok': True, 'rebooting': True, 'selected': cinfo['selected'], 'selected_label': cinfo['selected_label']})
+                self.server.schedule_reboot()
+                return
             if self.path == '/api/analog-channel':
                 if not isinstance(data, dict) or set(data) != {'analog_channel'} or data['analog_channel'] not in ANALOG_CHANNELS:
                     return self.reply(400, {'error': 'Expected stereo, left, or right'})

@@ -1,7 +1,9 @@
 // Isolated 320-sample core / 96-sample guards, three in-place 512x28 banks.
 // One 256x25 synchronous history retains 192 overlapping input samples.
 // Outputs are provisional until whole-block reverse completion. Cold reset only.
-module ntsc_fm_iir_local(
+module ntsc_fm_iir_local #(
+ parameter bit PAL_MODE = 1'b0
+)(
  input wire clk,reset,
  input wire epoch_valid,output wire epoch_ready,
  input wire capture_valid,input wire signed [23:0] capture_data,input wire capture_good,
@@ -60,12 +62,12 @@ module ntsc_fm_iir_local(
  end
  assign epoch_ready=!reset&&!armed&&!fault;
  assign history_level=used;assign out_data=q[os];assign out_good=good[os];
- ntsc_fm_iir_block_pass forward_pass(
+ ntsc_fm_iir_block_pass #(.PAL_MODE(PAL_MODE)) forward_pass(
   .clk(clk),.reset(reset),.start_valid(fstart),.start_ready(fsready),.start_good(1'b1),.start_wideband(wideband),
   .in_valid(fv),.in_ready(fready),.in_sample({{4{raw_q[23]}},raw_q[23:0]}),.in_good(raw_q[24]),.in_last(fi==N),
   .out_valid(fov),.out_ready(1'b1),.out_sample(fdata),.out_offset(foffset),
   .done_valid(fdv),.done_ready(1'b1),.done_good(fdg),.fault(ffault));
- ntsc_fm_iir_block_pass #(.REVERSE(1)) reverse_pass(
+ ntsc_fm_iir_block_pass #(.REVERSE(1),.PAL_MODE(PAL_MODE)) reverse_pass(
   .clk(clk),.reset(reset),.start_valid(rstart),.start_ready(rsready),.start_good(good[rs]),.start_wideband(bank_wb[rs]),
   .in_valid(rv),.in_ready(rready),.in_sample(q[rs]),.in_good(1'b1),.in_last(rl),
   .out_valid(rov),.out_ready(1'b1),.out_sample(rdata),.out_offset(roffset),

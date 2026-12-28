@@ -3,7 +3,8 @@
 // Invalid samples become zero; any invalid input, last error or saturation
 // invalidates the ENTIRE block. No claim of finite-support IIR validity.
 module ntsc_fm_iir_block_pass #(
- parameter bit REVERSE=0
+ parameter bit REVERSE=0,
+ parameter bit PAL_MODE=1'b0
 )(
  input wire clk,reset,
  input wire start_valid,
@@ -38,20 +39,38 @@ module ntsc_fm_iir_block_pass #(
  // The forward pass accepts only sign-extended signed24 input.
  wire range_bad=!REVERSE&&(in_sample>28'sd8388607||in_sample< -28'sd8388608);
  ntsc_fm_iir_section #(
-  .B0(19'sd26495),.A1(19'sd37127),.A2(-19'sd62218),.MIDDLE_RESIDUAL(1),
-  .B0_WB(19'sd12871),.A1_WB(-19'sd100524),.A2_WB(19'sd20936),.MIDDLE_RESIDUAL_WB(0)
+  .B0(PAL_MODE ? 19'sd17097 : 19'sd26495),
+  .A1(PAL_MODE ? -19'sd75460 : 19'sd37127),
+  .A2(PAL_MODE ? 19'sd12777 : -19'sd62218),
+  .MIDDLE_RESIDUAL(1),
+  .B0_WB(PAL_MODE ? 19'sd19993 : 19'sd12871),
+  .A1_WB(PAL_MODE ? -19'sd60015 : -19'sd100524),
+  .A2_WB(PAL_MODE ? 19'sd8915 : 19'sd20936),
+  .MIDDLE_RESIDUAL_WB(0)
  ) s0(.clk,.reset(clear),.en(advance),.in_valid(take),.in_bad(sample_bad||range_bad),
       .wideband(wb_r),.in_sample(in_good?in_sample:28'sd0),
       .out_valid(valid_pipe[0]),.out_bad(bad_pipe[0]),.out_sample(samples[0]));
  ntsc_fm_iir_section #(
-  .B0(19'sd12828),.A1(-19'sd158242),.A2(19'sd78483),.MIDDLE_RESIDUAL(1),
-  .B0_WB(19'sd14503),.A1_WB(-19'sd113276),.A2_WB(19'sd40217),.MIDDLE_RESIDUAL_WB(1)
+  .B0(PAL_MODE ? 19'sd19449 : 19'sd12828),
+  .A1(PAL_MODE ? -19'sd85839 : -19'sd158242),
+  .A2(PAL_MODE ? 19'sd32563 : 19'sd78483),
+  .MIDDLE_RESIDUAL(PAL_MODE ? 0 : 1),
+  .B0_WB(PAL_MODE ? 19'sd22845 : 19'sd14503),
+  .A1_WB(PAL_MODE ? -19'sd68578 : -19'sd113276),
+  .A2_WB(PAL_MODE ? 19'sd28887 : 19'sd40217),
+  .MIDDLE_RESIDUAL_WB(1)
  ) s1(.clk,.reset(clear),.en(advance),.in_valid(valid_pipe[0]),.in_bad(bad_pipe[0]),
       .wideband(wb_r),.in_sample(samples[0]),
       .out_valid(valid_pipe[1]),.out_bad(bad_pipe[1]),.out_sample(samples[1]));
  ntsc_fm_iir_section #(
-  .B0(19'sd64276),.A1(19'sd71047),.A2(19'sd54985),.MIDDLE_RESIDUAL(0),
-  .B0_WB(19'sd18588),.A1_WB(-19'sd145174),.A2_WB(19'sd88454),.MIDDLE_RESIDUAL_WB(0)
+  .B0(PAL_MODE ? 19'sd25532 : 19'sd64276),
+  .A1(PAL_MODE ? -19'sd112684 : 19'sd71047),
+  .A2(PAL_MODE ? 19'sd83740 : 19'sd54985),
+  .MIDDLE_RESIDUAL(0),
+  .B0_WB(PAL_MODE ? 19'sd30344 : 19'sd18588),
+  .A1_WB(PAL_MODE ? -19'sd91089 : -19'sd145174),
+  .A2_WB(PAL_MODE ? 19'sd81393 : 19'sd88454),
+  .MIDDLE_RESIDUAL_WB(0)
  ) s2(.clk,.reset(clear),.en(advance),.in_valid(valid_pipe[1]),.in_bad(bad_pipe[1]),
       .wideband(wb_r),.in_sample(samples[1]),
       .out_valid(valid_pipe[2]),.out_bad(bad_pipe[2]),.out_sample(samples[2]));

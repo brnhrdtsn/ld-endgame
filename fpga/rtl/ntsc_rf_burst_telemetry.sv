@@ -8,7 +8,8 @@
 // Publishes an atomic 256-burst (~1 field) snapshot for HPS WLS equalizer calibration.
 module ntsc_rf_burst_telemetry #(
  parameter DFT_ROM_FILE = "burst_dft67.hex",
- parameter integer BURST_BATCH = 256
+ parameter integer BURST_BATCH = 256,
+ parameter bit PAL_MODE = 1'b0
 )(
  input  logic        clk, reset,
  input  logic        in_valid, in_good,
@@ -47,9 +48,12 @@ module ntsc_rf_burst_telemetry #(
 
  wire signed [19:0] lag_rs = lag_r[24:5];
  wire signed [19:0] lag_xs = lag_x[24:5];
- // Coarse HSYNC check: 8*X < 23*R (equivalent to 16*X < 46*R, saves 1 adder!)
+ // Coarse HSYNC check:
+ //   NTSC (< 7.85 MHz): 8*X < 23*R
+ //   PAL  (< 6.885 MHz, separating 6.76 MHz sync tip from 7.10 MHz blanking/burst): 8*X < 15*R
  wire signed [24:0] x8     = {{2{lag_xs[19]}}, lag_xs, 3'd0};
- wire signed [24:0] r23    = (25'(lag_rs) <<< 4) + (25'(lag_rs) <<< 3) - 25'(lag_rs);
+ wire signed [24:0] r23    = PAL_MODE ? ((25'(lag_rs) <<< 4) - 25'(lag_rs))
+                                      : ((25'(lag_rs) <<< 4) + (25'(lag_rs) <<< 3) - 25'(lag_rs));
  wire signed [20:0] rpx    = 21'(lag_rs) + 21'(lag_xs);
  wire               is_sync_c = lag_g && (lag_rs > 20'sd0) && (lag_xs > 20'sd0) && (x8 < r23) && (rpx > 21'sd2);
 

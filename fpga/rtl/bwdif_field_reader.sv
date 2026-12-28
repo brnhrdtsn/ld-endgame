@@ -1,12 +1,14 @@
 // Walk sealed raw fields in vertical stripes. Loading each row once lets
 // the stencil reuse its vertical neighbours in on-chip storage. Address and
 // response ownership stay live across cancellation until RLAST.
-module bwdif_field_reader #(parameter integer WIDTH=800, ROWS=240, PLANES=6, PX_BITS=8)(
+module bwdif_field_reader #(parameter integer WIDTH=800, ROWS=240, PLANES=6, PX_BITS=8,
+ localparam integer ROW_W = (ROWS > 256) ? 9 : 8
+)(
  input wire clk,reset,memory_ready,cancel,
  input wire job_valid,output wire job_ready,input wire [PLANES*4-1:0] banks,input wire single,
  output logic done,good,fault,input wire done_ready,
  output wire row_valid,input wire row_ready,output wire tile_valid,input wire tile_ready,
- output wire [2:0] tile_plane,output wire [7:0] tile_row,
+ output wire [2:0] tile_plane,output wire [ROW_W-1:0] tile_row,
  output wire [6:0] tile_xbeat,output wire [3:0] tile_offset,
  output wire [8*(2+3*PX_BITS)-1:0] tile_pixels,
  output wire [29:0] araddr,output wire [7:0] arlen,output wire arvalid,input wire arready,
@@ -17,14 +19,15 @@ module bwdif_field_reader #(parameter integer WIDTH=800, ROWS=240, PLANES=6, PX_
  state_t state;
  logic [PLANES*4-1:0] bank_ids;
  logic [2:0] plane;
- logic [7:0] row_index;
+ logic [ROW_W-1:0] row_index;
  logic [6:0] first_beat;
  logic [3:0] offset;
  logic abandoned,one_picture;
  wire last_plane=plane==(one_picture?3'd4:3'(PLANES-1));
  localparam integer BEATS=WIDTH/8;
+ localparam bit     PAL_MAP = (ROWS > 256) || (WIDTH > 800);
  // synthesis translate_off
- initial if(WIDTH<8||WIDTH>1024||WIDTH%8||ROWS<1||ROWS>256||PLANES<5||PLANES>6)$fatal(1,"invalid field geometry");
+ initial if(WIDTH<8||WIDTH>1024||WIDTH%8||ROWS<1||ROWS>512||PLANES<5||PLANES>6)$fatal(1,"invalid field geometry");
  // synthesis translate_on
  wire last_stripe=int'(first_beat)+16>=BEATS;
  wire [3:0] last=last_stripe?4'(BEATS-1)-first_beat[3:0]:4'd15;
@@ -32,7 +35,8 @@ module bwdif_field_reader #(parameter integer WIDTH=800, ROWS=240, PLANES=6, PX_
  assign job_ready=state==IDLE&&!done&&!reset&&!stopping;
  assign row_valid=state==RESERVE&&!stopping;
  assign arvalid=state==ADDR;
- assign araddr={6'd0,bank_ids[plane*4+:4],row_index,first_beat,5'd0};
+ assign araddr = PAL_MAP ? {4'h2,bank_ids[plane*4+:4],9'(row_index),1'b0,first_beat,5'd0}
+                         : {6'd0,bank_ids[plane*4+:4],8'(row_index),first_beat,5'd0};
  assign arlen={4'd0,last};
  wire invalid_response=rid!=0||rresp!=0||rlast!=(offset==last);
  assign tile_valid=state==DATA&&rvalid&&!stopping&&!invalid_response;

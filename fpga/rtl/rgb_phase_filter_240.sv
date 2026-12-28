@@ -4,7 +4,7 @@
 // -6 dB @ 1.81 MHz, -75 dB @ 6.0 MHz, exact double-zero notch @ 2*fsc)
 // shared identically across I and Q, fed by +33 deg rotated sin/cos.
 // Outer taps 0,1 are zero so only 4 chroma_native_mac DSPs are needed.
-module rgb_phase_filter_240 #(parameter bit SKIP_RGB_MATRIX=0)(input wire fast_clk,
+module rgb_phase_filter_240 #(parameter bit SKIP_RGB_MATRIX=0, parameter bit PAL_MODE=1'b0)(input wire fast_clk,
  input logic clk,reset,en,in_strobe,in_good,in_burst_good,setup_75,
  input logic asym_iq_en = 1'b0,
  input logic signed [25:0] in_y,
@@ -13,6 +13,7 @@ module rgb_phase_filter_240 #(parameter bit SKIP_RGB_MATRIX=0)(input wire fast_c
  input logic [63:0] in_index,
  input logic [7:0] in_phase,
  input logic [9:0] in_pixel,
+ input logic in_tail = 1'b0,
  output wire out_valid,step,
  output logic out_good,out_luma_good,
  output logic signed [39:0] out_r,out_g,out_b,
@@ -33,21 +34,37 @@ module rgb_phase_filter_240 #(parameter bit SKIP_RGB_MATRIX=0)(input wire fast_c
  end
  // 17-tap symmetric Q17 (sum = 131072, exact 2*fsc double-zero notch) zero-ringing
  // Gaussian * [0.25, 0.5, 0.25] chroma LPFs:
- //   asym_iq_en=0: Legacy equiband sigma=1.30 (-3 dB @ 1.28 MHz, -6 dB @ 1.81 MHz)
- //   asym_iq_en=1 (B4b): True NTSC Wide-I (sigma=1.10, -3 dB @ 1.52 MHz) / Narrow-Q (sigma=2.65, -3 dB @ 0.62 MHz)
+ //   NTSC asym_iq_en=0: Equiband sigma=1.30 (-3 dB @ 1.28 MHz, -6 dB @ 1.81 MHz @ 14.32 MHz)
+ //   PAL  (PAL_MODE=1): Equiband sigma=2.25 (-2.4 dB @ 0.90 MHz, -5.1 dB @ 1.30 MHz, -12.2 dB @ 2.0 MHz, -63.5 dB @ 4.43 MHz @ 17.73 MHz)
+ //   NTSC asym_iq_en=1 (B4b): Wide-I (sigma=1.10, -3 dB @ 1.52 MHz) / Narrow-Q (sigma=2.65, -3 dB @ 0.62 MHz)
  function automatic logic signed [17:0] coeff_iq(input integer k);
- case(k)
-  0:coeff_iq=18'sd0;
-  1:coeff_iq=18'sd0;
-  2:coeff_iq=18'sd7;
-  3:coeff_iq=18'sd101;
-  4:coeff_iq=18'sd884;
-  5:coeff_iq=18'sd4571;
-  6:coeff_iq=18'sd14341;
-  7:coeff_iq=18'sd28096;
-  8:coeff_iq=18'sd35072;
-  default:coeff_iq=18'sd0;
- endcase
+ if (PAL_MODE) begin
+  case(k)
+   0:coeff_iq=18'sd46;
+   1:coeff_iq=18'sd258;
+   2:coeff_iq=18'sd870;
+   3:coeff_iq=18'sd2348;
+   4:coeff_iq=18'sd5277;
+   5:coeff_iq=18'sd9895;
+   6:coeff_iq=18'sd15492;
+   7:coeff_iq=18'sd20267;
+   8:coeff_iq=18'sd22166;
+   default:coeff_iq=18'sd0;
+  endcase
+ end else begin
+  case(k)
+   0:coeff_iq=18'sd0;
+   1:coeff_iq=18'sd0;
+   2:coeff_iq=18'sd7;
+   3:coeff_iq=18'sd101;
+   4:coeff_iq=18'sd884;
+   5:coeff_iq=18'sd4571;
+   6:coeff_iq=18'sd14341;
+   7:coeff_iq=18'sd28096;
+   8:coeff_iq=18'sd35072;
+   default:coeff_iq=18'sd0;
+  endcase
+ end
  endfunction
  function automatic logic signed [17:0] coeff_i_wide(input integer k);
  case(k)
@@ -84,7 +101,7 @@ module rgb_phase_filter_240 #(parameter bit SKIP_RGB_MATRIX=0)(input wire fast_c
  wire signed [24:0] c_masked = in_good ? in_c : 25'sd0;
  wire signed [42:0] ps_prod  = c_masked * in_sin;
  wire signed [42:0] pc_prod  = c_masked * in_cos;
- logic mv, mv_q;
+ logic mv, mv_q, mt_tail, mt_tail_q;
  logic [TAG_W-1:0] mt, mt_q;
  // Q8 IRE (1/256 IRE = 0.0039 IRE) clamped to +/-256 IRE (+/-65535) so a+b
  // fits cleanly in a single 18-bit chroma_native_mac pre-adder (2 DSPs total).
@@ -129,13 +146,13 @@ module rgb_phase_filter_240 #(parameter bit SKIP_RGB_MATRIX=0)(input wire fast_c
     pipeline_pointer <= pipeline_pointer + 3'd1;
    end else if (mv_q) begin
     tag_pointer<=tag_pointer+3'd1;
-    if(mt_q[10:1]==0)tag_fill<=1;
+    if(!mt_tail_q && mt_q[10:1]==0)tag_fill<=1;
     else if(tag_fill<8)tag_fill<=tag_fill+1'b1;
    end
   end
  end
  logic [15:0] gh;
- wire first=mt_q[10:1]==0;
+ wire first=!mt_tail_q && (mt_q[10:1]==0);
  // Interleaved 32-stage Q/I shift register (shifts Q on subphase==0, I on subphase==1)
  // so odd taps iq_sr[2k+1] naturally present qh[k] on subphase==0 and ih[k] on subphase==1
  // with zero 3:1 subphase muxes.
@@ -162,18 +179,19 @@ module rgb_phase_filter_240 #(parameter bit SKIP_RGB_MATRIX=0)(input wire fast_c
  wire signed [16:0] mi_next=sat_q8(27'((-(43'($signed(pc))<<<1)+43'sd524288)>>>20));
  always_ff @(posedge clk) begin
   if(reset) begin
-   mv<=0; mv_q<=0; mq<=0; mi_sample<=0; valid_pipe<=0; gh<=0; first_tag<='0;
+   mv<=0; mv_q<=0; mt_tail<=0; mt_tail_q<=0; mq<=0; mi_sample<=0; valid_pipe<=0; gh<=0; first_tag<='0;
   end else if(tick) begin
    mv<=in_strobe;
    if(in_strobe) begin
     ps<=ps_prod[41:0]; pc<=pc_prod[41:0];
     mt<={(in_good ? in_y[Y_TAG_W-1:0] : {Y_TAG_W{1'b0}}),in_index,in_phase,in_pixel,in_good};
+    mt_tail<=in_tail;
    end
    mv_q<=mv;
    if(mv) begin
-    mq<=mq_next; mi_sample<=mi_next; mt_q<=mt;
+    mq<=mq_next; mi_sample<=mi_next; mt_q<=mt; mt_tail_q<=mt_tail;
    end
-   valid_pipe<={valid_pipe[1:0],mv_q && mt_q[10:1]>=8};
+   valid_pipe<={valid_pipe[1:0],mv_q && (mt_tail_q || mt_q[10:1]>=8)};
    if(mv_q) begin
     gh<=first?{15'd0,mt_q[0]}:{gh[14:0],mt_q[0]};
     first_tag<={mt_q[0] && (&gh) && !first, delayed_tag};

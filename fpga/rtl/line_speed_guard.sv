@@ -1,7 +1,9 @@
 // Isolated streaming policy. Q8 line period; never estimates from picture content.
-module line_speed_guard(input wire clk,reset,in_valid,in_good,input wire[19:0] in_period,
+module line_speed_guard #(parameter bit PAL_MODE = 1'b0)(input wire clk,reset,in_valid,in_good,input wire[19:0] in_period,
  output logic out_valid,out_measured,output logic[19:0] out_period);
- localparam logic[19:0] NOMINAL=650809,MIN_PERIOD=637793,MAX_PERIOD=663825;
+ localparam logic[19:0] NOMINAL    = PAL_MODE ? 20'd655360 : 20'd650809;
+ localparam logic[19:0] MIN_PERIOD = PAL_MODE ? 20'd642253 : 20'd637793;
+ localparam logic[19:0] MAX_PERIOD = PAL_MODE ? 20'd668467 : 20'd663825;
  logic trusted;logic[19:0] accepted,pending;logic[1:0] count;logic[3:0] age;
  wire [20:0] rng_off  = {1'b0, in_period} - {1'b0, MIN_PERIOD};
  wire [20:0] acc_bias = {1'b0, in_period} - {1'b0, accepted} + 21'd1024;

@@ -7,7 +7,8 @@ module ntsc_fm_conj_phase #(
  parameter logic [36:0] RF_POWER_MIN = 37'd6028210,
  parameter INV_TABLE_FILE  = "fm_inv_pwl.hex",
  parameter ATAN_TABLE_FILE = "fm_atan_pwl.hex",
- parameter bit ENABLE_ML_EWCD = 1'b0
+ parameter bit ENABLE_ML_EWCD = 1'b0,
+ parameter bit PAL_MODE       = 1'b0
 )(
  input  logic        clk, reset, en,
  input  logic        in_valid, in_good,
@@ -83,7 +84,10 @@ module ntsc_fm_conj_phase #(
   for (int d = 1; d <= 5; d++)
    c_l[d] = c_l[d-1] && h_v[6+d] && h_contig[5+d];
 
-  pit_thr = ewcd_typ_p >> 3; // -9 dB collapse trigger (0 ppm on clean RF / inner-CLV white text)
+  // PAL optical MTF (+35..42 dB LSB/USB tilt on full-swing 3.9-4.8 MHz gratings) legitimately dips
+  // instantaneous SSB-FM carrier power to -9..-12 dB without phase flips; use -15 dB (>>5, matching
+  // rf_dropout_mask deep_null) on PAL so only real dropout pits trigger ML-EWCD bridging.
+  pit_thr = PAL_MODE ? (ewcd_typ_p >> 5) : (ewcd_typ_p >> 3);
   for (int d = 0; d <= 5; d++) begin
    r_ok[d] = c_r[d] && h_anc[5-d];
    l_ok[d] = c_l[d] && h_anc[6+d];
@@ -261,24 +265,32 @@ module ntsc_fm_conj_phase #(
  logic s7_valid;
 
  // Stage 6 -> 7: ML-EWCD carrier-rotated unwrap & 1/L scaling (only active when ENABLE_ML_EWCD=1)
- localparam logic [23:0] NOM_810_1 = 24'd3397386; // 8.10 MHz / 40.0 MHz * 2^24
+ // NTSC nominal carrier = 8.10 MHz; PAL nominal carrier = 7.50 MHz (exact 3/16 * 40 MHz)
+ localparam logic [23:0] NOM_CARR_1  = PAL_MODE ? 24'd3145728  : 24'd3397386;
+ localparam logic [23:0] NOM_CARR_2  = PAL_MODE ? 24'd6291456  : 24'd6794772;
+ localparam logic [23:0] NOM_CARR_3  = PAL_MODE ? 24'd9437184  : 24'd10192159;
+ localparam logic [23:0] NOM_CARR_4  = PAL_MODE ? 24'd12582912 : 24'd13589545;
+ localparam logic [23:0] NOM_CARR_5  = PAL_MODE ? 24'd15728640 : 24'd209715;
+ localparam logic [23:0] NOM_CARR_6  = PAL_MODE ? 24'd2097152  : 24'd3607101;
+ localparam logic [23:0] EWCD_BAND_LO = PAL_MODE ? 24'd1887437 : 24'd2432696; // 4.5 MHz PAL / 5.8 MHz NTSC
+ localparam logic [23:0] EWCD_BAND_HI = PAL_MODE ? 24'd5662310 : 24'd4949279; // 13.5 MHz PAL / 11.8 MHz NTSC
  logic [23:0] nom_l_c;
  logic signed [16:0] inv_l_c;
  always_comb begin
   case (s6_lag)
-   3'd2: begin nom_l_c = 24'd6794772;  inv_l_c = 17'sd32768; end
-   3'd3: begin nom_l_c = 24'd10192159; inv_l_c = 17'sd21845; end
-   3'd4: begin nom_l_c = 24'd13589545; inv_l_c = 17'sd16384; end
-   3'd5: begin nom_l_c = 24'd209715;   inv_l_c = 17'sd13107; end // (5*8.1/40*2^24) mod 2^24
-   default: begin nom_l_c = 24'd3607101; inv_l_c = 17'sd10923; end // (6*8.1/40*2^24) mod 2^24
+   3'd2: begin nom_l_c = NOM_CARR_2; inv_l_c = 17'sd32768; end
+   3'd3: begin nom_l_c = NOM_CARR_3; inv_l_c = 17'sd21845; end
+   3'd4: begin nom_l_c = NOM_CARR_4; inv_l_c = 17'sd16384; end
+   3'd5: begin nom_l_c = NOM_CARR_5; inv_l_c = 17'sd13107; end
+   default: begin nom_l_c = NOM_CARR_6; inv_l_c = 17'sd10923; end
   endcase
  end
  wire signed [23:0] ewcd_err24_c = $signed(s6_ang - nom_l_c);
  (* multstyle = "dsp" *) wire signed [40:0] ewcd_scaled_c = ewcd_err24_c * inv_l_c;
  wire signed [24:0] ewcd_div_c = 25'((ewcd_scaled_c + 41'sd32768) >>> 16);
- wire [23:0] ewcd_delta_c = NOM_810_1 + ewcd_div_c[23:0];
- // Guard: bridged frequency must sit cleanly inside valid NTSC FM band [5.8 .. 11.8] MHz
- wire ewcd_in_band_c = !ewcd_delta_c[23] && (ewcd_delta_c >= 24'd2432696) && (ewcd_delta_c <= 24'd4949279);
+ wire [23:0] ewcd_delta_c = NOM_CARR_1 + ewcd_div_c[23:0];
+ // Guard: bridged frequency must sit cleanly inside valid FM band ([5.8..11.8] MHz NTSC / [4.5..11.5] MHz PAL)
+ wire ewcd_in_band_c = !ewcd_delta_c[23] && (ewcd_delta_c >= EWCD_BAND_LO) && (ewcd_delta_c <= EWCD_BAND_HI);
 
  wire pop_idx = ENABLE_ML_EWCD ? s6_valid : s5_valid;
 

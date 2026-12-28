@@ -1,12 +1,14 @@
 // Nonblocking capture ingress: insufficient space drops the whole field.
 // Input pixel coordinates must be sequential within each included row.
-module neural_field_capture #(parameter integer WIDTH=752,ROWS=240,PX_BITS=8)(
+module neural_field_capture #(parameter integer WIDTH=752,ROWS=240,PX_BITS=8,
+ localparam integer ROW_W = (ROWS > 256) ? 9 : 8
+)(
  input logic clk,reset,enabled,free_valid,input logic [3:0] free_bank,
  input logic start_valid,input logic [63:0] start_field,input logic start_parity,
  input logic pixel_valid,input logic [9:0] pixel_x,input logic [8:0] pixel_row,
  input logic [1+3*PX_BITS:0] pixel_data,input logic end_valid,
  output logic line_valid,input logic line_ready,output logic [3:0] line_bank,
- output logic [7:0] line_row,output logic write_valid,input logic write_ready,
+ output logic [ROW_W-1:0] line_row,output logic write_valid,input logic write_ready,
  output logic [1+3*PX_BITS:0] write_data,output logic abort_line,
  output logic seal_valid,input logic seal_ready,seal_done,seal_good,output logic seal_ack,
  output logic commit_valid,input logic commit_ready,
@@ -24,7 +26,7 @@ module neural_field_capture #(parameter integer WIDTH=752,ROWS=240,PX_BITS=8)(
  wire coords=pixel_row<ROWS&&pixel_x<WIDTH;
  wire begin_row=state==CAPTURE&&!bad&&pixel_valid&&coords&&pixel_x==0&&!collecting&&(pixel_row>=next_min_row);
  assign line_valid=begin_row&&line_ready;
- assign line_bank=commit_bank;assign line_row=pixel_row[7:0];
+ assign line_bank=commit_bank;assign line_row=pixel_row[ROW_W-1:0];
  assign write_valid=held;assign write_data=held_data;
  wire ordered=coords&&((begin_row&&line_ready)||(collecting&&pixel_row==row&&pixel_x==next_x));
  assign abort_line=(state==CAPTURE&&collecting&&((pixel_valid&&!ordered)||end_valid));

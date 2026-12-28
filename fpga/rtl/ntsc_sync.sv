@@ -5,7 +5,8 @@ module ntsc_sync #(
     parameter integer SHORT_GAP_SAMPLES = 0,
     // Opt-in interior H glitch hold. Enable the same value in edge refinement.
     parameter integer H_END_HOLD = 0, parameter bit H_PREDICT=0,
-    parameter integer V_END_HOLD = 0, parameter integer H_LOCKED_MAX = 240
+    parameter integer V_END_HOLD = 0, parameter integer H_LOCKED_MAX = 240,
+    parameter bit PAL_MODE = 1'b0
 ) (
     input logic clk,
     input logic reset,
@@ -52,11 +53,27 @@ module ntsc_sync #(
     logic [4:0] position;
     logic [1:0] line_run;
     logic candidate_parity, candidate_known, candidate_window;
+    localparam logic [11:0] H_NOM        = PAL_MODE ? 12'd2560   : 12'd2542;
+    localparam logic [13:0] H_MIN        = PAL_MODE ? 14'd2440   : 14'd2422;
+    localparam logic [13:0] H_MAX        = PAL_MODE ? 14'd2680   : 14'd2662;
+    localparam logic [13:0] HALF_MIN     = PAL_MODE ? 14'd1220   : 14'd1211;
+    localparam logic [13:0] HALF_MAX     = PAL_MODE ? 14'd1340   : 14'd1331;
+    localparam logic [13:0] TH_MIN       = PAL_MODE ? 14'd3660   : 14'd3633;
+    localparam logic [13:0] TH_MAX       = PAL_MODE ? 14'd4020   : 14'd3993;
+    localparam integer      BROAD_MAX    = PAL_MODE ? 1240       : 1200;
+    localparam logic [4:0]  V_PRE        = PAL_MODE ? 5'd5       : 5'd6;
+    localparam logic [4:0]  V_BROAD_END  = PAL_MODE ? 5'd10      : 5'd12;
+    localparam logic [4:0]  V_LAST_POS   = PAL_MODE ? 5'd14      : 5'd17;
+    localparam logic [19:0] FD_ACT_MIN   = PAL_MODE ? 20'd56320  : 20'd50840;
+    localparam logic [19:0] FD_ACT_MAX   = PAL_MODE ? 20'd780800 : 20'd635500;
+    localparam logic [19:0] FD_FLD_MIN   = PAL_MODE ? 20'd740000 : 20'd600000;
+    localparam logic [19:0] FD_FLD_MAX   = PAL_MODE ? 20'd860000 : 20'd735000;
+
     wire [64:0] fd_ext = {1'b0, low_start} - {1'b0, field_start};
     wire [63:0] field_distance = fd_ext[63:0];
     wire fd_small = !(|field_distance[63:20]);
-    wire fd_active = fd_small && field_distance[19:0] >= 20'd50840 && field_distance[19:0] <= 20'd635500;
-    wire fd_field = !fd_ext[64] && fd_small && field_distance[19:0] >= 20'd600000 && field_distance[19:0] <= 20'd735000;
+    wire fd_active = fd_small && field_distance[19:0] >= FD_ACT_MIN && field_distance[19:0] <= FD_ACT_MAX;
+    wire fd_field = !fd_ext[64] && fd_small && field_distance[19:0] >= FD_FLD_MIN && field_distance[19:0] <= FD_FLD_MAX;
     logic [11:0] trusted_period;logic have_period,previous_estimated;
     logic rescue;wire[63:0] predicted_start=last_h+{52'd0,trusted_period};
     logic [63:0] width, h_delta;
@@ -65,9 +82,9 @@ module ntsc_sync #(
     wire h_over_11000 = COMPACT_TIMING ? (h_age_now > 14'd11000) : (in_index - last_h > 64'd11000);
     wire [63:0] end_index_now = end_pending ? (COMPACT_TIMING ? (in_index - {55'd0, pending_age}) : pending_end) : in_index;
     wire [TRAIN_BITS-1:0] spacing = low_start[TRAIN_BITS-1:0] - last_pulse;
-    wire half_line_spacing = spacing >= 1211 && spacing <= 1331;
-    wire full_line_spacing = spacing >= 2422 && spacing <= 2662;
-    wire three_half_spacing = spacing >= 3633 && spacing <= 3993;
+    wire half_line_spacing = spacing >= TRAIN_BITS'(HALF_MIN) && spacing <= TRAIN_BITS'(HALF_MAX);
+    wire full_line_spacing = spacing >= TRAIN_BITS'(H_MIN) && spacing <= TRAIN_BITS'(H_MAX);
+    wire three_half_spacing = spacing >= TRAIN_BITS'(TH_MIN) && spacing <= TRAIN_BITS'(TH_MAX);
     // Exact unsigned interval rewrite. h_delta already exists for H qualification.
     // A relative start in 12..120 implies h_delta=trusted_period+distance<8192.
     wire [12:0] relative_start = h_delta[12:0]-{1'b0,trusted_period};
@@ -91,7 +108,7 @@ module ntsc_sync #(
         candidate_parity!=field_parity && candidate_window;
     wire expected_vertical = expected_vertical_base && half_line_spacing;
     wire vertical_hold_candidate = V_END_HOLD > 0 && !hold_used &&
-        position>=6 && position<=11 && expected_vertical && width>=140 && width<960;
+        position>=V_PRE && position<V_BROAD_END && expected_vertical && width>=140 && width<960;
     wire [63:0] end_hold_limit=vertical_pending?64'(V_END_HOLD):64'(H_END_HOLD);
     assign hold_crossing=H_END_HOLD>0 && ((end_pending&&!vertical_pending) || (low && hold_candidate && in_sample>=-24'sd61440));
     wire finish_low = low && (end_pending ?
@@ -119,7 +136,7 @@ module ntsc_sync #(
     // flag falls. Count that leading shoulder as part of the same interruption.
     wire leading_shoulder = end_pending && vertical_pending && pending_count < 16;
     wire start_vertical_gap = bad_run == 0 && !vertical_gap_used && low &&
-        ((!end_pending && !hold_used) || leading_shoulder) && position >= 7 && position <= 10 &&
+        ((!end_pending && !hold_used) || leading_shoulder) && position >= (V_PRE + 5'd1) && position <= (V_BROAD_END - 5'd2) &&
         expected_vertical &&
         pulse_age >= 140 && pulse_age < 960;
     wire in_vertical_gap = vertical_gap_used && low && bad_run != 0;
@@ -137,18 +154,18 @@ module ntsc_sync #(
         kind = 0;
         if (width >= 60 && width <= 120) kind = 2;
         else if (width >= 140 && width <= 240) kind = 1;
-        else if (width >= 960 && width <= 1200) kind = 3;
-        expected = (position < 6 || position >= 12) ? 2 : 3;
+        else if (width >= 960 && width <= 64'(BROAD_MAX)) kind = 3;
+        expected = (position < V_PRE || position >= V_BROAD_END) ? 2 : 3;
         multiple = 0;
         if (h_delta_small) begin
-            if (hd >= 14'd2422 && hd <= 14'd2662) multiple = 1;
-            else if (hd >= 14'd4844 && hd <= 14'd5324) multiple = 2;
-            else if (hd >= 14'd7266 && hd <= 14'd7986) multiple = 3;
-            else if (hd >= 14'd9688 && hd <= 14'd10648) multiple = 4;
+            if (hd >= H_MIN && hd <= H_MAX) multiple = 1;
+            else if (hd >= (H_MIN << 1) && hd <= (H_MAX << 1)) multiple = 2;
+            else if (hd >= (H_MIN * 14'd3) && hd <= (H_MAX * 14'd3)) multiple = 3;
+            else if (hd >= (H_MIN << 2) && hd <= (H_MAX << 2)) multiple = 4;
         end
-        half_phase = h_delta_small && hd >= 14'd1211 && hd <= 14'd1331;
-        full_phase = h_delta_small && hd >= 14'd2422 && hd <= 14'd2662;
-        three_half_phase = SHORT_GAP_SAMPLES > 0 && h_delta_small && hd >= 14'd3633 && hd <= 14'd3993 &&
+        half_phase = h_delta_small && hd >= HALF_MIN && hd <= HALF_MAX;
+        full_phase = h_delta_small && hd >= H_MIN && hd <= H_MAX;
+        three_half_phase = SHORT_GAP_SAMPLES > 0 && h_delta_small && hd >= TH_MIN && hd <= TH_MAX &&
             parity_known && field_parity && fd_field;
         rescue=H_PREDICT && parity_known && have_period && have_h && line_locked && position==0 && !previous_estimated &&
             fd_active &&
@@ -171,24 +188,24 @@ module ntsc_sync #(
         end
     end
 
-    wire [1:0] expected_skip = ((position + 5'd1) < 5'd6 || (position + 5'd1) >= 5'd12) ? 2'd2 : 2'd3;
+    wire [1:0] expected_skip = ((position + 5'd1) < V_PRE || (position + 5'd1) >= V_BROAD_END) ? 2'd2 : 2'd3;
     wire v_early_noise = (SHORT_GAP_SAMPLES > 0) && (position != 0) && expected_vertical_base &&
-        (spacing < 1211) && (kind != 3);
-    wire v_missed_first_eq = (SHORT_GAP_SAMPLES > 0) && (position == 5'd5) && (kind == 2'd3) &&
+        (spacing < TRAIN_BITS'(HALF_MIN)) && (kind != 3);
+    wire v_missed_first_eq = (SHORT_GAP_SAMPLES > 0) && (position == (V_PRE - 5'd1)) && (kind == 2'd3) &&
         half_line_spacing && line_locked && parity_known && candidate_known && candidate_window &&
         (candidate_parity == field_parity) && !v_skip_used;
     wire v_bridged_skip = (SHORT_GAP_SAMPLES > 0) && (position != 0) && expected_vertical_base &&
-        !v_skip_used && full_line_spacing && (position <= 5'd16) && (kind == expected_skip);
-    wire v_bridged_last_eq = (SHORT_GAP_SAMPLES > 0) && (position == 5'd17) && expected_vertical_base &&
+        !v_skip_used && full_line_spacing && (position <= (V_LAST_POS - 5'd1)) && (kind == expected_skip);
+    wire v_bridged_last_eq = (SHORT_GAP_SAMPLES > 0) && (position == V_LAST_POS) && expected_vertical_base &&
         !v_skip_used && (kind == 2'd1) &&
-        (candidate_parity ? three_half_spacing : full_line_spacing);
+        ((candidate_parity ^ PAL_MODE) ? three_half_spacing : full_line_spacing);
     // Reject mid-line spurious H-width RF dropouts (< 1 line after last_h) while firmly
     // line-locked inside active picture (lines 20..250, where no half-line pulses exist).
     // Preserves last_h/line_locked so the real HSYNC at multiple==1 locks with 0 dropped lines,
-    // while a genuine phase jump still unlocks on the very next line (hd >= 2422).
+    // while a genuine phase jump still unlocks on the very next line (hd >= H_MIN).
     wire h_midline_noise = (SHORT_GAP_SAMPLES > 0) && (kind == 2'd1) &&
         line_locked && parity_known && (position == 5'd0) && fd_active &&
-        h_delta_small && (hd < 14'd2422);
+        h_delta_small && (hd < H_MIN);
 
     always_ff @(posedge clk) begin
         pulse_valid <= 0;
@@ -207,7 +224,7 @@ module ntsc_sync #(
             have_index <= 0;
             have_h <= 0;
             have_period <= 1'b0;
-            trusted_period <= 12'd2542;
+            trusted_period <= H_NOM;
             previous_estimated <= 1'b0;
             h_age <= 0;
             last_pulse <= 0;
@@ -291,7 +308,7 @@ module ntsc_sync #(
                         if (v_early_noise) begin
                             // Ignore mid-line laser-rot speck inside expected vertical train.
                         end else if (position != 0 && kind == expected && half_line_spacing) begin
-                            if (position == 17) begin
+                            if (position == V_LAST_POS) begin
                                 field_valid <= 1;
                                 field_start <= first_eq;
                                 field_parity <= candidate_parity;
@@ -299,15 +316,15 @@ module ntsc_sync #(
                                 position <= 0; v_skip_used <= 0;
                             end else position <= position + 1'b1;
                         end else if (v_missed_first_eq) begin
-                            // Recover missed EQ #0 when broad #1 arrives after 5 clean pre-EQs with matching offset parity.
-                            first_eq <= first_eq - 64'd1271;
+                            // Recover missed EQ #0 when broad #1 arrives after pre-EQs with matching offset parity.
+                            first_eq <= first_eq - (PAL_MODE ? 64'd1280 : 64'd1271);
                             candidate_parity <= !candidate_parity;
                             v_skip_used <= 1'b1;
-                            position <= 5'd7;
+                            position <= V_PRE + 5'd1;
                         end else if (v_bridged_skip) begin
                             // Bridge one single EQ/broad pulse erased by a bounded sync_good==0 speck.
                             v_skip_used <= 1'b1;
-                            if (position == 5'd16) begin
+                            if (position == (V_LAST_POS - 5'd1)) begin
                                 field_valid <= 1;
                                 field_start <= first_eq;
                                 field_parity <= candidate_parity;
@@ -333,7 +350,7 @@ module ntsc_sync #(
                         end
                         if (!v_early_noise) last_pulse <= low_start[TRAIN_BITS-1:0];
                     end else if (width >= 60) begin
-                        if (!((SHORT_GAP_SAMPLES > 0) && (position != 0) && expected_vertical_base && (spacing < 1211))) begin
+                        if (!((SHORT_GAP_SAMPLES > 0) && (position != 0) && expected_vertical_base && (spacing < TRAIN_BITS'(HALF_MIN)))) begin
                             position <= 0; v_skip_used <= 0;
                         end
                     end

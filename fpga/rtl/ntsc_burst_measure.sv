@@ -1,6 +1,6 @@
 // Passive observer of accepted 4*fsc pixels. Five complete burst cycles,
 // pixels 84..103, give orthogonal sin/cos/DC sums without coefficient ROM.
-module ntsc_burst_measure #(parameter bit EARLY_WINDOW=0, parameter bit COLOR_SHAPE_825=0) (
+module ntsc_burst_measure #(parameter bit EARLY_WINDOW=0, parameter bit COLOR_SHAPE_825=0, parameter bit PAL_MODE=1'b0) (
     input logic clk,reset,in_strobe,in_good,in_discontinuous,
     input logic signed [23:0] in_sample,
     input logic [9:0] in_pixel,
@@ -59,11 +59,14 @@ module ntsc_burst_measure #(parameter bit EARLY_WINDOW=0, parameter bit COLOR_SH
       wire [64:0] model_power=({6'd0,power}<<3)+{6'd0,power}+({7'd0,wide_product}<<2);
       assign meets_shape = energy80<=model_power;
     end
-    wire new_line_start = in_strobe && (in_pixel==10'd0 || (EARLY_WINDOW && in_pixel==10'd84));
+    localparam logic [9:0] WIN_START = PAL_MODE ? 10'd8  : 10'd84;
+    localparam logic [9:0] WIN_NEXT  = PAL_MODE ? 10'd9  : 10'd85;
+    localparam logic [9:0] WIN_END   = PAL_MODE ? 10'd27 : 10'd103;
+    wire new_line_start = in_strobe && (in_pixel==10'd0 || (EARLY_WINDOW && in_pixel==WIN_START));
     wire sample_sq_en = in_strobe && (
-        (EARLY_WINDOW && in_pixel==10'd84) ||
-        (!new_line_start && have_line && in_pixel>=10'd84 && in_pixel<=10'd103 &&
-         ((state==IDLE && in_pixel==10'd84) || state==COLLECT))
+        (EARLY_WINDOW && in_pixel==WIN_START) ||
+        (!new_line_start && have_line && in_pixel>=WIN_START && in_pixel<=WIN_END &&
+         ((state==IDLE && in_pixel==WIN_START) || state==COLLECT))
     );
     wire state_sq_en = !new_line_start && (state==SQUARE_I || state==SQUARE_Q || state==SQUARE_S);
     wire signed [28:0] sq_in = sample_sq_en ? {{5{in_sample[23]}},in_sample} : square_operand;
@@ -82,24 +85,24 @@ module ntsc_burst_measure #(parameter bit EARLY_WINDOW=0, parameter bit COLOR_SH
             if(new_line_start) begin
                 // A missing result means an unknown line/measurement was lost.
                 out_overrun<=have_line && !result_sent;
-                state<=EARLY_WINDOW && in_pixel==84 ? COLLECT : IDLE;
-                have_line<=1; result_sent<=0; window_bad<=EARLY_WINDOW && in_pixel==84 && !in_good;
+                state<=EARLY_WINDOW && in_pixel==WIN_START ? COLLECT : IDLE;
+                have_line<=1; result_sent<=0; window_bad<=EARLY_WINDOW && in_pixel==WIN_START && !in_good;
                 line_gap<=in_discontinuous || (have_line && !result_sent);
-                line_index<=in_line_index; next_pixel<=EARLY_WINDOW && in_pixel==84 ? 85 : 1;
+                line_index<=in_line_index; next_pixel<=EARLY_WINDOW && in_pixel==WIN_START ? WIN_NEXT : 10'd1;
                 sum_i<=0; sum_q<=0; sum_dc<=0; energy<=0; power<=0;
-                if(EARLY_WINDOW && in_pixel==84) begin
+                if(EARLY_WINDOW && in_pixel==WIN_START) begin
                     sum_q<={{5{in_sample[23]}},in_sample}; sum_dc<={{5{in_sample[23]}},in_sample};
                     product_valid<=1;
                 end
             end else begin
                 if(product_valid) energy<=energy+{5'd0,wide_product[47:0]};
-                if(in_strobe && have_line && in_pixel<=103) begin
+                if(in_strobe && have_line && in_pixel<=WIN_END) begin
                     if(in_pixel!=next_pixel || in_line_index!=line_index) window_bad<=1;
                     next_pixel<=in_pixel+10'd1;
                 end
-                if(in_strobe && have_line && in_pixel>=84 && in_pixel<=103
-                        && ((state==IDLE && in_pixel==84) || state==COLLECT)) begin
-                    state<=in_pixel==103?TAIL:COLLECT;
+                if(in_strobe && have_line && in_pixel>=WIN_START && in_pixel<=WIN_END
+                        && ((state==IDLE && in_pixel==WIN_START) || state==COLLECT)) begin
+                    state<=in_pixel==WIN_END?TAIL:COLLECT;
                     if(!in_good) window_bad<=1;
                     sum_dc<=sum_dc+{{5{in_sample[23]}},in_sample};
                     case(in_pixel[1:0])
@@ -109,10 +112,10 @@ module ntsc_burst_measure #(parameter bit EARLY_WINDOW=0, parameter bit COLOR_SH
                         3:sum_i<=sum_i-{{5{in_sample[23]}},in_sample};
                     endcase
                     product_valid<=1;
-                end else if(in_strobe && have_line && in_pixel>=103 && !result_sent && state==IDLE) begin
+                end else if(in_strobe && have_line && in_pixel>=WIN_END && !result_sent && state==IDLE) begin
                     out_valid<=1; out_good<=0; out_supported<=0; out_phase<=0; out_power<=0;
                     out_discontinuous<=line_gap; result_sent<=1;
-                end else if(in_strobe && in_pixel>103 && state==COLLECT) begin
+                end else if(in_strobe && in_pixel>WIN_END && state==COLLECT) begin
                     window_bad<=1; state<=TAIL;
                 end
                 case(state)

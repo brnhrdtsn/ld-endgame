@@ -5,13 +5,15 @@
 //   - 2-lane candidate eval + 2-lane comb3d_board_select (9 DSPs) -> 1-lane 240 MHz engine (3 DSPs)
 //   - Registered fast_clk control (f_en_r, f_clear_r, f_col_r, t_r) + pipelined 240 MHz stages
 module comb3d_board_line #(
- parameter integer WIDTH=910,ACTIVE_START=134,ACTIVE_END=894
+ parameter integer WIDTH=910,ACTIVE_START=134,ACTIVE_END=894,
+ parameter bit PAL_MODE=1'b0
 )(
  input logic fast_clk,
  input logic clk,reset,start,output wire ready,
  input wire [19:0] row_data[0:16],
  input wire [19:0] cached_c2[0:6],
  input wire [16:0] row_valid,row_phase_good,
+ input wire [16:0] row_vswitch=17'd0,
  input wire signed [15:0] row_phase[0:16],
  input wire signed [5:0] original_residual,
  input wire original_repaired=1'b0,
@@ -47,19 +49,21 @@ module comb3d_board_line #(
  endfunction
  function automatic logic phase_opp_f(
   input logic g_ref, input logic g_cand,
+  input logic v_ref, input logic v_cand,
   input logic signed [15:0] p_ref, input logic signed [15:0] p_cand
  );
   logic signed [15:0] delta;
   delta = p_cand - p_ref - 16'sh8000;
-  return g_ref && g_cand && (delta >= -16'sd1024) && (delta <= 16'sd1024);
+  return g_ref && g_cand && (!PAL_MODE || (v_ref == v_cand)) && (delta >= -16'sd1024) && (delta <= 16'sd1024);
  endfunction
  function automatic logic phase_same_f(
   input logic g_ref, input logic g_cand,
+  input logic v_ref, input logic v_cand,
   input logic signed [15:0] p_ref, input logic signed [15:0] p_cand
  );
   logic signed [15:0] delta;
   delta = p_cand - p_ref;
-  return g_ref && g_cand && (delta >= -16'sd1024) && (delta <= 16'sd1024);
+  return g_ref && g_cand && (!PAL_MODE || (v_ref == v_cand)) && (delta >= -16'sd1024) && (delta <= 16'sd1024);
  endfunction
  function automatic logic signed [8:0] clamp9_q3(input logic signed [15:0] v);
   if (v > 16'sd255) return 9'sd255;
@@ -460,16 +464,17 @@ module comb3d_board_line #(
  (* dont_retime *) logic signed [19:0] doc_yp_next, doc_yn_next;
  (* dont_retime *) logic signed [18:0] doc_cp_next, doc_cn_next;
  (* dont_retime *) logic doc_p_ok_next, doc_n_ok_next;
- (* dont_retime *) logic signed [19:0] doc_yp, doc_yn, doc_y_avg_r, doc_c_t2_r;
+ (* dont_retime *) logic signed [19:0] doc_yp, doc_yn, doc_c_t2_r, doc_y_oth_r, doc_c_dn0_r;
  (* dont_retime *) logic signed [18:0] doc_cp, doc_cn;
- (* dont_retime *) logic doc_p_ok, doc_n_ok, doc_cpn_ok_r, doc_achrom_r;
+ (* dont_retime *) logic doc_p_ok, doc_n_ok, doc_cpn_ok_r, doc_achrom_r, doc_c_t2_val_r, doc_oth_ok_r, doc_sh_ok_r, doc_1s_ok_r;
+ (* dont_retime *) logic [2:0] doc_w2_r, doc_wy_r, doc_wc_r;
  logic signed [19:0] ynr_ym1, ynr_yp1;
  logic signed [18:0] cnr_cm1, cnr_cp1;
  logic cnr_m1_ok, cnr_p1_ok;
 
  // DOC 2-stage registers (Stage 0 @ t=0 -> Stage 1 @ t=1 -> EMA update @ t=2) + shared supp0_r / pair_ok_r.
  logic [7:0] doc_ema_p, doc_ema_n;
- logic       doc_ema_upd_r;
+ logic       doc_ema_upd_r, doc_click_d1_r;
  logic [7:0] doc_dp8_r, doc_dn8_r;
  logic [4:0] doc_1s_d [0:3];
  logic [3:0] doc_clean_cnt;
@@ -1388,13 +1393,62 @@ module comb3d_board_line #(
      doc_yp        <= doc_yp_next;  doc_yn    <= doc_yn_next;
      doc_cp        <= doc_cp_next;  doc_cn    <= doc_cn_next;
      doc_p_ok      <= doc_p_ok_next; doc_n_ok <= doc_n_ok_next;
-     doc_y_avg_r   <= 20'((21'(doc_yp_next) + 21'(doc_yn_next) + 21'sd1) >>> 1);
-     doc_c_t2_r    <= 20'(-((20'(doc_cp_next) + 20'(doc_cn_next) + 20'sd1) >>> 1));
-     doc_cpn_ok_r  <= (doc_cp_next >= doc_cn_next)
-                      ? ((20'(doc_cp_next) - 20'(doc_cn_next)) <= 20'sd1024)
-                      : ((20'(doc_cn_next) - 20'(doc_cp_next)) <= 20'sd1024);
-     doc_achrom_r  <= (doc_cp_next >= -19'sd768) && (doc_cp_next <= 19'sd768) &&
-                      (doc_cn_next >= -19'sd768) && (doc_cn_next <= 19'sd768);
+     begin
+      logic        use_1s_p, use_1s_n, cpn_ok;
+      logic [6:0]  doc_ag;
+      logic [2:0]  w2, w1, wy, wc;
+      logic signed [19:0] y_avg_n, c_t2_n, c_sp_n, y_sp_n, y_dn_n, c_dn_n;
+      y_avg_n = 20'((21'(doc_yp_next) + 21'(doc_yn_next) + 21'sd1) >>> 1);
+      c_t2_n  = 20'(-((20'(doc_cp_next) + 20'(doc_cn_next) + 20'sd1) >>> 1));
+      cpn_ok  = (doc_cp_next >= doc_cn_next)
+                ? ((20'(doc_cp_next) - 20'(doc_cn_next)) <= 20'sd1024)
+                : ((20'(doc_cn_next) - 20'(doc_cp_next)) <= 20'sd1024);
+      doc_ag  = mot_sm_hd_x_nxt[19:13];
+      if (!doc_p_ok_next || !doc_n_ok_next || !doc_ag[6]) w2 = 3'd0;
+      else if (doc_ag[5:0] <= 6'd12)                      w2 = 3'd4;
+      else if (doc_ag[5:0] <= 6'd20)                      w2 = 3'd3;
+      else if (doc_ag[5:0] <= 6'd28)                      w2 = 3'd2;
+      else if (doc_ag[5:0] <= 6'd36)                      w2 = 3'd1;
+      else                                                w2 = 3'd0;
+      use_1s_p = doc_1s_d[3][4] && doc_p_ok_next;
+      use_1s_n = doc_1s_d[3][3] && doc_n_ok_next;
+      w1       = doc_1s_d[3][2:0];
+      c_sp_n   = next_in_ap_r ? 20'($signed(yc0_x_r[38:20])) : 20'sd0;
+      y_sp_n   = 20'($signed(orig_x_nxt[23:5])) - c_sp_n;
+      wy = 3'd0; wc = 3'd0;
+      y_dn_n = y_sp_n; c_dn_n = c_sp_n;
+      if (w2 >= 3'd2) begin
+       wy = w2; wc = (po_2_12_f && po_2_15_f) ? w2 : 3'd0;
+       y_dn_n = y_avg_n; c_dn_n = c_t2_n;
+      end else if (doc_clean_cnt >= 4'd8 && (use_1s_p || use_1s_n) && (w1 != 3'd0)) begin
+       wy = w1;
+       if (use_1s_p) begin
+        wc = po_2_12_f ? w1 : 3'd0; y_dn_n = doc_yp_next; c_dn_n = 20'(-20'(doc_cp_next));
+       end else begin
+        wc = po_2_15_f ? w1 : 3'd0; y_dn_n = doc_yn_next; c_dn_n = 20'(-20'(doc_cn_next));
+       end
+      end else if (w2 != 3'd0) begin
+       wy = w2; wc = (po_2_12_f && po_2_15_f) ? w2 : 3'd0;
+       y_dn_n = y_avg_n; c_dn_n = c_t2_n;
+      end
+      doc_c_t2_r     <= c_t2_n;
+      doc_cpn_ok_r   <= cpn_ok;
+      doc_c_t2_val_r <= doc_p_ok_next && doc_n_ok_next && po_2_12_f && po_2_15_f && cpn_ok;
+      doc_achrom_r   <= (doc_cp_next >= -19'sd768) && (doc_cp_next <= 19'sd768) &&
+                        (doc_cn_next >= -19'sd768) && (doc_cn_next <= 19'sd768);
+      doc_w2_r       <= w2;
+      doc_1s_ok_r    <= (doc_clean_cnt >= 4'd8) && (use_1s_p || use_1s_n) && (w1 >= 3'd3);
+      doc_wy_r       <= wy;
+      doc_wc_r       <= wc;
+      doc_ysp_r      <= y_sp_n;
+      doc_csp_r      <= c_sp_n;
+      doc_ydn_r      <= y_dn_n;
+      doc_c_dn0_r    <= c_dn_n;
+      doc_y_oth_r    <= use_1s_p ? doc_yn_next : doc_yp_next;
+      doc_oth_ok_r   <= use_1s_p ? doc_n_ok_next : doc_p_ok_next;
+      doc_sh_ok_r    <= next_in_ap_r && orig_x_nxt[26] && !orig_x_nxt[25] && orig_x_nxt[24] &&
+                        ((y_sp_n < 20'sd10880) || (y_dn_n < 20'sd10880));
+     end
     end
     default: aux_ra_r <= 8'hFF;
    endcase
@@ -1402,58 +1456,21 @@ module comb3d_board_line #(
 
    // --- DOC Stage 0 @ t == 0 (lightweight decision + supp0_r / pair_ok_r; NO blend4_20!) ---
    if (t == 4'd0) begin
-    logic in_ap, use_1s_p, use_1s_n, sh_ok, sh_boost, sh_click, sh_c_click, rep_c_click, sh_snow, d_act;
-    logic c_t2_valid, c_t2_achrom;
+    logic in_ap, sh_boost, sh_click, sh_c_click, rep_c_click, sh_snow, d_act;
     logic signed [21:0] sp_pay;
-    logic [6:0] doc_ag;
-    logic [2:0] w2, w1, wy, wc;
-    logic signed [19:0] c_sp_q7, y_sp_q7, y_dn_q7, c_dn_q7, c_t2_q7;
     logic signed [20:0] y_err_s, y_oth_s, c_err_s, c_t2_err_s;
     logic [20:0] y_err_abs, y_oth_abs, c_err_abs, c_t2_err_abs;
     logic [7:0]  y_err_half_q2;
-    logic oth_ok, v_same_sign, v_corrob_clk, v_corrob_snw;
+    logic v_same_sign, v_corrob_clk, v_corrob_snw;
     logic supp0, supp5, supp6;
 
     in_ap  = cur_in_ap_r;
-    sp_pay = in_ap ? (22'($signed(yc0_x_r[38:20])) <<< 2) : 22'sd0;
-    doc_ag = mot_sm_hd_x_r[19:13];
-    if (!doc_p_ok || !doc_n_ok || !doc_ag[6]) w2 = 3'd0;
-    else if (doc_ag[5:0] <= 6'd12)            w2 = 3'd4;
-    else if (doc_ag[5:0] <= 6'd20)            w2 = 3'd3;
-    else if (doc_ag[5:0] <= 6'd28)            w2 = 3'd2;
-    else if (doc_ag[5:0] <= 6'd36)            w2 = 3'd1;
-    else                                      w2 = 3'd0;
+    sp_pay = 22'(doc_csp_r) <<< 2;
 
-    use_1s_p = doc_1s_d[3][4] && doc_p_ok;
-    use_1s_n = doc_1s_d[3][3] && doc_n_ok;
-    w1       = doc_1s_d[3][2:0];
-    wy = 3'd0; wc = 3'd0;
-    c_sp_q7 = 20'($signed(sp_pay[21:2]));
-    y_sp_q7 = 20'($signed(orig_x_r[23:5])) - c_sp_q7;
-    c_t2_q7 = doc_c_t2_r;
-    y_dn_q7 = y_sp_q7; c_dn_q7 = c_sp_q7;
-    if (w2 >= 3'd2) begin
-     wy = w2; wc = (po_2_12_f && po_2_15_f) ? w2 : 3'd0;
-     y_dn_q7 = doc_y_avg_r;
-     c_dn_q7 = c_t2_q7;
-    end else if (doc_clean_cnt >= 4'd8 && (use_1s_p || use_1s_n) && (w1 != 3'd0)) begin
-     wy = w1;
-     if (use_1s_p) begin
-      wc = po_2_12_f ? w1 : 3'd0; y_dn_q7 = doc_yp; c_dn_q7 = 20'(-20'(doc_cp));
-     end else begin
-      wc = po_2_15_f ? w1 : 3'd0; y_dn_q7 = doc_yn; c_dn_q7 = 20'(-20'(doc_cn));
-     end
-    end else if (w2 != 3'd0) begin
-     wy = w2; wc = (po_2_12_f && po_2_15_f) ? w2 : 3'd0;
-     y_dn_q7 = doc_y_avg_r;
-     c_dn_q7 = c_t2_q7;
-    end
-
-    y_err_s       = 21'(y_sp_q7) - 21'(y_dn_q7);
+    y_err_s       = 21'(doc_ysp_r) - 21'(doc_ydn_r);
     y_err_abs     = y_err_s[20] ? 21'(-y_err_s) : 21'(y_err_s);
-    y_oth_s       = 21'(y_sp_q7) - 21'(use_1s_p ? doc_yn : doc_yp);
+    y_oth_s       = 21'(doc_ysp_r) - 21'(doc_y_oth_r);
     y_oth_abs     = y_oth_s[20] ? 21'(-y_oth_s) : 21'(y_oth_s);
-    oth_ok        = use_1s_p ? doc_n_ok : doc_p_ok;
     // Vertical corroboration: same-field y-1/y+1 excess must match BOTH sign and >= 50% of
     // |y - donor| (Q7>>6 = half-magnitude in Q2), so 4..10 IRE FM noise on a fast-moving object
     // (where |y - donor| = 30+ IRE) can never punch 1-px black/white specks!
@@ -1461,23 +1478,18 @@ module comb3d_board_line #(
     v_same_sign   = (vexc_x_r != 9'sd0) && (vexc_x_r[8] == y_err_s[20]);
     v_corrob_clk  = v_same_sign && (vexc_abs_r > 8'd16) && (vexc_abs_r >= y_err_half_q2);
     v_corrob_snw  = v_same_sign && (vexc_abs_r > 8'd6)  && (vexc_abs_r >= y_err_half_q2);
-    sh_ok         = in_ap && orig_x_r[26] && !orig_x_r[25] && orig_x_r[24] &&
-                    ((y_sp_q7 < 20'sd10880) || (y_dn_q7 < 20'sd10880));
-    sh_boost      = sh_ok && (w2 >= 3'd3);
-    sh_click      = sh_ok && v_corrob_clk && (y_err_abs > 21'd512) &&
-                    ((w2 >= 3'd2) || (doc_clean_cnt >= 4'd8 && (use_1s_p || use_1s_n) && (w1 >= 3'd3) &&
-                                      (!oth_ok || y_oth_abs > 21'd512)));
-    c_err_s       = 21'(c_sp_q7) - 21'(c_dn_q7);
+    sh_boost      = doc_sh_ok_r && (doc_w2_r >= 3'd3);
+    sh_click      = doc_sh_ok_r && v_corrob_clk && (y_err_abs > 21'd512) &&
+                    ((doc_w2_r >= 3'd2) || (doc_1s_ok_r && (!doc_oth_ok_r || y_oth_abs > 21'd512)));
+    c_err_s       = 21'(doc_csp_r) - 21'(doc_c_dn0_r);
     c_err_abs     = c_err_s[20] ? 21'(-c_err_s) : 21'(c_err_s);
-    c_t2_err_s    = 21'(c_sp_q7) - 21'(c_t2_q7);
+    c_t2_err_s    = 21'(doc_csp_r) - 21'(doc_c_t2_r);
     c_t2_err_abs  = c_t2_err_s[20] ? 21'(-c_t2_err_s) : 21'(c_t2_err_s);
-    c_t2_valid    = doc_p_ok && doc_n_ok && po_2_12_f && po_2_15_f && doc_cpn_ok_r;
-    c_t2_achrom   = doc_achrom_r;
     // Shallow-fade chroma click: RF power dipped (< 19/32), both t+-2 donors are phase-opposite
     // and agree in luma (w2 >= 3) and chroma (|doc_cp - doc_cn| <= 8 IRE), yet spatial chroma
     // jumped by > 12 IRE (1536 Q7). Replaces corrupt chroma cleanly while preserving luma.
     sh_c_click    = in_ap && orig_x_r[26] && !orig_x_r[25] && orig_x_r[24] &&
-                    (w2 >= 3'd3) && po_2_12_f && po_2_15_f &&
+                    (doc_w2_r >= 3'd3) && po_2_12_f && po_2_15_f &&
                     doc_cpn_ok_r && (c_err_abs > 21'd1536);
     // Moving-dropout chroma click:
     //  - Deep dropout / 1-fsc bridged pixel (orig_x_r[25]==1) where motion left wc < 4, yet t+-2
@@ -1485,22 +1497,19 @@ module comb3d_board_line #(
     //  - Moving shallow fade (orig_x_r[26]==1, w2 < 3) where t+-2 donors are near-achromatic
     //    (|doc_cp|, |doc_cn| <= 6 IRE) while spatial chroma jumped > 16 IRE (2048 Q7).
     // Replaces only corrupt chroma with c_t2_q7 (luma weight wy untouched -> zero motion ghosting).
-    rep_c_click   = in_ap && orig_x_r[24] && c_t2_valid && (
-                    (orig_x_r[25] && (wc < 3'd4) && (c_t2_err_abs > 21'd1536)) ||
-                    (orig_x_r[26] && !orig_x_r[25] && (w2 < 3'd3) && c_t2_achrom && (c_t2_err_abs > 21'd2048)));
+    rep_c_click   = in_ap && orig_x_r[24] && doc_c_t2_val_r && (
+                    (orig_x_r[25] && (doc_wc_r < 3'd4) && (c_t2_err_abs > 21'd1536)) ||
+                    (orig_x_r[26] && !orig_x_r[25] && (doc_w2_r < 3'd3) && doc_achrom_r && (c_t2_err_abs > 21'd2048)));
     sh_snow       = sh_boost && v_corrob_snw && (y_err_abs > 21'd192) && !sh_click;
-    d_act     = in_ap && orig_x_r[24] && ((orig_x_r[25] && (wy != 3'd0)) || sh_click || sh_snow || sh_c_click || rep_c_click);
+    d_act     = in_ap && orig_x_r[24] && ((orig_x_r[25] && (doc_wy_r != 3'd0)) || sh_click || sh_snow || sh_c_click || rep_c_click);
 
     doc_active_r    <= d_act;
     shallow_click_r <= sh_click || sh_c_click || rep_c_click;
     shallow_snow_r  <= sh_snow;
     shallow_boost_r <= sh_boost;
-    doc_wyeff_r     <= ((sh_c_click || rep_c_click) && !sh_click && !sh_snow && !(orig_x_r[25] && (wy != 3'd0))) ? 3'd0 : (sh_snow ? 3'd2 : wy);
-    doc_wceff_r     <= rep_c_click ? 3'd4 : (sh_snow ? ((po_2_12_f && po_2_15_f) ? 3'd2 : 3'd0) : wc);
-    doc_ysp_r       <= y_sp_q7;
-    doc_csp_r       <= c_sp_q7;
-    doc_ydn_r       <= y_dn_q7;
-    doc_cdn_r       <= rep_c_click ? c_t2_q7 : c_dn_q7;
+    doc_wyeff_r     <= ((sh_c_click || rep_c_click) && !sh_click && !sh_snow && !(orig_x_r[25] && (doc_wy_r != 3'd0))) ? 3'd0 : (sh_snow ? 3'd2 : doc_wy_r);
+    doc_wceff_r     <= rep_c_click ? 3'd4 : (sh_snow ? ((po_2_12_f && po_2_15_f) ? 3'd2 : 3'd0) : doc_wc_r);
+    doc_cdn_r       <= rep_c_click ? doc_c_t2_r : doc_c_dn0_r;
 
     supp0 = (cur_x >= 13'sd1 && cur_x < WIDTH - 1) && b0_x_r[21] && low0_x_r[21];
     supp5 = (cur_x >= 13'sd1 && cur_x < WIDTH - 1) && b5_x_r[21] && low5_x_r[21];
@@ -2010,7 +2019,7 @@ module comb3d_board_line #(
    for (int j = 0; j < 6; j++) begin hd_y_sr[j] <= 12'sd0; hd_yd_d[j] <= 12'sd0; end
    for (int j = 0; j < 8; j++) hd_g4_d[j] <= 4'd0;
    hd_y_ok <= 6'd0; hd_dcv_prev <= 12'd0; hd_ok_d <= 4'd0;
-   doc_ema_p <= 8'd128; doc_ema_n <= 8'd128; doc_ema_upd_r <= 1'b0; doc_clean_cnt <= 4'd0; doc_cooldown <= 3'd0;
+   doc_ema_p <= 8'd128; doc_ema_n <= 8'd128; doc_ema_upd_r <= 1'b0; doc_click_d1_r <= 1'b0; doc_clean_cnt <= 4'd0; doc_cooldown <= 3'd0;
    for (int j = 0; j < 4; j++) doc_1s_d[j] <= 5'd0;
    c1_v <= 1'b0; c1_diff_we <= 1'b0; c2_v <= 1'b0; c2_diff_we <= 1'b0; c3_v <= 1'b0; c4_v <= 1'b0; c5_v <= 1'b0;
    p1_valid_r <= 1'b0; p2_valid_r <= 1'b0; out_v_f <= 1'b0;
@@ -2196,11 +2205,13 @@ module comb3d_board_line #(
     vlp_n_good_r    <= s3_lgood && po_15_14_f && po_15_16_f;
    end
 
-   // DOC 1-sided film-cadence EMA update (pipelined: abs/clamp @ t == 1, EMA @ t == 2)
+   // DOC 1-sided film-cadence EMA update (pipelined: click latch @ t == 1, abs/clamp @ t == 2, EMA @ t == 3)
    if (t == 4'd1) begin
+    doc_click_d1_r <= orig_x_r[25] || shallow_click_r;
+   end else if (t == 4'd2) begin
     doc_ema_upd_r <= 1'b0;
     if (cur_in_ap_r) begin
-     if (orig_x_r[25] || shallow_click_r) begin
+     if (doc_click_d1_r) begin
       doc_cooldown <= 3'd4;
      end else if (doc_cooldown != 3'd0) begin
       doc_cooldown <= doc_cooldown - 3'd1;
@@ -2234,7 +2245,7 @@ module comb3d_board_line #(
       doc_ema_upd_r <= 1'b1;
      end
     end
-   end else if (t == 4'd2 && doc_ema_upd_r) begin
+   end else if (t == 4'd3 && doc_ema_upd_r) begin
     if (doc_clean_cnt == 4'd0) begin
      doc_ema_p <= doc_dp8_r; doc_ema_n <= doc_dn8_r;
     end else begin
@@ -2274,29 +2285,29 @@ module comb3d_board_line #(
    out_reg_v <= 1'b0; out_reg_y <= 26'sd0; out_reg_c <= 25'sd0; out_reg_good <= 1'b0;
    out_reg_pixel <= 10'd0; out_reg_dec <= 85'd0; out_reg_hd <= 7'sd0;
    f_clear <= 1'b1; f_en <= 1'b0; f_micro <= 2'd0;
-   po_2_1   <= phase_opp_f(row_phase_good[2],  row_phase_good[1],  row_phase[2],  row_phase[1]);
-   po_2_3   <= phase_opp_f(row_phase_good[2],  row_phase_good[3],  row_phase[2],  row_phase[3]);
-   po_2_6   <= phase_opp_f(row_phase_good[2],  row_phase_good[6],  row_phase[2],  row_phase[6]);
-   po_2_9   <= phase_opp_f(row_phase_good[2],  row_phase_good[9],  row_phase[2],  row_phase[9]);
-   po_2_12  <= phase_opp_f(row_phase_good[2],  row_phase_good[12], row_phase[2],  row_phase[12]);
-   po_2_15  <= phase_opp_f(row_phase_good[2],  row_phase_good[15], row_phase[2],  row_phase[15]);
-   ps_2_6   <= phase_same_f(row_phase_good[2], row_phase_good[6],  row_phase[2],  row_phase[6]);
-   ps_2_9   <= phase_same_f(row_phase_good[2], row_phase_good[9],  row_phase[2],  row_phase[9]);
-   ps_2_12  <= phase_same_f(row_phase_good[2], row_phase_good[12], row_phase[2],  row_phase[12]);
-   ps_2_15  <= phase_same_f(row_phase_good[2], row_phase_good[15], row_phase[2],  row_phase[15]);
-   po_12_11 <= phase_opp_f(row_phase_good[12], row_phase_good[11], row_phase[12], row_phase[11]);
-   po_12_13 <= phase_opp_f(row_phase_good[12], row_phase_good[13], row_phase[12], row_phase[13]);
-   po_15_14 <= phase_opp_f(row_phase_good[15], row_phase_good[14], row_phase[15], row_phase[14]);
-   po_15_16 <= phase_opp_f(row_phase_good[15], row_phase_good[16], row_phase[15], row_phase[16]);
-   pair_phase_ok_r <= phase_opp_f(row_phase_good[2], row_phase_good[12], row_phase[2], row_phase[12]) &&
-                      phase_opp_f(row_phase_good[2], row_phase_good[15], row_phase[2], row_phase[15]);
+   po_2_1   <= phase_opp_f(row_phase_good[2],  row_phase_good[1],  row_vswitch[2],  row_vswitch[1],  row_phase[2],  row_phase[1]);
+   po_2_3   <= phase_opp_f(row_phase_good[2],  row_phase_good[3],  row_vswitch[2],  row_vswitch[3],  row_phase[2],  row_phase[3]);
+   po_2_6   <= phase_opp_f(row_phase_good[2],  row_phase_good[6],  row_vswitch[2],  row_vswitch[6],  row_phase[2],  row_phase[6]);
+   po_2_9   <= phase_opp_f(row_phase_good[2],  row_phase_good[9],  row_vswitch[2],  row_vswitch[9],  row_phase[2],  row_phase[9]);
+   po_2_12  <= phase_opp_f(row_phase_good[2],  row_phase_good[12], row_vswitch[2],  row_vswitch[12], row_phase[2],  row_phase[12]);
+   po_2_15  <= phase_opp_f(row_phase_good[2],  row_phase_good[15], row_vswitch[2],  row_vswitch[15], row_phase[2],  row_phase[15]);
+   ps_2_6   <= phase_same_f(row_phase_good[2], row_phase_good[6],  row_vswitch[2],  row_vswitch[6],  row_phase[2],  row_phase[6]);
+   ps_2_9   <= phase_same_f(row_phase_good[2], row_phase_good[9],  row_vswitch[2],  row_vswitch[9],  row_phase[2],  row_phase[9]);
+   ps_2_12  <= phase_same_f(row_phase_good[2], row_phase_good[12], row_vswitch[2],  row_vswitch[12], row_phase[2],  row_phase[12]);
+   ps_2_15  <= phase_same_f(row_phase_good[2], row_phase_good[15], row_vswitch[2],  row_vswitch[15], row_phase[2],  row_phase[15]);
+   po_12_11 <= phase_opp_f(row_phase_good[12], row_phase_good[11], row_vswitch[12], row_vswitch[11], row_phase[12], row_phase[11]);
+   po_12_13 <= phase_opp_f(row_phase_good[12], row_phase_good[13], row_vswitch[12], row_vswitch[13], row_phase[12], row_phase[13]);
+   po_15_14 <= phase_opp_f(row_phase_good[15], row_phase_good[14], row_vswitch[15], row_vswitch[14], row_phase[15], row_phase[14]);
+   po_15_16 <= phase_opp_f(row_phase_good[15], row_phase_good[16], row_vswitch[15], row_vswitch[16], row_phase[15], row_phase[16]);
+   pair_phase_ok_r <= phase_opp_f(row_phase_good[2], row_phase_good[12], row_vswitch[2], row_vswitch[12], row_phase[2], row_phase[12]) &&
+                      phase_opp_f(row_phase_good[2], row_phase_good[15], row_vswitch[2], row_vswitch[15], row_phase[2], row_phase[15]);
    ref_phase_s <= {
-    phase_opp_f(row_phase_good[2], row_phase_good[15], row_phase[2], row_phase[15]),
-    phase_opp_f(row_phase_good[2], row_phase_good[12], row_phase[2], row_phase[12]),
-    phase_opp_f(row_phase_good[2], row_phase_good[9],  row_phase[2], row_phase[9]),
-    phase_opp_f(row_phase_good[2], row_phase_good[6],  row_phase[2], row_phase[6]),
-    phase_opp_f(row_phase_good[2], row_phase_good[3],  row_phase[2], row_phase[3]),
-    phase_opp_f(row_phase_good[2], row_phase_good[1],  row_phase[2], row_phase[1]),
+    phase_opp_f(row_phase_good[2], row_phase_good[15], row_vswitch[2], row_vswitch[15], row_phase[2], row_phase[15]),
+    phase_opp_f(row_phase_good[2], row_phase_good[12], row_vswitch[2], row_vswitch[12], row_phase[2], row_phase[12]),
+    phase_opp_f(row_phase_good[2], row_phase_good[9],  row_vswitch[2], row_vswitch[9],  row_phase[2], row_phase[9]),
+    phase_opp_f(row_phase_good[2], row_phase_good[6],  row_vswitch[2], row_vswitch[6],  row_phase[2], row_phase[6]),
+    phase_opp_f(row_phase_good[2], row_phase_good[3],  row_vswitch[2], row_vswitch[3],  row_phase[2], row_phase[3]),
+    phase_opp_f(row_phase_good[2], row_phase_good[1],  row_vswitch[2], row_vswitch[1],  row_phase[2], row_phase[1]),
     1'b1
    };
    row_valid_r       <= row_valid;
