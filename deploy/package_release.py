@@ -83,6 +83,7 @@ UI_HPS_PY = (
     "rf_extent.py",
     "rf_snapshot.py",
     "rf_source_owner.py",
+    "teletext_decoder.py",
     "vbi_decoder.py",
     "video_loops.py",
     "web_assets.py",

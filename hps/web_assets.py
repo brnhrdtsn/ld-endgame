@@ -121,7 +121,7 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <div class="side"><section id="osd-section" hidden><h2>On-screen display</h2>
 <div id="osd-setting" hidden><label class="check"><input type="checkbox" id="video-osd" disabled>Show HDMI status overlay</label>
 <p id="osd-status" class="feedback" role="status"></p></div>
-<div class="setting" id="cc-setting" hidden><label for="video-cc">Closed captions (Line 21 CEA-608)</label>
+<div class="setting" id="cc-setting" hidden><label id="cc-label" for="video-cc">Closed captions (Line 21 CEA-608)</label>
 <select id="video-cc" disabled><option value="off">Off</option><option value="cc1">CC1 (Primary)</option>
 <option value="cc2">CC2 (Secondary)</option><option value="cc3">CC3 (Field 2)</option><option value="cc4">CC4 (Field 2)</option></select>
 <p id="cc-status" class="feedback" role="status"></p></div></section>
@@ -1051,12 +1051,39 @@ el('video-osd').addEventListener('change',async()=>{
   finally{osdRevision++;osdBusy=false;box.disabled=!token;}
   await refresh();
 });
+const CC_OPTS=[['off','Off'],['cc1','CC1 (Primary)'],['cc2','CC2 (Secondary)'],['cc3','CC3 (Field 2)'],['cc4','CC4 (Field 2)']];
+const TTX_OPTS=[['off','Off'],['auto','Auto (Subtitle Page)'],['888','Page 888 (UK / EU Standard)'],['889','Page 889'],['777','Page 777 (DE / AT / CH)'],['150','Page 150 (ARD / ZDF)'],['199','Page 199 (Nordic)'],['699','Page 699']];
+function syncCcOptions(isTtx){
+  const sel=el('video-cc'), lbl=el('cc-label'), std=isTtx?'teletext':'cea608';
+  if(lbl)lbl.textContent=isTtx?'Teletext subtitles (PAL WST / Page 888)':'Closed captions (Line 21 CEA-608)';
+  if(sel.dataset.std===std)return;
+  sel.dataset.std=std;
+  sel.innerHTML='';
+  for(const [val,txt] of (isTtx?TTX_OPTS:CC_OPTS)){
+    const o=document.createElement('option');o.value=val;o.textContent=txt;sel.appendChild(o);
+  }
+}
 function showCc(state){
   const wrap=el('cc-setting'), sel=el('video-cc'), st=el('cc-status');
   if(!state){wrap.hidden=true;return;}
   wrap.hidden=false;
+  const isTtx=(state.standard==='teletext')||isPalCore(activeCore);
+  syncCcOptions(isTtx);
   sel.disabled=!token||ccBusy;sel.value=state.mode||'off';
   if(ccError){st.textContent=ccError;return;}
+  if(isTtx){
+    if(state.mode==='off'){
+      st.textContent=state.present?'PAL WST Teletext detected (currently off).':'Off.';
+    }else if(state.enabled_requested!==state.enabled_applied){
+      st.textContent='Enabling Teletext '+(state.mode==='auto'?'Auto':'P'+state.mode)+' at next frame…';
+    }else{
+      const pg=state.active_page?('P'+state.active_page):(state.mode==='auto'?'Auto':'P'+state.mode);
+      const prev=(state.lines&&state.lines.length)?(' · '+state.lines[state.lines.length-1]):'';
+      const found=(state.subtitle_pages&&state.subtitle_pages.length)?(' (sub: '+state.subtitle_pages.map(p=>'P'+p).join(', ')+')'):'';
+      st.textContent=state.present?(pg+' active'+found+prev):(pg+' enabled · waiting for PAL Teletext');
+    }
+    return;
+  }
   if(state.mode==='off'){
     st.textContent=state.present?'Line 21 CC signal detected (currently off).':'Off.';
   }else if(state.enabled_requested!==state.enabled_applied){
@@ -1067,16 +1094,16 @@ function showCc(state){
   }
 }
 el('video-cc').addEventListener('change',async()=>{
-  const sel=el('video-cc'), mode=sel.value;
+  const sel=el('video-cc'), mode=sel.value, isTtx=sel.dataset.std==='teletext'||isPalCore(activeCore);
   ccRevision++;ccBusy=true;ccError='';sel.disabled=true;
-  el('cc-status').textContent=mode==='off'?'Disabling captions…':'Enabling '+mode.toUpperCase()+'…';
+  el('cc-status').textContent=mode==='off'?(isTtx?'Disabling Teletext…':'Disabling captions…'):(isTtx?('Enabling Teletext '+(mode==='auto'?'Auto':'P'+mode)+'…'):('Enabling '+mode.toUpperCase()+'…'));
   try{
     const r=await fetch('/api/video-cc',{method:'POST',
       headers:{'Content-Type':'application/json','X-Endgame-Token':token},
       body:JSON.stringify({mode})});
     if(!r.ok)throw Error();
     showCc(await r.json());
-  }catch(e){ccError='Could not change closed captions.';}
+  }catch(e){ccError=isTtx?'Could not change Teletext subtitles.':'Could not change closed captions.';}
   finally{ccRevision++;ccBusy=false;sel.disabled=!token;}
   await refresh();
 });

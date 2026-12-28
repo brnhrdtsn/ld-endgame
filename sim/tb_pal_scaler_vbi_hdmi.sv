@@ -363,13 +363,67 @@ module tb_pal_s3_vbi_hdmi;
         .valid_mask(vbi_vmask), .field_seq(vbi_fseq)
     );
 
+    logic cc_pop = 1'b0;
     vbi_cc_wss_decoder #(.PAL_MODE(1'b1)) u_wss (
         .clk(core_clk), .reset,
         .in_valid(vbi_valid), .in_ready(1'b1), .in_good(vbi_good), .in_known(vbi_known),
         .in_parity(vbi_parity), .in_slot(vbi_slot), .in_pixel(vbi_pixel), .in_sample(vbi_sample),
-        .in_repaired(vbi_rep), .cc_pop(1'b0),
+        .in_repaired(vbi_rep), .cc_pop(cc_pop),
         .cc_word, .wss_word, .ped_word, .do_word
     );
+
+    function automatic logic [7:0] ham84_enc(input logic [3:0] d);
+        logic p1, p2, p3, p4;
+        p1 = 1'b1 ^ d[0] ^ d[2] ^ d[3];
+        p2 = 1'b1 ^ d[0] ^ d[1] ^ d[3];
+        p3 = 1'b1 ^ d[0] ^ d[1] ^ d[2];
+        p4 = 1'b1 ^ p1 ^ d[0] ^ p2 ^ d[1] ^ p3 ^ d[2] ^ d[3];
+        return {d[3], p4, d[2], p3, d[1], p2, d[0], p1};
+    endfunction
+
+    function automatic logic [7:0] odd_par_enc(input logic [6:0] ch);
+        return {~(^ch), ch};
+    endfunction
+
+    task automatic send_pal_ttx_line(
+        input bit         par,
+        input int         slot_i,
+        input logic [7:0] pkt42 [0:41],
+        input real        start_px,
+        input real        bit_smp,
+        input real        amp_ire
+    );
+        logic [7:0] full45 [0:44];
+        real raw_s [0:1019];
+        full45[0] = 8'h55; full45[1] = 8'h55; full45[2] = 8'h27;
+        for (int i = 0; i < 42; i++) full45[3 + i] = pkt42[i];
+        // Generate ideal NRZ at exact sub-sample start_px & bit_smp, then apply 3-tap [0.25,0.5,0.25] LPF (~5.6 MHz)
+        for (int px = 0; px < 1020; px++) begin
+            real rel;
+            int bi;
+            rel = real'(px) - start_px;
+            raw_s[px] = 0.0;
+            if (rel >= 0.0) begin
+                bi = int'($floor(rel / bit_smp));
+                if (bi >= 0 && bi < 360) begin
+                    raw_s[px] = full45[bi >> 3][bi & 7] ? amp_ire : 0.0;
+                end
+            end
+        end
+        for (int px = 0; px < 1020; px++) begin
+            real s0, s1, s2, ire;
+            s0 = (px > 0)    ? raw_s[px - 1] : 0.0;
+            s1 = raw_s[px];
+            s2 = (px < 1019) ? raw_s[px + 1] : 0.0;
+            ire = 0.25 * s0 + 0.50 * s1 + 0.25 * s2;
+            vbi_valid  <= 1'b1; vbi_good <= 1'b1; vbi_known <= 1'b1; vbi_parity <= par; vbi_rep <= 1'b0;
+            vbi_slot   <= 9'(slot_i); vbi_pixel <= 10'(px);
+            vbi_sample <= 24'(signed'(int'($rtoi(ire * 4096.0))));
+            @(posedge core_clk);
+        end
+        vbi_valid <= 1'b0;
+        @(posedge core_clk);
+    endtask
 
     task automatic send_pal_philips_line(input bit par, input int slot_i, input logic [23:0] word24, input bit blank_line);
         for (int px = 0; px < 1020; px++) begin
@@ -578,6 +632,94 @@ module tb_pal_s3_vbi_hdmi;
         if (do_word[15:0] < 16'd1) begin
             $error("PAL extended active dropout window missed dropout: do_word=0x%06x", do_word);
             $fatal(1);
+        end
+
+        // WST Teletext (6.9375 Mbit/s NRZ) verification:
+        // 1. Verify zero false triggers from Philips VBI (slots 15..17) or Line 23 WSS!
+        if (cc_word[17] !== 1'b0) begin
+            $error("WST Teletext false trigger before any Teletext line: cc_word=0x%06x", cc_word);
+            $fatal(1);
+        end
+        begin : test_wst_teletext
+            logic [7:0] p_bad [0:41];
+            logic [7:0] p0    [0:41];
+            logic [7:0] p20   [0:41];
+            string      msg;
+            logic [16:0] got_w;
+            // 2. Corrupted 2-bit MRAG must be rejected cleanly (0 FIFO pushes)
+            for (int i = 0; i < 42; i++) p_bad[i] = 8'h20;
+            p_bad[0] = ham84_enc(4'h0) ^ 8'h03; // 2-bit error in MRAG0 -> uncorrectable!
+            p_bad[1] = ham84_enc(4'h0);
+            send_pal_ttx_line(1'b0, 19, p_bad, 81.37, 2.556321, 66.0);
+            repeat (5) @(posedge core_clk);
+            if (cc_word[17] !== 1'b0) begin
+                $error("WST Teletext accepted 2-bit corrupted MRAG: cc_word=0x%06x", cc_word);
+                $fatal(1);
+            end
+
+            // 3. Valid Page 888 Packet 0 (mag=0 [8], row=0, page=88, C4=1 erase, C6=1 subtitle)
+            //    with fractional start_px=81.37, +400 ppm drift (2.55734 smp/bit), 5.6 MHz LPF, 58 IRE!
+            p0[0] = ham84_enc(4'b0_000); // mag 8 (0), row bit0 = 0
+            p0[1] = ham84_enc(4'd0);     // row bits 4..1 = 0
+            p0[2] = ham84_enc(4'd8);     // page units = 8
+            p0[3] = ham84_enc(4'd8);     // page tens  = 8
+            p0[4] = ham84_enc(4'd0);     // S1
+            p0[5] = ham84_enc(4'b1_000); // S2=0, C4=1 (Erase)
+            p0[6] = ham84_enc(4'd0);     // S3
+            p0[7] = ham84_enc(4'b1_0_00);// S4=0, C5=0, C6=1 (Subtitle!)
+            p0[8] = ham84_enc(4'b0001);  // C7=1 (Suppress header)
+            p0[9] = ham84_enc(4'd0);     // C11..C14 = 0 (English)
+            for (int i = 10; i < 42; i++) p0[i] = odd_par_enc(7'h20);
+            send_pal_ttx_line(1'b0, 19, p0, 81.37, 2.55734, 58.0);
+
+            // 4. Valid Page 888 Packet 20 (mag=0 [8], row=20, boxed subtitle "TELETEXT 888 WORKS!")
+            //    with different start offset 87.82, -400 ppm drift (2.55530 smp/bit), 66 IRE!
+            p20[0] = ham84_enc(4'b0_000); // mag 8 (0), row bit0 = 0 (20 = 5'b10100)
+            p20[1] = ham84_enc(4'b1010);  // row bits 4..1 = 10 -> row 20
+            for (int i = 2; i < 42; i++) p20[i] = odd_par_enc(7'h20);
+            p20[2] = odd_par_enc(7'h0B);  // Start Box
+            p20[3] = odd_par_enc(7'h0B);  // Start Box
+            msg = "TELETEXT 888 WORKS!";
+            for (int i = 0; i < msg.len(); i++) p20[4 + i] = odd_par_enc(msg[i][6:0]);
+            p20[4 + msg.len()]     = odd_par_enc(7'h0A); // End Box
+            p20[4 + msg.len() + 1] = odd_par_enc(7'h0A); // End Box
+            send_pal_ttx_line(1'b0, 20, p20, 87.82, 2.55530, 66.0);
+            repeat (10) @(posedge core_clk);
+
+            if (!cc_word[18] || !cc_word[17] || !cc_word[19]) begin
+                $error("WST Teletext FIFO/present flags wrong after 2 packets: cc_word=0x%06x", cc_word);
+                $fatal(1);
+            end
+            // Pop all 42 words (21 for p0 + 21 for p20) and verify 0-bit errors across all 84 bytes!
+            for (int wi = 0; wi < 42; wi++) begin
+                logic [16:0] exp_w;
+                int p_idx;
+                if (!cc_word[17]) begin
+                    $error("WST Teletext FIFO underflow at word %0d", wi);
+                    $fatal(1);
+                end
+                got_w = cc_word[16:0];
+                if (wi < 21) begin
+                    p_idx = wi;
+                    exp_w = {(p_idx == 0), p0[2*p_idx + 1], p0[2*p_idx]};
+                end else begin
+                    p_idx = wi - 21;
+                    exp_w = {(p_idx == 0), p20[2*p_idx + 1], p20[2*p_idx]};
+                end
+                if (got_w !== exp_w) begin
+                    $error("WST Teletext word %0d mismatch: got 0x%05x exp 0x%05x", wi, got_w, exp_w);
+                    $fatal(1);
+                end
+                cc_pop <= 1'b1;
+                @(posedge core_clk);
+                cc_pop <= 1'b0;
+                @(posedge core_clk);
+            end
+            if (cc_word[17] !== 1'b0) begin
+                $error("WST Teletext FIFO not empty after draining 42 words: cc_word=0x%06x", cc_word);
+                $fatal(1);
+            end
+            $display("[PAL WST Teletext] 2x42B Page 888 packets (5.6MHz LPF + +-400ppm + frac offset) 0-bit err + bad-MRAG rejected!");
         end
 
         // ADV7513 PAL VIC 19 (0x13) + runtime 4:3 -> 16:9 AVI

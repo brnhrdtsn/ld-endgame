@@ -21,6 +21,7 @@ import time
 from urllib.parse import urlsplit
 from hps.audio_selection import SOURCES
 from hps.cea608_decoder import CC_MODES, Cea608Decoder, parse_video_cc_sysfs
+from hps.teletext_decoder import TTX_MODES, TeletextDecoder
 from hps.disc_health import AutoIre0Controller, DiscHealthLogger, parse_video_health_sysfs
 from hps.osd_renderer import render_osd_payload
 from hps.rf_eq_solver import RfEqAutoController, parse_video_rf_eq_sysfs, rho_db_to_b5_slope
@@ -133,6 +134,7 @@ class Settings:
         self.b5_wiener = 0
         self.osd = False
         self.cc_mode = "off"
+        self.ttx_mode = "off"
         self.auto_squeeze = True
         self.edge_mask = 0
         if self.path.exists():
@@ -169,6 +171,7 @@ class Settings:
             self.b5_wiener = data.get("b5_wiener", 0)
             self.osd = data.get("osd", False)
             self.cc_mode = data.get("cc_mode", "off")
+            self.ttx_mode = data.get("ttx_mode", "off")
             self.auto_squeeze = data.get("auto_squeeze", True)
             self.edge_mask = data.get("edge_mask", 0)
             if self.analog_resampler not in RESAMPLERS:
@@ -224,12 +227,14 @@ class Settings:
                 raise ValueError("Invalid saved OSD mode")
             if self.cc_mode not in CC_MODES:
                 raise ValueError("Invalid saved closed captions mode")
+            if self.ttx_mode not in TTX_MODES:
+                raise ValueError("Invalid saved teletext mode")
             if type(self.auto_squeeze) is not bool:
                 raise ValueError("Invalid saved auto-squeeze mode")
             if type(self.edge_mask) is not int or self.edge_mask not in EDGE_MASK_MODES:
                 raise ValueError("Invalid saved overscan edge mask mode")
 
-    def save(self, preference=None, *, resampler=None, analog_resampler=None, ac3_output=None, dts_output=None, analog_cx=None, analog_channel=None, lip_sync_ms=None, zoom_mode=None, zoom_vstart=None, zoom_vstart_pal=None, direct480_scan=None, direct480_hmode=None, direct480_aspect=None, dnr_y=None, dnr_c=None, dehalo=None, cti=None, rf_mtf=None, ire0=None, ire0_auto=None, rf_eq=None, fm_wb=None, rfsic=None, yc_align=None, asym_iq=None, cfl=None, b5_wiener=None, osd=None, cc_mode=None, auto_squeeze=None, edge_mask=None):
+    def save(self, preference=None, *, resampler=None, analog_resampler=None, ac3_output=None, dts_output=None, analog_cx=None, analog_channel=None, lip_sync_ms=None, zoom_mode=None, zoom_vstart=None, zoom_vstart_pal=None, direct480_scan=None, direct480_hmode=None, direct480_aspect=None, dnr_y=None, dnr_c=None, dehalo=None, cti=None, rf_mtf=None, ire0=None, ire0_auto=None, rf_eq=None, fm_wb=None, rfsic=None, yc_align=None, asym_iq=None, cfl=None, b5_wiener=None, osd=None, cc_mode=None, ttx_mode=None, auto_squeeze=None, edge_mask=None):
         if analog_resampler is not None and analog_resampler not in RESAMPLERS:
             raise ValueError("Unknown analog resampler")
         if resampler is not None and resampler not in RESAMPLERS:
@@ -284,6 +289,8 @@ class Settings:
             raise ValueError("Unknown OSD mode")
         if cc_mode is not None and cc_mode not in CC_MODES:
             raise ValueError("Unknown closed captions mode")
+        if ttx_mode is not None and ttx_mode not in TTX_MODES:
+            raise ValueError("Unknown teletext mode")
         if auto_squeeze is not None and type(auto_squeeze) is not bool:
             raise ValueError("Unknown auto-squeeze mode")
         if edge_mask is not None and (type(edge_mask) is not int or edge_mask not in EDGE_MASK_MODES):
@@ -319,6 +326,7 @@ class Settings:
             b5_wiener = self.b5_wiener if b5_wiener is None else b5_wiener
             osd = self.osd if osd is None else osd
             cc_mode = self.cc_mode if cc_mode is None else cc_mode
+            ttx_mode = self.ttx_mode if ttx_mode is None else ttx_mode
             auto_squeeze = self.auto_squeeze if auto_squeeze is None else auto_squeeze
             edge_mask = self.edge_mask if edge_mask is None else edge_mask
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -336,7 +344,7 @@ class Settings:
                                    rf_mtf=rf_mtf, ire0=ire0, ire0_auto=ire0_auto, rf_eq=rf_eq, fm_wb=fm_wb,
                                    rfsic=rfsic, yc_align=yc_align, asym_iq=asym_iq,
                                    cfl=cfl, b5_wiener=b5_wiener, osd=osd,
-                                   cc_mode=cc_mode, auto_squeeze=auto_squeeze,
+                                   cc_mode=cc_mode, ttx_mode=ttx_mode, auto_squeeze=auto_squeeze,
                                    edge_mask=edge_mask), f)
                     f.write("\n")
                     f.flush()
@@ -374,6 +382,7 @@ class Settings:
             self.b5_wiener = b5_wiener
             self.osd = osd
             self.cc_mode = cc_mode
+            self.ttx_mode = ttx_mode
             self.auto_squeeze = auto_squeeze
             self.edge_mask = edge_mask
 
@@ -395,7 +404,7 @@ class Settings:
                                 zoom_mode=self.zoom_mode, zoom_vstart=self.zoom_vstart, zoom_vstart_pal=self.zoom_vstart_pal,
                                 direct480_scan=self.direct480_scan, direct480_hmode=self.direct480_hmode,
                                 direct480_aspect=self.direct480_aspect,
-                                cc_mode=self.cc_mode, auto_squeeze=self.auto_squeeze, edge_mask=self.edge_mask,
+                                cc_mode=self.cc_mode, ttx_mode=self.ttx_mode, auto_squeeze=self.auto_squeeze, edge_mask=self.edge_mask,
                                 ire0_auto=self.ire0_auto,
                                 active_analog_resampler=state.get("analog_resampler") if active and (source == "analog" or (source == "ac3" and self.ac3_output == "stereo")) else None,
                                 active_resampler=state.get("resampler") if active and source == "digital" else None,
@@ -409,7 +418,7 @@ class Settings:
                                 sources={s:dict(available=None, reason=("Selected decoder; track availability not independently qualified" if active and s==source else "Not monitored")) for s in SOURCES})
                 except (OSError, ValueError, KeyError, TypeError):
                     pass
-            return dict(preference=self.preference, resampler=self.resampler, analog_resampler=self.analog_resampler, ac3_output=self.ac3_output, dts_output=self.dts_output, analog_cx=self.analog_cx, analog_channel=self.analog_channel, lip_sync_ms=self.lip_sync_ms, zoom_mode=self.zoom_mode, zoom_vstart=self.zoom_vstart, zoom_vstart_pal=self.zoom_vstart_pal, direct480_scan=self.direct480_scan, direct480_hmode=self.direct480_hmode, direct480_aspect=self.direct480_aspect, cc_mode=self.cc_mode, auto_squeeze=self.auto_squeeze, edge_mask=self.edge_mask, ire0_auto=self.ire0_auto, active_resampler=None, active_analog_resampler=None, selected=None, switching_available=False,
+            return dict(preference=self.preference, resampler=self.resampler, analog_resampler=self.analog_resampler, ac3_output=self.ac3_output, dts_output=self.dts_output, analog_cx=self.analog_cx, analog_channel=self.analog_channel, lip_sync_ms=self.lip_sync_ms, zoom_mode=self.zoom_mode, zoom_vstart=self.zoom_vstart, zoom_vstart_pal=self.zoom_vstart_pal, direct480_scan=self.direct480_scan, direct480_hmode=self.direct480_hmode, direct480_aspect=self.direct480_aspect, cc_mode=self.cc_mode, ttx_mode=self.ttx_mode, auto_squeeze=self.auto_squeeze, edge_mask=self.edge_mask, ire0_auto=self.ire0_auto, active_resampler=None, active_analog_resampler=None, selected=None, switching_available=False,
                         state="Hardware control not connected",
                         message="Preference saved for future audio switching. Current playback is unchanged.",
                         sources={s: dict(available=None, reason="Not monitored") for s in SOURCES})
@@ -537,6 +546,7 @@ class Server(VideoHardwareMixin, ThreadingHTTPServer):
         self.core_lock = threading.Lock()
         self.video_zoom_lock = threading.Lock()
         self.cc_decoder = Cea608Decoder(channel=self.settings.cc_mode)
+        self.ttx_decoder = TeletextDecoder(mode=self.settings.ttx_mode)
         self._cc_last_payload = None
         self._wss_squeeze_hits = 0
         self._wss_clear_hits = 0
@@ -761,28 +771,40 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(503, {'error': 'Could not persist on-screen display setting'})
                 return self.reply(200, state)
             if self.path == '/api/video-cc':
-                if not isinstance(data, dict) or set(data) != {'mode'} or data['mode'] not in CC_MODES:
-                    return self.reply(400, {'error': 'Expected mode off, cc1, cc2, cc3, or cc4'})
+                is_pal = self.server.is_pal_active()
+                allowed_modes = TTX_MODES if is_pal else CC_MODES
+                if not isinstance(data, dict) or set(data) != {'mode'} or data['mode'] not in allowed_modes:
+                    err_msg = (
+                        'Expected Teletext mode off, auto, 888, 889, 777, 150, 199, or 699'
+                        if is_pal else 'Expected mode off, cc1, cc2, cc3, or cc4'
+                    )
+                    return self.reply(400, {'error': err_msg})
                 mode = data['mode']
                 want = 1 if mode != 'off' else 0
                 with self.server.video_cc_lock:
                     if self.server.switch_state(self.server.video_cc_en_path) is None:
-                        return self.reply(409, {'error': 'Closed captions are unavailable'})
-                    self.server.cc_decoder.set_channel(mode)
+                        return self.reply(409, {'error': 'Subtitles/captions are unavailable'})
+                    if is_pal:
+                        self.server.ttx_decoder.set_mode(mode)
+                    else:
+                        self.server.cc_decoder.set_channel(mode)
                     self.server.push_cc_cells(force=True)
                     if want:
                         self.server.ensure_osd_thread()
                     try:
                         self.server.video_cc_en_path.write_text(f"{want}\n")
                     except OSError:
-                        return self.reply(503, {'error': 'Closed captions write failed'})
+                        return self.reply(503, {'error': 'Subtitles/captions write failed'})
                     en = self.server.switch_state(self.server.video_cc_en_path)
                     if en is None or en['requested'] != want:
-                        return self.reply(503, {'error': 'Closed captions readback failed'})
+                        return self.reply(503, {'error': 'Subtitles/captions readback failed'})
                     try:
-                        self.server.settings.save(cc_mode=mode)
+                        if is_pal:
+                            self.server.settings.save(ttx_mode=mode)
+                        else:
+                            self.server.settings.save(cc_mode=mode)
                     except OSError:
-                        return self.reply(503, {'error': 'Could not persist closed captions setting'})
+                        return self.reply(503, {'error': 'Could not persist subtitles/captions setting'})
                 return self.reply(200, self.server.video_cc())
             if self.path == '/api/video-edge-mask':
                 if (not isinstance(data, dict) or set(data) != {'mode'} or

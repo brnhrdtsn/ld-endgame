@@ -49,6 +49,16 @@ module vbi_cc_wss_decoder #(
  localparam logic [11:0]       PAL_CHIP_Q8   = 12'd908;
  localparam logic [11:0]       PAL_HALF_Q8   = 12'd454;
  localparam logic [23:0]       PAL_START_SC  = 24'h1E3C1F;
+ // ITU-R BT.653 System B / ETS 300 706 WST Teletext @ 17.734475 MHz:
+ //   6.937500 Mbit/s NRZ = 2.556321 samples/bit = 10471/4096 (0.027 sample open-loop drift over 360 bits)
+ //   16-bit CRI (1010...) + 8-bit framing code 0x27 (LSB-first) -> 12'h275 lock pattern
+ localparam logic [13:0]       TTX_BIT_Q12   = 14'd10471;
+ localparam logic [13:0]       TTX_HALF_Q12  = 14'd5235;
+ localparam logic [11:0]       TTX_SYNC_PAT  = 12'h275;
+ localparam logic signed [9:0] TTX_PP_MIN    = 10'sd100; // >= 25 IRE CRI p-p
+ localparam integer            FIFO_AW       = PAL_MODE ? 10 : 4;
+ localparam integer            FIFO_DEPTH    = 1 << FIFO_AW;
+ localparam logic [FIFO_AW:0]  FIFO_FULL     = FIFO_DEPTH[FIFO_AW:0];
  localparam logic [8:0]        AGE_SLOT      = PAL_MODE ? 9'd22  : 9'd21;
  localparam logic [8:0]        LATCH_SLOT    = PAL_MODE ? 9'd300 : 9'd253;
  localparam logic [8:0]        ACT_SLOT_LO   = PAL_MODE ? 9'd23  : 9'd21;
@@ -86,6 +96,57 @@ module vbi_cc_wss_decoder #(
  logic               pal_chip_sampled;
  logic               pal_bits_ok;
  logic signed [14:0] pal_h1_acc, pal_h2_acc;
+ // PAL WST Teletext 6.9375 Mbit/s NRZ slicer registers (unused/pruned in NTSC!)
+ logic signed [9:0]  smp_prev_q2;
+ logic [13:0]        ttx_ph_q12;
+ logic [11:0]        ttx_sync_sr;
+ logic [4:0]         ttx_word_idx; // 0..20 (21 x 16-bit words = 42 bytes per packet)
+ logic [3:0]         ttx_bit_sub;  // 0..15 within current 16-bit word
+ logic               ttx_locked_edge;
+
+ // ETS 300 706 Section 8.2 Hamming-8/4 validity check (accepts 0-bit and 1-bit correctable, rejects 2-bit error)
+ function automatic logic ham84_ok(input logic [7:0] b);
+  logic pa, pb, pc, pd;
+  pa = b[0] ^ b[1] ^ b[5] ^ b[7];
+  pb = b[2] ^ b[1] ^ b[3] ^ b[7];
+  pc = b[4] ^ b[1] ^ b[3] ^ b[5];
+  pd = ^b;
+  ham84_ok = (!pd) || (pa && pb && pc);
+ endfunction
+
+ // 4-point linear interpolation between smp_prev_q2 (f=0) and smp_q2 (f=4), 0 DSPs!
+ function automatic logic signed [9:0] lerp4_q2(
+  input logic signed [9:0] s0,
+  input logic signed [9:0] s1,
+  input logic [2:0]        f3
+ );
+  logic signed [12:0] acc;
+  case (f3)
+   3'd0:    lerp4_q2 = s0;
+   3'd1:    begin acc = 13'(s0) + (13'(s0) <<< 1) + 13'(s1) + 13'sd2; lerp4_q2 = acc[11:2]; end
+   3'd2:    begin acc = (13'(s0) <<< 1) + (13'(s1) <<< 1) + 13'sd2;   lerp4_q2 = acc[11:2]; end
+   3'd3:    begin acc = 13'(s0) + (13'(s1) <<< 1) + 13'(s1) + 13'sd2; lerp4_q2 = acc[11:2]; end
+   default: lerp4_q2 = s1;
+  endcase
+ endfunction
+
+ // Estimate sub-sample crossing age (Q12 samples since crossing between s0 and s1)
+ function automatic logic [13:0] cross_age_q12(
+  input logic signed [9:0] s0,
+  input logic signed [9:0] s1,
+  input logic signed [9:0] thr
+ );
+  logic signed [10:0] da, db;
+  logic [10:0] ua, ub;
+  da = 11'(thr) - 11'(s0);
+  db = 11'(s1)  - 11'(thr);
+  ua = da[10] ? 11'(-da) : 11'(da);
+  ub = db[10] ? 11'(-db) : 11'(db);
+  if (({1'b0, ua} + {ua, 1'b0}) < {1'b0, ub})      cross_age_q12 = 14'd3584; // 0.875 smp ago
+  else if (ua < ub)                                cross_age_q12 = 14'd2560; // 0.625 smp ago
+  else if (({1'b0, ub} + {ub, 1'b0}) < {1'b0, ua}) cross_age_q12 = 14'd512;  // 0.125 smp ago
+  else                                             cross_age_q12 = 14'd1536; // 0.375 smp ago
+ endfunction
 
  // Line 20 WSS latched outputs
  logic               w_valid_r;
@@ -119,7 +180,8 @@ module vbi_cc_wss_decoder #(
  logic [15:0]        do_runs_r;
 
  wire is_wss_line = in_known && (PAL_MODE ? (!in_parity && in_slot == 9'd22) : (in_slot == 9'd19));
- wire is_cc_line  = in_known && !PAL_MODE && (in_slot == 9'd20);
+ wire is_cc_line  = in_known && (PAL_MODE ? ((in_slot >= 9'd5 && in_slot <= 9'd21) || (in_parity && in_slot == 9'd22))
+                                          : (in_slot == 9'd20));
 
  wire signed [9:0] v_avg = v_acc[12:3];
  wire v_bit_val = (v_avg >= v_thr);
@@ -136,17 +198,17 @@ module vbi_cc_wss_decoder #(
                    (smp_q2 >= edge_hi) ? 1'b1 :
                    (smp_q2 <= edge_lo) ? 1'b0 : v_slice;
 
- // 16-entry circular CC FIFO in 1 M20K with zero-latency registered head_word
- (* ramstyle = "M20K, no_rw_check" *) logic [16:0] cc_fifo [0:15];
- logic [3:0]  f_wr, f_rd;
- logic [4:0]  f_cnt;
+ // Circular CC/Teletext FIFO in 1 M20K (16-entry in NTSC, 1024-entry = 48 WST packets in PAL)
+ (* ramstyle = "M20K, no_rw_check" *) logic [16:0] cc_fifo [0:FIFO_DEPTH-1];
+ logic [FIFO_AW-1:0] f_wr, f_rd;
+ logic [FIFO_AW:0]   f_cnt;
  logic [16:0] f_head, f_ram_q, f_byp_d;
  logic        f_byp_v;
 
- wire do_pop      = cc_pop && (f_cnt != 5'd0);
+ wire do_pop      = cc_pop && (f_cnt != '0);
  wire do_push     = c_push_req;
- wire do_overflow = do_push && !do_pop && (f_cnt == 5'd16);
- wire [3:0] f_rd_addr = (do_pop || do_overflow) ? (f_rd + 4'd2) : (f_rd + 4'd1);
+ wire do_overflow = do_push && !do_pop && (f_cnt == FIFO_FULL);
+ wire [FIFO_AW-1:0] f_rd_addr = (do_pop || do_overflow) ? (f_rd + FIFO_AW'(2)) : (f_rd + FIFO_AW'(1));
  wire [16:0] f_next_word = f_byp_v ? f_byp_d : f_ram_q;
 
  always_ff @(posedge clk) begin
@@ -162,6 +224,8 @@ module vbi_cc_wss_decoder #(
    v_sub <= 5'd0; v_bit_idx <= 5'd0; w_crc <= 6'h3F; v_sr <= 16'd0;
    pal_sc_sr <= 24'd0; pal_chip_sub <= 3'd0; pal_chip_sampled <= 1'b0;
    pal_bits_ok <= 1'b0; pal_h1_acc <= 15'sd0; pal_h2_acc <= 15'sd0;
+   smp_prev_q2 <= 10'sd0; ttx_ph_q12 <= 14'd0; ttx_sync_sr <= 12'd0;
+   ttx_word_idx <= 5'd0; ttx_bit_sub <= 4'd0; ttx_locked_edge <= 1'b0;
    w_valid_r <= 1'b0; w_data_r <= 14'd0; w_seq_r <= 5'd0; w_age_r <= 6'd0;
    c_cri_edges <= 4'd0; c_gap_run <= 6'd0; c_phase_q4 <= 12'd0;
    c_parity_r <= 1'b0; c_pres_age <= 6'd0; c_push_data <= 17'd0;
@@ -171,31 +235,31 @@ module vbi_cc_wss_decoder #(
    ped_valid_r <= 1'b0; ped_age_r <= 6'd0;
    prev_rep <= 1'b0; line_had_do <= 1'b0; field_latched <= 1'b0; do_lines_acc <= 6'd0;
    do_sev_r <= 4'd0; do_runs_r <= 16'd0;
-   f_wr <= 4'd0; f_rd <= 4'd0; f_cnt <= 5'd0; f_head <= 17'd0;
+   f_wr <= '0; f_rd <= '0; f_cnt <= '0; f_head <= 17'd0;
    f_byp_v <= 1'b0; f_byp_d <= 17'd0;
   end else begin
-   // --- CC FIFO management ---
+   // --- CC/Teletext FIFO management ---
    f_byp_v <= do_push && (f_wr == f_rd_addr);
    f_byp_d <= c_push_data;
    if (do_push && do_pop) begin
-    f_wr <= f_wr + 4'd1;
-    f_rd <= f_rd + 4'd1;
-    f_head <= (f_cnt == 5'd1) ? c_push_data : f_next_word;
+    f_wr <= f_wr + FIFO_AW'(1);
+    f_rd <= f_rd + FIFO_AW'(1);
+    f_head <= (f_cnt == (FIFO_AW+1)'(1)) ? c_push_data : f_next_word;
    end else if (do_push) begin
-    f_wr <= f_wr + 4'd1;
-    if (f_cnt == 5'd0) begin
+    f_wr <= f_wr + FIFO_AW'(1);
+    if (f_cnt == '0) begin
      f_head <= c_push_data;
-     f_cnt  <= 5'd1;
-    end else if (f_cnt == 5'd16) begin
-     f_rd   <= f_rd + 4'd1;
+     f_cnt  <= (FIFO_AW+1)'(1);
+    end else if (f_cnt == FIFO_FULL) begin
+     f_rd   <= f_rd + FIFO_AW'(1);
      f_head <= f_next_word;
     end else begin
-     f_cnt <= f_cnt + 5'd1;
+     f_cnt <= f_cnt + (FIFO_AW+1)'(1);
     end
    end else if (do_pop) begin
-    f_rd  <= f_rd + 4'd1;
-    f_cnt <= f_cnt - 5'd1;
-    if (f_cnt > 5'd1) f_head <= f_next_word;
+    f_rd  <= f_rd + FIFO_AW'(1);
+    f_cnt <= f_cnt - (FIFO_AW+1)'(1);
+    if (f_cnt > (FIFO_AW+1)'(1)) f_head <= f_next_word;
    end
 
    if (accepted) begin
@@ -289,10 +353,12 @@ module vbi_cc_wss_decoder #(
     end
 
     if (in_pixel == 10'd0) begin
+     smp_prev_q2 <= smp_q2;
      v_slice     <= 1'b0;
      v_acc       <= 13'sd0;
      v_hi        <= -10'sd256;
      v_lo        <= 10'sd511;
+     v_thr       <= 10'sd120;
      v_sub       <= 5'd0;
      v_bit_idx   <= 5'd0;
      w_crc       <= 6'h3F;
@@ -307,8 +373,14 @@ module vbi_cc_wss_decoder #(
      pal_bits_ok      <= 1'b1;
      pal_h1_acc       <= 15'sd0;
      pal_h2_acc       <= 15'sd0;
+     ttx_ph_q12       <= 14'd0;
+     ttx_sync_sr      <= 12'd0;
+     ttx_word_idx     <= 5'd0;
+     ttx_bit_sub      <= 4'd0;
+     ttx_locked_edge  <= 1'b0;
      st          <= is_wss_line ? S_W_WAIT : is_cc_line ? S_C_CRI : S_IDLE;
     end else if (st != S_IDLE) begin
+     smp_prev_q2 <= smp_q2;
      v_slice <= next_slice;
      case (st)
       S_W_WAIT: begin
@@ -519,27 +591,106 @@ module vbi_cc_wss_decoder #(
       end
 
       S_C_CRI: begin
-       if (!is_cc_line) begin
-        st <= S_IDLE;
-       end else begin
-        if (in_good && in_pixel >= 10'd145 && in_pixel <= 10'd345) begin
-         if (smp_q2 > v_hi) v_hi <= smp_q2;
-         if (smp_q2 < v_lo) v_lo <= smp_q2;
-        end
-        if (c_gap_run != 6'd63) c_gap_run <= c_gap_run + 6'd1;
-        if (in_pixel >= 10'd135 && in_pixel <= 10'd365 && !v_slice && next_slice) begin
-         if (c_cri_edges == 4'd0 || (c_gap_run >= 6'd20 && c_gap_run <= 6'd38)) begin
-          if (c_cri_edges != 4'd15) c_cri_edges <= c_cri_edges + 4'd1;
+       if (PAL_MODE) begin
+        // PAL WST Teletext (6.9375 Mbit/s NRZ): acquire CRI envelope, sub-sample phase, and 0x27 framing code!
+        if (!is_cc_line || in_pixel > 10'd230) begin
+         st <= S_IDLE;
+        end else if (in_pixel >= 10'd55) begin
+         logic signed [9:0] thr_cur, s_interp;
+         logic signed [10:0] pp_cur;
+         logic [13:0] ph_new, ph_wrap, edge_age, ph_next;
+         logic [11:0] sr_next;
+         logic        rising_e, falling_e, any_cross, bit_v;
+         // Track CRI high/low envelope during early window (avoid letting idle blanking bias v_lo until first pulse)
+         if (in_good && in_pixel <= 10'd185) begin
+          if (smp_q2 > v_hi) v_hi <= smp_q2;
+          if (smp_q2 < v_lo) v_lo <= smp_q2;
          end
-         c_gap_run <= 6'd0;
-        end
-        if (in_pixel == 10'd355) begin
-         if (c_cri_edges >= 4'd5 && (11'(v_hi) - 11'(v_lo)) >= 11'(CC_PP_MIN)) begin
-          v_thr     <= 10'((11'(v_hi) + 11'(v_lo)) >>> 1);
+         pp_cur  = 11'(v_hi) - 11'(v_lo);
+         thr_cur = (pp_cur >= 11'(TTX_PP_MIN) && v_hi >= 10'sd100) ? 10'((11'(v_hi) + 11'(v_lo)) >>> 1) : 10'sd120;
+         v_thr  <= thr_cur;
+
+         rising_e  = (smp_prev_q2 < thr_cur)  && (smp_q2 >= thr_cur);
+         falling_e = (smp_prev_q2 >= thr_cur) && (smp_q2 < thr_cur);
+         any_cross = in_good && (rising_e || falling_e);
+
+         if (c_gap_run != 6'd63) c_gap_run <= c_gap_run + 6'd1;
+         if (in_good && rising_e) begin
+          // Valid CRI rising period is 2 * T_bit = 5.11 samples (accept 4..7 samples)
+          if (c_cri_edges == 4'd0 || (c_gap_run >= 6'd4 && c_gap_run <= 6'd7)) begin
+           if (c_cri_edges != 4'd15) c_cri_edges <= c_cri_edges + 4'd1;
+          end else if (c_cri_edges < 4'd5) begin
+           c_cri_edges <= 4'd1;
+          end
           c_gap_run <= 6'd0;
-          st        <= S_C_STRT;
-         end else begin
-          st <= S_IDLE;
+         end
+
+         // Advance NCO and sample eye center with 4-point linear interpolation
+         ph_new  = ttx_ph_q12 + 14'd4096;
+         ph_wrap = (ph_new >= TTX_BIT_Q12) ? (ph_new - TTX_BIT_Q12) : ph_new;
+         sr_next = ttx_sync_sr;
+         if (ttx_locked_edge && (ttx_ph_q12 < TTX_HALF_Q12) && (ph_new >= TTX_HALF_Q12)) begin
+          logic [13:0] frac_q12;
+          logic [2:0]  f3;
+          frac_q12 = TTX_HALF_Q12 - ttx_ph_q12;
+          f3       = 3'((frac_q12 + 14'd512) >> 10);
+          s_interp = lerp4_q2(smp_prev_q2, smp_q2, f3);
+          bit_v    = (s_interp >= thr_cur);
+          sr_next  = {bit_v, ttx_sync_sr[11:1]};
+          ttx_sync_sr <= sr_next;
+         end
+
+         // Sub-sample zero-crossing phase lock during CRI (hard snap on first 3 edges, 50% DLL afterward)
+         ph_next = ph_wrap;
+         if (any_cross) begin
+          edge_age = cross_age_q12(smp_prev_q2, smp_q2, thr_cur);
+          if (!ttx_locked_edge || c_cri_edges <= 4'd3) begin
+           ttx_locked_edge <= 1'b1;
+           ph_next = edge_age;
+          end else begin
+           logic signed [15:0] err_s, adj_s;
+           err_s = 16'($signed({2'b00, ph_wrap})) - 16'($signed({2'b00, edge_age}));
+           if (err_s >  16'($signed({2'b00, TTX_HALF_Q12}))) err_s = err_s - 16'($signed({2'b00, TTX_BIT_Q12}));
+           if (err_s < -16'($signed({2'b00, TTX_HALF_Q12}))) err_s = err_s + 16'($signed({2'b00, TTX_BIT_Q12}));
+           adj_s = 16'($signed({2'b00, ph_wrap})) - (err_s >>> 1);
+           if (adj_s < 16'sd0)                               adj_s = adj_s + 16'($signed({2'b00, TTX_BIT_Q12}));
+           if (adj_s >= 16'($signed({2'b00, TTX_BIT_Q12})))  adj_s = adj_s - 16'($signed({2'b00, TTX_BIT_Q12}));
+           ph_next = adj_s[13:0];
+          end
+         end
+         ttx_ph_q12 <= ph_next;
+
+         // Lock on exact 12-bit CRI tail + framing code (12'h275 = 0x27 preceded by 1010)
+         if (c_cri_edges >= 4'd4 && pp_cur >= 11'(TTX_PP_MIN) && sr_next == TTX_SYNC_PAT) begin
+          ttx_word_idx <= 5'd0;
+          ttx_bit_sub  <= 4'd0;
+          v_sr         <= 16'd0;
+          st           <= S_C_DATA;
+         end
+        end
+       end else begin
+        if (!is_cc_line) begin
+         st <= S_IDLE;
+        end else begin
+         if (in_good && in_pixel >= 10'd145 && in_pixel <= 10'd345) begin
+          if (smp_q2 > v_hi) v_hi <= smp_q2;
+          if (smp_q2 < v_lo) v_lo <= smp_q2;
+         end
+         if (c_gap_run != 6'd63) c_gap_run <= c_gap_run + 6'd1;
+         if (in_pixel >= 10'd135 && in_pixel <= 10'd365 && !v_slice && next_slice) begin
+          if (c_cri_edges == 4'd0 || (c_gap_run >= 6'd20 && c_gap_run <= 6'd38)) begin
+           if (c_cri_edges != 4'd15) c_cri_edges <= c_cri_edges + 4'd1;
+          end
+          c_gap_run <= 6'd0;
+         end
+         if (in_pixel == 10'd355) begin
+          if (c_cri_edges >= 4'd5 && (11'(v_hi) - 11'(v_lo)) >= 11'(CC_PP_MIN)) begin
+           v_thr     <= 10'((11'(v_hi) + 11'(v_lo)) >>> 1);
+           c_gap_run <= 6'd0;
+           st        <= S_C_STRT;
+          end else begin
+           st <= S_IDLE;
+          end
          end
         end
        end
@@ -562,32 +713,91 @@ module vbi_cc_wss_decoder #(
       end
 
       S_C_DATA: begin
-       if (c_phase_q4 >= 12'd160 && c_phase_q4 < 12'd288) v_acc <= v_acc + 13'(smp_q2);
-       if (c_phase_q4 + 12'd16 >= CC_BIT_Q4) begin
-        c_phase_q4 <= c_phase_q4 + 12'd16 - CC_BIT_Q4;
-        v_acc      <= 13'sd0;
-        if (v_bit_idx == 5'd0) begin
-         if (v_bit_val) v_bit_idx <= 5'd1;
-         else           st        <= S_IDLE;
-        end else begin
+       if (PAL_MODE) begin
+        // PAL WST Teletext data: slice 42 bytes = 21 x 16-bit words (LSB-first) with gentle early-late DLL
+        logic [13:0] ph_new, ph_wrap, ph_next, edge_age;
+        logic        any_cross;
+        ph_new  = ttx_ph_q12 + 14'd4096;
+        ph_wrap = (ph_new >= TTX_BIT_Q12) ? (ph_new - TTX_BIT_Q12) : ph_new;
+
+        if ((ttx_ph_q12 < TTX_HALF_Q12) && (ph_new >= TTX_HALF_Q12)) begin
+         logic [13:0] frac_q12;
+         logic [2:0]  f3;
+         logic signed [9:0] s_interp;
+         logic        bit_v;
          logic [15:0] next_sr;
-         next_sr = {v_bit_val, v_sr[15:1]};
-         v_sr <= next_sr;
-         if (v_bit_idx == 5'd16) begin
-          if ((^next_sr[7:0]) && (^next_sr[15:8])) begin
-           c_pres_age <= 6'd32;
-           if (next_sr[6:0] != 7'd0 || next_sr[14:8] != 7'd0) begin
-            c_push_req  <= 1'b1;
-            c_push_data <= {c_parity_r, next_sr};
+         frac_q12 = TTX_HALF_Q12 - ttx_ph_q12;
+         f3       = 3'((frac_q12 + 14'd512) >> 10);
+         s_interp = lerp4_q2(smp_prev_q2, smp_q2, f3);
+         bit_v    = (s_interp >= v_thr);
+         next_sr  = {bit_v, v_sr[15:1]};
+         v_sr    <= next_sr;
+         if (ttx_bit_sub == 4'd15) begin
+          ttx_bit_sub <= 4'd0;
+          if (ttx_word_idx == 5'd0) begin
+           // Verify ETS 300 706 Hamming-8/4 on MRAG bytes (0 or 1-bit error accepted; 2-bit rejected!)
+           if (ham84_ok(next_sr[7:0]) && ham84_ok(next_sr[15:8])) begin
+            c_pres_age   <= 6'd32;
+            c_push_req   <= 1'b1;
+            c_push_data  <= {1'b1, next_sr}; // bit 16 = 1 marks Word 0 (MRAG start-of-packet)
+            ttx_word_idx <= 5'd1;
+           end else begin
+            st <= S_IDLE;
            end
+          end else begin
+           c_push_req  <= 1'b1;
+           c_push_data <= {1'b0, next_sr}; // bit 16 = 0 marks payload Words 1..20
+           if (ttx_word_idx == 5'd20) st <= S_IDLE;
+           else                       ttx_word_idx <= ttx_word_idx + 5'd1;
           end
-          st <= S_IDLE;
          end else begin
-          v_bit_idx <= v_bit_idx + 5'd1;
+          ttx_bit_sub <= ttx_bit_sub + 4'd1;
          end
         end
+
+        // Gentle 1/8-gain early-late DLL on clean data transitions (only near bit boundary, never near eye center)
+        any_cross = in_good && (((smp_prev_q2 < v_thr) && (smp_q2 >= v_thr)) || ((smp_prev_q2 >= v_thr) && (smp_q2 < v_thr)));
+        ph_next   = ph_wrap;
+        if (any_cross && (ph_wrap < (TTX_HALF_Q12 - 14'd640) || ph_wrap > (TTX_HALF_Q12 + 14'd640))) begin
+         logic signed [15:0] err_s, adj_s;
+         edge_age = cross_age_q12(smp_prev_q2, smp_q2, v_thr);
+         err_s    = 16'($signed({2'b00, ph_wrap})) - 16'($signed({2'b00, edge_age}));
+         if (err_s >  16'($signed({2'b00, TTX_HALF_Q12}))) err_s = err_s - 16'($signed({2'b00, TTX_BIT_Q12}));
+         if (err_s < -16'($signed({2'b00, TTX_HALF_Q12}))) err_s = err_s + 16'($signed({2'b00, TTX_BIT_Q12}));
+         adj_s = 16'($signed({2'b00, ph_wrap})) - (err_s >>> 3);
+         if (adj_s < 16'sd0)                               adj_s = adj_s + 16'($signed({2'b00, TTX_BIT_Q12}));
+         if (adj_s >= 16'($signed({2'b00, TTX_BIT_Q12})))  adj_s = adj_s - 16'($signed({2'b00, TTX_BIT_Q12}));
+         ph_next = adj_s[13:0];
+        end
+        ttx_ph_q12 <= ph_next;
        end else begin
-        c_phase_q4 <= c_phase_q4 + 12'd16;
+        if (c_phase_q4 >= 12'd160 && c_phase_q4 < 12'd288) v_acc <= v_acc + 13'(smp_q2);
+        if (c_phase_q4 + 12'd16 >= CC_BIT_Q4) begin
+         c_phase_q4 <= c_phase_q4 + 12'd16 - CC_BIT_Q4;
+         v_acc      <= 13'sd0;
+         if (v_bit_idx == 5'd0) begin
+          if (v_bit_val) v_bit_idx <= 5'd1;
+          else           st        <= S_IDLE;
+         end else begin
+          logic [15:0] next_sr;
+          next_sr = {v_bit_val, v_sr[15:1]};
+          v_sr <= next_sr;
+          if (v_bit_idx == 5'd16) begin
+           if ((^next_sr[7:0]) && (^next_sr[15:8])) begin
+            c_pres_age <= 6'd32;
+            if (next_sr[6:0] != 7'd0 || next_sr[14:8] != 7'd0) begin
+             c_push_req  <= 1'b1;
+             c_push_data <= {c_parity_r, next_sr};
+            end
+           end
+           st <= S_IDLE;
+          end else begin
+           v_bit_idx <= v_bit_idx + 5'd1;
+          end
+         end
+        end else begin
+         c_phase_q4 <= c_phase_q4 + 12'd16;
+        end
        end
       end
 
@@ -598,9 +808,9 @@ module vbi_cc_wss_decoder #(
   end
  end
 
- // sel=17 (0xC): {4'hC, more, cc_present, fifo_valid, field_parity, byte2[7:0], byte1[7:0]}
- assign cc_word  = {4'hC, (f_cnt > 5'd1), (c_pres_age != 6'd0), (f_cnt != 5'd0),
-                    (f_cnt != 5'd0) ? f_head : 17'd0};
+ // sel=17 (0xC): {4'hC, more, cc_present, fifo_valid, flag/parity, byte2[7:0], byte1[7:0]}
+ assign cc_word  = {4'hC, (f_cnt > (FIFO_AW+1)'(1)), (c_pres_age != 6'd0), (f_cnt != '0),
+                    (f_cnt != '0) ? f_head : 17'd0};
  // sel=18 (0x5): {4'h5, wss_valid, wss_seq[4:0], wss_data[13:0]}
  assign wss_word = {4'h5, w_valid_r, w_seq_r, w_data_r};
  // sel=19 (0xB): {4'hB, ped_valid, ped_min_q2[7:0], bin0_cnt[4:0], bin75_cnt[4:0], 1'b0(avi_wide filled in top)}

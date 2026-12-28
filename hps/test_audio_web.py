@@ -1856,7 +1856,89 @@ class WebTests(unittest.TestCase):
             self.server.restore_video_phase2()
 
         js = self.request("GET", "/app.js")[1]
-        for marker in (b"isPalCore", b"applyCoreLabels", b"Line 23 WSS", b"5.0 MHz", b"RF-SIC N/A (PAL)"):
+        for marker in (b"isPalCore", b"applyCoreLabels", b"Line 23 WSS", b"5.0 MHz", b"RF-SIC N/A (PAL)", b"Teletext subtitles"):
             self.assertIn(marker, js)
+
+    def test_pal_teletext_video_cc_and_multichunk_drain(self):
+        from hps import fpga_core
+        from hps.teletext_decoder import build_header_packet, build_row_packet, packet_to_sysfs_words
+
+        tmp = Path(self.tmp.name)
+        fw = tmp / "fw_ttx"
+        cdir = fw / "cores"
+        cdir.mkdir(parents=True)
+        pal_rbf = cdir / "pal.core.rbf"
+        pal_rbf.write_bytes(b"PAL-TTX-FABRIC")
+        (fw / "SHA256SUMS").write_text(f"{fpga_core.sha256_file(pal_rbf)}  cores/pal.core.rbf\n", encoding="utf-8")
+        cfile = tmp / "ttx_core_sel"
+        afile = tmp / "ttx_core_act"
+        afile.write_text("pal\n", encoding="utf-8")
+
+        self.server.core_firmware_dir = fw
+        self.server.core_file = cfile
+        self.server.core_active_file = afile
+
+        cc_en_p = self.sysfs_dir / "video_cc_en"
+        cc_cells_p = self.sysfs_dir / "video_cc_cells"
+        cc_p = self.sysfs_dir / "video_cc"
+        deint_p = self.sysfs_dir / "video_deint"
+        cc_en_p.write_text("0 0\n")
+        cc_cells_p.write_text("")
+        cc_p.write_text("0\n")
+        deint_p.write_text("1 1 1 1 0\n")
+        self.settings.save(cc_mode="cc1")  # saved NTSC preference must remain untouched!
+
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": self.server.token}
+        orig_w = Path.write_text
+        def fake_w(p, txt, *a, **kw):
+            if p == cc_en_p:
+                v = txt.strip()
+                return orig_w(p, f"{v} {v}\n", *a, **kw)
+            return orig_w(p, txt, *a, **kw)
+
+        with patch.object(Path, "write_text", fake_w):
+            # Reject NTSC CC mode on PAL core
+            self.assertEqual(self.request("POST", "/api/video-cc", '{"mode":"cc1"}', headers)[0], 400)
+            # Enable PAL Teletext Page 888
+            code, body = self.request("POST", "/api/video-cc", '{"mode":"888"}', headers)
+            self.assertEqual(code, 200, body)
+            st = json.loads(body)
+            self.assertEqual(st["standard"], "teletext")
+            self.assertEqual(st["mode"], "888")
+            self.assertTrue(st["enabled_applied"])
+            self.assertEqual(self.settings.ttx_mode, "888")
+            self.assertEqual(self.settings.cc_mode, "cc1")  # NTSC setting untouched!
+            self.assertEqual(Settings(self.path).ttx_mode, "888")
+
+            # Build 2 full WST packets (42 words total) and deliver in realistic 16-word kernel FIFO chunks
+            hdr = build_header_packet(888, erase=True, subtitle=True)
+            row = build_row_packet(8, 22, "PAL PAGE 888 OK", boxed=True, color=3)  # yellow -> AMBER
+            words = packet_to_sysfs_words(hdr) + packet_to_sysfs_words(row)
+            hex_words = [f"{(f << 16) | (b2 << 8) | b1:05x}" for f, b1, b2 in words]
+            chunks = [
+                "1 " + " ".join(hex_words[0:16]) + "\n",
+                "1 " + " ".join(hex_words[16:32]) + "\n",
+                "1 " + " ".join(hex_words[32:42]) + "\n",
+            ]
+            orig_r = Path.read_text
+            def fake_r(p, *a, **kw):
+                if p == cc_p and chunks:
+                    return chunks.pop(0)
+                return orig_r(p, *a, **kw)
+            with patch.object(Path, "read_text", fake_r):
+                self.server.poll_video_cc()
+
+            self.assertEqual(chunks, [])  # All 3 chunks drained in a single poll_video_cc()!
+            self.assertEqual(self.server.ttx_decoder.displayed_lines(), ["PAL PAGE 888 OK"])
+            self.assertIn("6P6A6L", cc_cells_p.read_text())
+
+            # /api/status exposes Teletext telemetry cleanly
+            api_st = json.loads(self.request("GET", "/api/status")[1])
+            vc = api_st["video_cc"]
+            self.assertEqual(vc["standard"], "teletext")
+            self.assertEqual(vc["active_page"], 888)
+            self.assertEqual(vc["subtitle_pages"], [888])
+            self.assertEqual(vc["packets_decoded"], 2)
+            self.assertEqual(vc["lines"], ["PAL PAGE 888 OK"])
 
 if __name__ == "__main__": unittest.main()

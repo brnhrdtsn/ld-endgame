@@ -253,10 +253,26 @@ class VideoHardwareMixin:
             coherence=round(tel.coherence, 3),
         )
 
+    def _active_subtitle_mode(self):
+        return self.settings.ttx_mode if self.is_pal_active() else self.settings.cc_mode
+
     def _format_video_cc_from_en(self, en):
         if en is None:
             return None
+        if self.is_pal_active():
+            return dict(
+                standard="teletext",
+                mode=self.settings.ttx_mode,
+                enabled_requested=bool(en["requested"]),
+                enabled_applied=bool(en["applied"]),
+                present=bool(self.ttx_decoder.present),
+                active_page=self.ttx_decoder.active_page,
+                subtitle_pages=sorted(self.ttx_decoder.subtitle_pages),
+                packets_decoded=self.ttx_decoder.packets_decoded,
+                lines=self.ttx_decoder.displayed_lines(),
+            )
         return dict(
+            standard="cea608",
             mode=self.settings.cc_mode,
             enabled_requested=bool(en["requested"]),
             enabled_applied=bool(en["applied"]),
@@ -561,7 +577,11 @@ class VideoHardwareMixin:
                 pass
 
     def push_cc_cells(self, force=False):
-        payload = self.cc_decoder.render_osd_payload()
+        payload = (
+            self.ttx_decoder.render_osd_payload()
+            if self.is_pal_active()
+            else self.cc_decoder.render_osd_payload()
+        )
         if not force and payload == self._cc_last_payload:
             return
         try:
@@ -575,8 +595,12 @@ class VideoHardwareMixin:
             state = self.switch_state(self.video_cc_en_path)
             if state is None:
                 return
-            self.cc_decoder.set_channel(self.settings.cc_mode)
-            want = 1 if self.settings.cc_mode != "off" else 0
+            if self.is_pal_active():
+                self.ttx_decoder.set_mode(self.settings.ttx_mode)
+                want = 1 if self.settings.ttx_mode != "off" else 0
+            else:
+                self.cc_decoder.set_channel(self.settings.cc_mode)
+                want = 1 if self.settings.cc_mode != "off" else 0
             self.push_cc_cells(force=True)
             self.ensure_osd_thread()
             if state["requested"] == want:
@@ -608,7 +632,42 @@ class VideoHardwareMixin:
 
     def poll_video_cc(self):
         video_active = self._video_signal_active()
+        is_pal = self.is_pal_active()
         with self.video_cc_lock:
+            if is_pal:
+                present = False
+                changed = False
+                now = time.monotonic()
+                max_reads = 64 if self.settings.ttx_mode != "off" else 1
+                got_any = False
+                for _ in range(max_reads):
+                    try:
+                        raw = self.video_cc_path.read_text()
+                    except OSError:
+                        return
+                    parsed = parse_video_cc_sysfs(raw)
+                    if parsed is None:
+                        break
+                    got_any = True
+                    p_flag, words = parsed
+                    present = bool(p_flag and video_active)
+                    if self.settings.ttx_mode != "off":
+                        for is_start, b1, b2 in words:
+                            if self.ttx_decoder.feed_word(is_start, b1, b2, now=now):
+                                changed = True
+                    if len(words) != 16:
+                        break
+                if not got_any:
+                    return
+                if self.settings.ttx_mode != "off":
+                    if self.ttx_decoder.tick(present, now=now):
+                        changed = True
+                    if changed:
+                        self.push_cc_cells(force=False)
+                else:
+                    self.ttx_decoder.present = present
+                return
+
             try:
                 raw = self.video_cc_path.read_text()
             except OSError:
@@ -761,8 +820,8 @@ class VideoHardwareMixin:
         tick = 0
         while not self._osd_stop.wait(0.10):
             tick += 1
-            # Drain 16-entry Line 21 CC FIFO at 10 Hz when CC enabled (or probe presence at 2 Hz)
-            if self.settings.cc_mode != "off" or (tick % 5 == 0):
+            # Drain Line 21 CC / PAL WST Teletext FIFO at 10 Hz when enabled (or probe presence at 2 Hz)
+            if self._active_subtitle_mode() != "off" or (tick % 5 == 0):
                 self.poll_video_cc()
             # Poll Line 20 WSS & Auto-Squeeze LD controller at ~3.3 Hz
             if tick % 3 == 0:
