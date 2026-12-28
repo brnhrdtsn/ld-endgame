@@ -2,18 +2,50 @@
 # The generated PLL SDC supplies reference/output clocks.
 # Use its clock target rather than an RTL port optimized out of the netlist.
 derive_clock_uncertainty
-# Trace the actual PLL output net to the inverted forwarded clock.
-set pclk_col [get_clocks {video|*pixel_clock|pixel_pll*_outclk0}]
-if {[get_collection_size $pclk_col] != 1} {error "Missing pixel PLL output clock"}
-set pclk [get_clock_info -targets $pclk_col]
-if {[get_collection_size $pclk] != 1} {error "Missing pixel PLL output"}
+# Trace the actual PLL output net (or dual-rate glitch-free PAL pixel mux) to the inverted forwarded clock.
 set prefclk [get_clocks {video|*pixel_clock|pixel_pll*_refclk}]
 if {[get_collection_size $prefclk] != 1} {error "Missing pixel PLL reference clock"}
-create_generated_clock -name hdmi_capture -source $pclk -divide_by 1 -invert [get_ports HDMI_TX_CLK]
-# ADV7513 Rev B requires setup 1.8 ns, hold 1.3 ns. Reserve another 0.5 ns
-# each direction for unmeasured board data/clock skew; qualify on hardware.
-set_output_delay -clock hdmi_capture -max 2.3 [get_ports {HDMI_TX_D[*] HDMI_TX_DE HDMI_TX_HS HDMI_TX_VS}]
-set_output_delay -clock hdmi_capture -min -1.8 [get_ports {HDMI_TX_D[*] HDMI_TX_DE HDMI_TX_HS HDMI_TX_VS}]
+set pmux [get_pins -nowarn {video|*pixel_mux|audio_clk_mux|clksel_inst|reduce_or_0|combout}]
+if {[get_collection_size $pmux] == 1} {
+ set pclk74_col [get_clocks {video|*pixel_clock|pixel_pll_pal_dual_outclk0}]
+ set pclk27_col [get_clocks {video|*pixel_clock|pixel_pll_pal_dual_outclk1}]
+ if {[get_collection_size $pclk74_col] != 1 || [get_collection_size $pclk27_col] != 1} {error "Missing PAL dual pixel PLL clocks"}
+ set pclk74_name [get_clock_info -name $pclk74_col]
+ set pclk27_name [get_clock_info -name $pclk27_col]
+ set pclk74 [get_clock_info -targets $pclk74_col]
+ set pclk27 [get_clock_info -targets $pclk27_col]
+ create_generated_clock -name pixel_mux_74 -source $pclk74 -master_clock $pclk74_name -divide_by 1 $pmux
+ create_generated_clock -name pixel_mux_27 -source $pclk27 -master_clock $pclk27_name -divide_by 1 $pmux -add
+ create_generated_clock -name hdmi_capture -source $pmux -master_clock pixel_mux_74 -divide_by 1 -invert [get_ports HDMI_TX_CLK]
+ create_generated_clock -name hdmi_capture_27 -source $pmux -master_clock pixel_mux_27 -divide_by 1 -invert [get_ports HDMI_TX_CLK] -add
+ # ADV7513 Rev B requires setup 1.8 ns, hold 1.3 ns (+0.5 ns board skew margin each direction).
+ set_output_delay -clock hdmi_capture -max 2.3 [get_ports {HDMI_TX_D[*] HDMI_TX_DE HDMI_TX_HS HDMI_TX_VS}]
+ set_output_delay -clock hdmi_capture -min -1.8 [get_ports {HDMI_TX_D[*] HDMI_TX_DE HDMI_TX_HS HDMI_TX_VS}]
+ set_output_delay -clock hdmi_capture_27 -max 2.3 [get_ports {HDMI_TX_D[*] HDMI_TX_DE HDMI_TX_HS HDMI_TX_VS}] -add_delay
+ set_output_delay -clock hdmi_capture_27 -min -1.8 [get_ports {HDMI_TX_D[*] HDMI_TX_DE HDMI_TX_HS HDMI_TX_VS}] -add_delay
+ set_clock_groups -logically_exclusive \
+  -group [get_clocks {pixel_mux_74 hdmi_capture}] \
+  -group [get_clocks {pixel_mux_27 hdmi_capture_27}]
+ set_clock_groups -asynchronous \
+  -group [get_clocks [list $pclk74_name pixel_mux_74 hdmi_capture]] \
+  -group [get_clocks [list $pclk27_name pixel_mux_27 hdmi_capture_27]]
+ set pmux_first [get_registers {video|*pixel_mux|audio_clk_mux|clksel_inst|ena_r0[*]}]
+ if {[get_collection_size $pmux_first] != 2} {error "Missing pixel_mux synchronizer entry registers"}
+ set_false_path -to $pmux_first
+ set pixel_group [get_clocks [list $pclk74_name $pclk27_name pixel_mux_74 pixel_mux_27 hdmi_capture hdmi_capture_27]]
+ post_message -type info "PAL_PIXEL_MUX: 74.25 MHz (720p50) / 27.00 MHz (576p/576i) glitch-free clock mux constrained"
+} else {
+ set pclk_col [get_clocks {video|*pixel_clock|pixel_pll*_outclk0}]
+ if {[get_collection_size $pclk_col] != 1} {error "Missing pixel PLL output clock"}
+ set pclk [get_clock_info -targets $pclk_col]
+ if {[get_collection_size $pclk] != 1} {error "Missing pixel PLL output"}
+ create_generated_clock -name hdmi_capture -source $pclk -divide_by 1 -invert [get_ports HDMI_TX_CLK]
+ # ADV7513 Rev B requires setup 1.8 ns, hold 1.3 ns. Reserve another 0.5 ns
+ # each direction for unmeasured board data/clock skew; qualify on hardware.
+ set_output_delay -clock hdmi_capture -max 2.3 [get_ports {HDMI_TX_D[*] HDMI_TX_DE HDMI_TX_HS HDMI_TX_VS}]
+ set_output_delay -clock hdmi_capture -min -1.8 [get_ports {HDMI_TX_D[*] HDMI_TX_DE HDMI_TX_HS HDMI_TX_VS}]
+ set pixel_group [add_to_collection $pclk_col [get_clocks {hdmi_capture}]]
+}
 foreach chain {video|pixel_init video|control_init video|output_stage|output_reset} {
  set clears [get_pins [list ${chain}|mka_rst_meta0|clrn ${chain}|mka_rst_meta1|clrn [format {%s|rst_pipe[0]|clrn} $chain]]]
  if {[get_collection_size $clears] != 3} {error "Missing reset synchronizer $chain"}
@@ -55,7 +87,7 @@ set_input_delay -clock debug_tck -clock_fall -min 0 [get_ports {altera_reserved_
 set_output_delay -clock debug_tck -max 10 [get_ports altera_reserved_tdo]
 set_output_delay -clock debug_tck -min 0 [get_ports altera_reserved_tdo]
 set_clock_groups -asynchronous -group [get_clocks debug_tck]
-set_clock_groups -asynchronous -group $prefclk -group [add_to_collection $pclk_col [get_clocks {hdmi_capture}]] -group $fabric_clocks -group [get_clocks {core_clock|core_pll_outclk0 core_clock|core_pll_outclk1}] -group [get_clocks {core_clock|core_pll_outclk2}]
+set_clock_groups -asynchronous -group $prefclk -group $pixel_group -group $fabric_clocks -group [get_clocks {core_clock|core_pll_outclk0 core_clock|core_pll_outclk1}] -group [get_clocks {core_clock|core_pll_outclk2}]
 # LED delays are bookkeeping for human indicators, not a synchronous receiver.
 set_output_delay -clock $prefclk -max 2 [get_ports {LED[*]}]
 set_output_delay -clock $prefclk -min 0 [get_ports {LED[*]}]

@@ -56,7 +56,8 @@ module neural_memory_output #(
  output wire [23:0] deint_status,
  input wire [8:0] zoom_ctrl = 9'd60,
  output logic [8:0] zoom_applied,
- output wire scan_480i_pixel
+ output wire scan_480i_pixel,
+ output wire sd_576_pixel
 
 );
 
@@ -174,7 +175,10 @@ module neural_memory_output #(
   .job_parity(window_parity),.job_midpoint(),.job_time(window_time),.next_time(second_time),
   .done(pair_done),.discard(),.cancel(window_cancel),.overrun(window_overrun),
   .pins(history_pins),.busy(window_busy),.discontinuity(window_gap));
- wire z_scan_480i = DIRECT_480 && zoom_ctrl[0];
+ wire z_pal_sd    = PAL_MODE && (zoom_ctrl[6:5] == 2'b11);
+ logic z_pal_sd_r;
+ always_ff @(posedge clk) if (cr) z_pal_sd_r <= 1'b0; else z_pal_sd_r <= z_pal_sd;
+ wire z_scan_480i = (DIRECT_480 && zoom_ctrl[0]) || (z_pal_sd && zoom_ctrl[0]);
  bwdif_picture_queue pictures(.clk,.reset(cr),.flush(flush_windows||window_gap),
   .decision_previous(job_old),.decision_following(job_opposite),.decision_parity(job_parity),
   .decision_valid,.decision_bank,.decision_film(decision_film && !z_scan_480i),.decision_emit(z_scan_480i ? 1'b1 : decision_emit),.decision_long(decision_long && !z_scan_480i),.decision_next,
@@ -303,15 +307,17 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
  // In PAL_MODE, zoom_ctrl[6:0] encodes vstart in 2-line units (0..72 -> 0..144 lines, default 36 -> 72 lines).
  localparam logic [6:0] ZOOM_VSTART_DEF = DIRECT_480 ? 7'd0 : (PAL_MODE ? 7'd36 : 7'd60);
  localparam logic [6:0] ZOOM_VSTART_MAX = PAL_MODE ? 7'd72 : 7'd120;
- wire [1:0] z_req_mode   = (zoom_ctrl[8:7] <= 2'd2) ? zoom_ctrl[8:7] : 2'd0;
- wire [6:0] z_req_vstart = (zoom_ctrl[6:0] <= ZOOM_VSTART_MAX) ? zoom_ctrl[6:0] : ZOOM_VSTART_DEF;
+ wire [1:0] z_req_mode   = z_pal_sd ? ((zoom_ctrl[8:7] == 2'd2) ? 2'd2 : 2'd0)
+                                    : ((zoom_ctrl[8:7] <= 2'd2) ? zoom_ctrl[8:7] : 2'd0);
+ wire [6:0] z_req_vstart = z_pal_sd ? {5'b11000, zoom_ctrl[1:0]}
+                                    : ((zoom_ctrl[6:0] <= ZOOM_VSTART_MAX) ? zoom_ctrl[6:0] : ZOOM_VSTART_DEF);
  wire [9:0] z_vstart_px  = PAL_MODE ? {2'b00, z_req_vstart, 1'b0} : {3'b000, z_req_vstart};
  wire [9:0] z_need_lo    = (z_vstart_px >= 10'd2) ? (z_vstart_px - 10'd2) : 10'd0;
  wire [9:0] z_need_hi    = PAL_MODE
   ? ((z_vstart_px + 10'd433 <= 10'd575) ? (z_vstart_px + 10'd433) : 10'd575)
   : ((z_vstart_px <= 10'd118) ? (z_vstart_px + 10'd361) : 10'd479);
- wire [ROW_W-1:0] z_pair_start = (!DIRECT_480 && z_req_mode == 2'd1) ? ROW_W'({z_need_lo[9:3], 2'b00}) : ROW_W'(0);
- wire [8:0] z_pair_end   = (!DIRECT_480 && z_req_mode == 2'd1) ? (z_need_hi[9:1] + 9'd1) : 9'(ROWS);
+ wire [ROW_W-1:0] z_pair_start = (!DIRECT_480 && !z_pal_sd && z_req_mode == 2'd1) ? ROW_W'({z_need_lo[9:3], 2'b00}) : ROW_W'(0);
+ wire [8:0] z_pair_end   = (!DIRECT_480 && !z_pal_sd && z_req_mode == 2'd1) ? (z_need_hi[9:1] + 9'd1) : 9'(ROWS);
  logic [1:0] cycle_zoom_mode;
  logic [6:0] cycle_zoom_vstart;
  logic [ROW_W-1:0] cycle_pair_start;
@@ -322,6 +328,7 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
  generate
   if (DIRECT_480) begin : gen_direct480_raster
+   assign sd_576_pixel = 1'b0;
    direct480_raster #(.BOB(BOB),.WIDTH(WIDTH),.ROWS(ROWS),.STALE_FRAMES(STALE_FRAMES),.PX_BITS(PX_BITS),.YCBCR10(YCBCR10)) raster(
     .film_request,.film_mode,.video_pixel_flags,.pixel_clk(pixel_clk),.reset(pr),
     .command(command),.command_valid(command_valid),.command_take(command_take),
@@ -332,16 +339,15 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
     .row_underflows(row_underflows),.frames_repeated(frames_repeated),.signal_lost(signal_lost),.event_overflow(event_overflow),
     .zoom_ctrl(zoom_ctrl),.zoom_applied(),.scan_480i_out(scan_480i_pixel));
   end else begin : gen_direct720_raster
-   assign scan_480i_pixel = 1'b0;
    neural_cached_raster #(.BOB(BOB),.WIDTH(WIDTH),.ROWS(ROWS),.H_ACTIVE(H_ACTIVE),.H_FRONT(H_FRONT),.H_SYNC(H_SYNC),.H_BACK(H_BACK),
-    .V_FRONT(V_FRONT),.V_SYNC(V_SYNC),.V_BACK(V_BACK),.STALE_FRAMES(STALE_FRAMES),.PX_BITS(PX_BITS),.YCBCR10(YCBCR10)) raster(.film_request,.film_mode,
+    .V_FRONT(V_FRONT),.V_SYNC(V_SYNC),.V_BACK(V_BACK),.STALE_FRAMES(STALE_FRAMES),.PX_BITS(PX_BITS),.YCBCR10(YCBCR10),.PAL_MODE(PAL_MODE)) raster(.film_request,.film_mode,
     .video_pixel_flags,.pixel_clk(pixel_clk),.reset(pr),.command(command),.command_valid(command_valid),.command_take(command_take),
     .event_data(event_data),.event_valid(event_valid),.event_ready(event_ready),
     .cache_read(cache_read),.cache_slot(cache_slot),.cache_x(cache_x),.cache_valid(cache_valid),.cache_data(cache_data),
     .out_rgb(out_rgb),.out_de(out_de),.out_hsync_n(out_hsync_n),.out_vsync_n(out_vsync_n),.out_good(out_good),.out_colour_good(out_colour_good),
     .out_frame_start(out_frame_start),.out_parity(out_parity),.out_field(out_field),.out_x(out_x),.out_y(out_y),
     .row_underflows(row_underflows),.frames_repeated(frames_repeated),.signal_lost(signal_lost),.event_overflow(event_overflow),
-    .zoom_applied());
+    .zoom_ctrl(zoom_ctrl),.zoom_applied(),.pal_idle_sd(z_pal_sd_r),.sd_576_out(sd_576_pixel),.scan_576i_out(scan_480i_pixel));
   end
  endgenerate
 
@@ -470,7 +476,7 @@ neural_read_arbiter #(.PREFER_B(1)) cadence_or_fields(.clk,.reset(cr),.a_araddr(
 
  logic cycle_active,frame_requested,header_sent,adopted,fetch_active;
  wire eligible;
- wire parity_ok    = !(DIRECT_480 && z_scan_480i && req_is_480i) || (pending_parity == req_next_parity);
+ wire parity_ok    = !((DIRECT_480 || z_pal_sd) && z_scan_480i && req_is_480i) || (pending_parity == req_next_parity);
  wire take_pending = pending_valid && !restart_sync && eligible && parity_ok;
  wire launch = !event_available && !fault && !cycle_active && frame_requested &&
                (take_pending || front_valid);

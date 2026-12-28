@@ -9,7 +9,6 @@ set_global_assignment -name NUM_PARALLEL_PROCESSORS 8
 set_global_assignment -name MAX_BALANCING_DSP_BLOCKS 188
 set_global_assignment -name IP_FILE "ip/EMIF_Qsys_emif_io96b_lpddr4_0.ip"
 set_global_assignment -name IP_FILE "ip/EMIF_Qsys_iopll_0.ip"
-set_global_assignment -name IP_FILE "ip/pixel_pll_74m25.ip"
 set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to CLOCK1_50
 set_location_assignment PIN_V16  -to CLOCK1_50
 set_instance_assignment -name IO_STANDARD "1.1-V TRUE DIFFERENTIAL SIGNALING" -to LPDDR4B_REFCLK_p
@@ -211,6 +210,7 @@ set_location_assignment PIN_DJ27 -to LED[6]
 set_location_assignment PIN_DP30 -to LED[7]
 set_global_assignment -name RESERVE_ALL_UNUSED_PINS "AS INPUT TRI-STATED"
 set_global_assignment -name RESERVE_ALL_UNUSED_PINS_NO_OUTPUT_GND "AS INPUT TRI-STATED"
+set_global_assignment -name IP_FILE "ip/pixel_pll_pal_dual.ip"
 set_global_assignment -name IP_FILE "ip/core_pll.ip"
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/video_deemphasis.sv"
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/ntsc_sync.sv"

@@ -1,6 +1,7 @@
 param(
     [string]$QuestaBin = 'C:\altera_pro\26.1.1\questa_fse\win64',
-    [switch]$ProductionOnly
+    [switch]$ProductionOnly,
+    [string]$Filter = ''
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
@@ -605,6 +606,7 @@ try {
             @{
                 Name   = 'audit_p2_rtl_fixes'
                 Files  = @(
+                    $ipmSync,
                     '../../../fpga/rtl/rf_native_mac.v',
                     '../../../fpga/rtl/reconstructed_pixel.sv',
                     '../../../fpga/rtl/scale_rgb4_pairs.sv',
@@ -985,6 +987,7 @@ try {
             @{
                 Name   = 'pal_s3_scaler'
                 Files  = @(
+                    $ipmSync,
                     '../../../fpga/rtl/rf_native_mac.v',
                     '../../../fpga/rtl/reconstructed_pixel.sv',
                     '../../../fpga/rtl/scale_rgb4_pairs.sv',
@@ -994,10 +997,11 @@ try {
                 )
                 Top    = 'tb_pal_s3_scaler'
                 Args   = @('-L', 'tennm_ver')
-                Marker = 'PASS ALL PAL STAGE 3 SCALER (720P50 VIC19 3-MODE + 9-BIT ROWS) CHECKS!'
+                Marker = 'PASS ALL PAL STAGE 3 SCALER (720P50 + 576P50 + 1440x576I50 RUNTIME SWITCHING) CHECKS!'
             }
         )
         foreach ($suite in $prodSuites) {
+            if ($Filter -and ($suite.Name -notmatch $Filter) -and ($suite.Top -notmatch $Filter)) { continue }
             $lib = "lib_$($suite.Name)"
             $log = "$($suite.Name).log"
             & $vlib $lib | Out-Null
@@ -1016,6 +1020,8 @@ try {
         }
     } finally { Pop-Location }
 
-    Write-Host '=== 2. Active HPS and host Python unit tests ==='
-    & (Join-Path $PSScriptRoot 'check_hps_software.ps1')
+    if (-not $ProductionOnly -and -not $Filter) {
+        Write-Host '=== 2. Active HPS and host Python unit tests ==='
+        & (Join-Path $PSScriptRoot 'check_hps_software.ps1')
+    }
 } finally { Pop-Location }

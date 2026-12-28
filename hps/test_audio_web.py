@@ -1941,4 +1941,107 @@ class WebTests(unittest.TestCase):
             self.assertEqual(vc["packets_decoded"], 2)
             self.assertEqual(vc["lines"], ["PAL PAGE 888 OK"])
 
+    def test_pal_direct_576p_576i_live_switching(self):
+        from hps import fpga_core
+        from hps.osd_renderer import format_osd_rows
+
+        tmp = Path(self.tmp.name)
+        fw = tmp / "fw_pal576"
+        cdir = fw / "cores"
+        cdir.mkdir(parents=True)
+        pal_rbf = cdir / "pal.core.rbf"
+        pal_rbf.write_bytes(b"PAL-ALLINONE-FABRIC")
+        (fw / "SHA256SUMS").write_text(f"{fpga_core.sha256_file(pal_rbf)}  cores/pal.core.rbf\n", encoding="utf-8")
+        cfile = tmp / "pal576_core_sel"
+        afile = tmp / "pal576_core_act"
+        afile.write_text("ntsc\n", encoding="utf-8")
+
+        self.server.core_firmware_dir = fw
+        self.server.core_file = cfile
+        self.server.core_active_file = afile
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": self.server.token}
+
+        # /api/pal-output rejects with 409 when NTSC core is active
+        self.assertEqual(self.request("POST", "/api/pal-output", '{"output":"576p"}', headers)[0], 409)
+
+        # Activate PAL core and save custom 720p50 settings (must stay untouched by 576p/576i!)
+        afile.write_text("pal\n", encoding="utf-8")
+        self.settings.save(zoom_mode=1, zoom_vstart_pal=52)
+        zoom_p = self.sysfs_dir / "video_zoom"
+        deint_p = self.sysfs_dir / "video_deint"
+        wss_p = self.sysfs_dir / "video_wss"
+        osd_cells_p = self.sysfs_dir / "video_osd_cells"
+        zoom_p.write_text("1 52 1 52\n")
+        deint_p.write_text("1 0 0 0 0\n")
+        wss_p.write_text("1 1 0008\n")
+        osd_cells_p.write_text("")
+
+        orig_w = Path.write_text
+        def fake_zw(p, txt, *a, **kw):
+            if p == zoom_p:
+                m, vs = txt.strip().split()
+                return orig_w(p, f"{m} {vs} {m} {vs}\n", *a, **kw)
+            return orig_w(p, txt, *a, **kw)
+
+        with patch.object(Path, "write_text", fake_zw):
+            # Validation rejects unknown output/hmode/aspect
+            self.assertEqual(self.request("POST", "/api/pal-output", '{"output":"480p"}', headers)[0], 400)
+            self.assertEqual(self.request("POST", "/api/pal-output", '{"aspect":1}', headers)[0], 400)
+
+            # Switch 720p50 -> 576p50 Rec.601 4:3 -> mode=0, vstart=96
+            code, b1 = self.request("POST", "/api/pal-output", '{"output":"576p","hmode":0,"aspect":0}', headers)
+            self.assertEqual(code, 200, b1)
+            r1 = json.loads(b1)
+            self.assertEqual((r1["mode_applied"], r1["vstart_applied"], r1["pal_output_applied"]), (0, 96, "576p"))
+            self.assertEqual((self.settings.zoom_mode, self.settings.zoom_vstart_pal), (1, 52))
+
+            # Switch 576p50 -> 576i50 1:1 Raw 4fsc 4:3 -> mode=0, vstart=99 (96 | 2 | 1)
+            code, b2 = self.request("POST", "/api/pal-output", '{"output":"576i","hmode":1,"aspect":0}', headers)
+            self.assertEqual(code, 200, b2)
+            r2 = json.loads(b2)
+            self.assertEqual((r2["mode_applied"], r2["vstart_applied"], r2["pal_output_applied"]), (0, 99, "576i"))
+            reloaded = Settings(self.path)
+            self.assertEqual((reloaded.pal_output, reloaded.pal_sd_hmode, reloaded.pal_sd_aspect), ("576i", 1, 0))
+
+            # /api/status + push_osd_cells annotate active 576i mode as '576i' / '576i RAW' (including batched snapshot)
+            snap_p = self.sysfs_dir / "video_snapshot"
+            snap_p.write_text("video_zoom=0 99 0 99\nvideo_deint=1 0 0 0 2\n")
+            st576 = json.loads(self.request("GET", "/api/status")[1])
+            self.assertEqual(st576["video_deint"]["mode"], "576i")
+            self.assertEqual(st576["video_zoom"]["pal_output_applied"], "576i")
+            self.server.push_osd_cells(force=True, web_address="192.168.1.150:8080", idle_only=False)
+            self.assertIn("576i RAW", "".join(ch for _, ch in format_osd_rows(None, st576["video_deint"], None, None, None)[1]))
+            self.assertIn("576i RAW", osd_cells_p.read_text().splitlines()[1][1::2])
+            snap_p.unlink()
+
+            # restore_video_zoom restores 576i (0 99) cleanly across boot
+            orig_w(zoom_p, "0 36 0 36\n")
+            self.server.restore_video_zoom()
+            self.assertEqual(zoom_p.read_text().strip(), "0 99 0 99")
+
+            # PAL Line 23 WSS Auto-Anamorphic engages mode=2 (VIC 22) keeping vstart=99, then restores aspect=0 (VIC 21)
+            wss_p.write_text("1 2 0007\n")
+            for _ in range(3):
+                self.server.poll_video_wss()
+            self.assertTrue(self.server._wss_auto_engaged)
+            self.assertEqual(zoom_p.read_text().strip(), "2 99 2 99")
+            wss_p.write_text("0 3 0000\n")
+            for _ in range(3):
+                self.server.poll_video_wss()
+            self.assertFalse(self.server._wss_auto_engaged)
+            self.assertEqual(zoom_p.read_text().strip(), "0 99 0 99")
+
+            # Switch back to 720p50 -> restores saved 720p50 zoom_mode=1, zoom_vstart_pal=52!
+            code, b3 = self.request("POST", "/api/pal-output", '{"output":"720p"}', headers)
+            self.assertEqual(code, 200, b3)
+            r3 = json.loads(b3)
+            self.assertEqual((r3["mode_applied"], r3["vstart_applied"], r3["pal_output_applied"]), (1, 52, "720p"))
+
+            # Verify UI markup & JS include PAL live resolution switcher
+            html = self.request("GET", "/")[1]
+            js = self.request("GET", "/app.js")[1]
+            self.assertIn(b'id="pal-output"', html)
+            self.assertIn(b'/api/pal-output', js)
+            self.assertIn(b'576i Native Interlaced (1:1)', js)
+
 if __name__ == "__main__": unittest.main()

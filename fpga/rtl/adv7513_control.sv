@@ -24,9 +24,12 @@ module adv7513_control #(
  // Runtime HDMI AVI InfoFrame active-format aspect (0 = 4:3 pillarboxed, 1 = 16:9 full-frame).
  input logic video_aspect_wide=1'b0,
  output logic video_aspect_applied,
- // Runtime DIRECT_480 scan mode (0 = 720x480p VIC 2/3 1x PR, 1 = 1440x480i VIC 6/7 2x PR).
+ // Runtime DIRECT_480 / PAL SD scan mode (0 = progressive 480p/576p, 1 = interlaced 480i/576i 2x PR).
  input logic video_interlaced=1'b0,
- output logic video_interlaced_applied
+ output logic video_interlaced_applied,
+ // Runtime PAL Direct 576 SD mode (0 = 720p50 VIC 19 @ 74.25 MHz, 1 = 576p/576i @ 27.00 MHz).
+ input logic video_sd=1'b0,
+ output logic video_sd_applied
 );
  (* altera_attribute="-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *) logic [1:0] irq_sync;
  always_ff @(posedge clk or posedge reset)
@@ -34,10 +37,11 @@ module adv7513_control #(
  typedef enum logic [5:0] {DELAY,POLL,POLL_DONE,QUIET,POWER,CLEAR_IRQ,EDID_ADDR,EDID_TRIES,EDID_SEG,
  EDID_DELAY,EDID_STATUS,EDID_STATUS_DONE,EDID_READ,EDID_BYTE,EDID_NEXT,PARSE_WAIT,
  CFG_WRITE,CFG_READ,CFG_CHECK,HPD,HPD_DONE,IRQ,IRQ_DONE,PLL,PLL_DONE,ENABLE,ENABLE_READ,ENABLE_CHECK,
- ACTIVE,AUDIO_MUTE,AUDIO_MUTE_READ,AUDIO_MUTE_CHECK,FAIL_MUTE,RETRY,WAIT_BUS} state_t;
+ ACTIVE,AUDIO_MUTE,AUDIO_MUTE_READ,AUDIO_MUTE_CHECK,MODE_WAIT,FAIL_MUTE,RETRY,WAIT_BUS} state_t;
  state_t state,resume_state;
  logic [1:0] active_mode;
- logic reconfig_audio,active_wide,active_interlaced,reconfig_avi;
+ logic reconfig_audio,active_wide,active_interlaced,active_sd,reconfig_avi;
+ wire eff_sd = DIRECT_480 || (PAL_MODE && active_sd);
  logic [$clog2(RETRY_CYCLES+1)-1:0] timer;
  logic [7:0] edid_index;
  logic [$clog2(EDID_POLLS+1)-1:0] polls;
@@ -70,18 +74,18 @@ module adv7513_control #(
    12: config_word=16'h4000;
    13: config_word=16'h4401;
    14: config_word=16'h4ac0;
-   15: config_word=(DIRECT_480 && active_interlaced) ? 16'h3bc2 : 16'h3bc0;
-   16: config_word=DIRECT_480 ? (PAL_MODE ? (active_interlaced ? (active_wide ? 16'h3c16 : 16'h3c15)
-                                                               : (active_wide ? 16'h3c12 : 16'h3c11))
-                                          : (active_interlaced ? (active_wide ? 16'h3c07 : 16'h3c06)
-                                                               : (active_wide ? 16'h3c03 : 16'h3c02)))
-                              : (PAL_MODE ? 16'h3c13 : 16'h3c04);
+   15: config_word=(eff_sd && active_interlaced) ? 16'h3bc2 : 16'h3bc0;
+   16: config_word=eff_sd ? (PAL_MODE ? (active_interlaced ? (active_wide ? 16'h3c16 : 16'h3c15)
+                                                           : (active_wide ? 16'h3c12 : 16'h3c11))
+                                      : (active_interlaced ? (active_wide ? 16'h3c07 : 16'h3c06)
+                                                           : (active_wide ? 16'h3c03 : 16'h3c02)))
+                          : (PAL_MODE ? 16'h3c13 : 16'h3c04);
    17: config_word=16'h5510;
    // AVI PB2: C=01 (ITU-R BT.601 / SMPTE 170M).
-   //   DIRECT_480=0 (720p): M=10 (16:9 frame), AFD R=1010 (16:9) or R=1001 (4:3 pillarbox).
-   //   DIRECT_480=1 (480p/i): M=10 R=1010 (0x6A) for 16:9 Squeeze, M=01 R=1001 (0x59) for true 4:3.
-   18: config_word=DIRECT_480 ? (active_wide ? 16'h566a : 16'h5659)
-                              : (active_wide ? 16'h566a : 16'h5669);
+   //   720p:    M=10 (16:9 frame), AFD R=1010 (16:9) or R=1001 (4:3 pillarbox).
+   //   480/576: M=10 R=1010 (0x6A) for 16:9 Anamorphic, M=01 R=1001 (0x59) for true 4:3.
+   18: config_word=eff_sd ? (active_wide ? 16'h566a : 16'h5659)
+                          : (active_wide ? 16'h566a : 16'h5669);
    19: config_word=16'h5704;
    20: config_word=16'h4a80;
    21: config_word=16'h4411;
@@ -131,6 +135,7 @@ module adv7513_control #(
    audio_mode_busy<=0;reconfig_audio<=0;
    active_wide<=1'b0;video_aspect_applied<=1'b0;
    active_interlaced<=1'b0;video_interlaced_applied<=1'b0;
+   active_sd<=1'b0;video_sd_applied<=1'b0;
    reconfig_avi<=1'b0;
   end else begin
    start<=0;edid_start<=0;edid_byte_valid<=0;
@@ -145,7 +150,7 @@ module adv7513_control #(
     DELAY:if(timer==POLL_CYCLES-1) begin timer<=0;state<=POLL;end else timer<=timer+1'b1;
     POLL:issue(1,7'h39,8'h42,0,POLL_DONE);
     POLL_DONE:if((read_data & CONNECTION_MASK)==CONNECTION_MASK) begin ready<=0;state<=QUIET;end
-      else begin active_mode<=audio_mode;audio_clk_48k<=audio_mode[0];audio_mode_applied<=audio_mode;state<=DELAY;end
+      else begin active_mode<=audio_mode;audio_clk_48k<=audio_mode[0];audio_mode_applied<=audio_mode;active_sd<=PAL_MODE && video_sd;video_sd_applied<=PAL_MODE && video_sd;state<=DELAY;end
     QUIET:issue(0,7'h39,8'ha1,8'h3c,POWER);
     POWER:issue(0,7'h39,8'h41,8'h10,CLEAR_IRQ);
     CLEAR_IRQ:issue(0,7'h39,8'h96,8'hc0,EDID_ADDR);
@@ -166,7 +171,7 @@ module adv7513_control #(
       else begin edid_index<=edid_index+1'b1;state<=EDID_READ;end
     PARSE_WAIT:if(edid_done) begin
      if(!edid_valid || !edid_supported) fail(1);
-     else begin active_mode<=audio_mode;audio_clk_48k<=audio_mode[0];active_wide<=video_aspect_wide;active_interlaced<=DIRECT_480 && video_interlaced;reconfig_audio<=0;reconfig_avi<=0;audio_mode_busy<=0;config_index<=0;state<=CFG_WRITE;end
+     else begin active_mode<=audio_mode;audio_clk_48k<=audio_mode[0];active_wide<=video_aspect_wide;active_sd<=PAL_MODE && video_sd;active_interlaced<=(DIRECT_480 || (PAL_MODE && video_sd)) && video_interlaced;reconfig_audio<=0;reconfig_avi<=0;audio_mode_busy<=0;config_index<=0;state<=CFG_WRITE;end
     end
     CFG_WRITE:issue(0,7'h39,config_word[15:8],config_word[7:0],CFG_READ);
     CFG_READ:issue(1,7'h39,config_word[15:8],0,CFG_CHECK);
@@ -175,12 +180,14 @@ module adv7513_control #(
        reconfig_avi<=0;
        video_aspect_applied<=active_wide;
        video_interlaced_applied<=active_interlaced;
+       video_sd_applied<=active_sd;
        timer<=0;
        state<=ready?ACTIVE:HPD;
       end else if(config_index==44) begin
        audio_mode_applied<=active_mode;
        video_aspect_applied<=active_wide;
        video_interlaced_applied<=active_interlaced;
+       video_sd_applied<=active_sd;
        audio_mode_busy<=0;
        if(reconfig_audio) begin
         reconfig_audio<=0;
@@ -191,6 +198,7 @@ module adv7513_control #(
        audio_mode_applied<=active_mode;
        video_aspect_applied<=active_wide;
        video_interlaced_applied<=active_interlaced;
+       video_sd_applied<=active_sd;
        state<=HPD;
       end else begin config_index<=config_index+1'b1;state<=CFG_WRITE;end
     HPD:issue(1,7'h39,8'h42,0,HPD_DONE);
@@ -212,10 +220,18 @@ module adv7513_control #(
        end else begin
         active_mode<=audio_mode;audio_clk_48k<=audio_mode[0];audio_mode_applied<=audio_mode;
        end
-      end else if((video_aspect_wide!=video_aspect_applied) || (DIRECT_480 && (video_interlaced!=video_interlaced_applied))) begin
-       active_wide<=video_aspect_wide;active_interlaced<=DIRECT_480 && video_interlaced;reconfig_avi<=1;config_index<=6'd14;state<=CFG_WRITE;
+      end else if(PAL_MODE && (video_sd!=video_sd_applied)) begin
+       // Clock-frequency switch (74.25 <-> 27.00 MHz): mute TMDS, let ADV7513 PLL settle,
+       // reprogram VIC/PR/AVI, then verify HPD+PLL before re-enabling TMDS cleanly.
+       ready<=1'b0;active_sd<=video_sd;active_wide<=video_aspect_wide;
+       active_interlaced<=video_sd && video_interlaced;
+       reconfig_avi<=1'b1;config_index<=6'd14;timer<=0;
+       issue(0,7'h39,8'ha1,8'h3c,MODE_WAIT);
+      end else if((video_aspect_wide!=video_aspect_applied) || (eff_sd && (video_interlaced!=video_interlaced_applied))) begin
+       active_wide<=video_aspect_wide;active_interlaced<=eff_sd && video_interlaced;reconfig_avi<=1;config_index<=6'd14;state<=CFG_WRITE;
       end else if(timer==POLL_CYCLES-1) begin timer<=0;state<=HPD;end
       else timer<=timer+1'b1;
+    MODE_WAIT:if(timer==POLL_CYCLES-1) begin timer<=0;state<=CFG_WRITE;end else timer<=timer+1'b1;
     // Runtime audio rate/format switch: mute audio packets (keep AVI InfoFrame 0x11)
     // before reprogramming N, Channel Status, and Audio InfoFrame without blanking video.
     AUDIO_MUTE:issue(0,7'h39,8'h44,8'h11,AUDIO_MUTE_READ);
@@ -225,6 +241,7 @@ module adv7513_control #(
     FAIL_MUTE:begin timer<=0;issue(0,7'h39,8'ha1,8'h3c,RETRY);end
     RETRY:begin
      active_mode<=audio_mode;audio_clk_48k<=audio_mode[0];audio_mode_applied<=audio_mode;
+     active_sd<=PAL_MODE && video_sd;video_sd_applied<=PAL_MODE && video_sd;
      if(timer==RETRY_CYCLES-1) begin timer<=0;state<=POLL;end else timer<=timer+1'b1;
     end
     default:fail(4);

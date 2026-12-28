@@ -105,9 +105,12 @@ module yiq_dnr_csr #(
                         writedata[31:16] == 16'h5032 &&
                         writedata[15:12] == 4'd0 && writedata[7:5] == 3'd0;
  localparam logic [6:0] ZOOM_VSTART_MAX = PAL_MODE ? 7'd72 : 7'd120;
+ // PAL Direct 576 SD modes encode cleanly in vstart 96..99 (5'b11000 + {raw_4fsc, scan_576i}) with mode 0 (4:3) or 2 (16:9).
+ wire pal_sd_vstart_ok = PAL_MODE && (writedata[6:2] == 5'b11000) && (writedata[8:7] != 2'd1);
  wire valid_zoom_write = cti_write && !cti_read && byteenable == 4'hF &&
                          writedata[31:16] == 16'h5A4D &&
-                         writedata[15:9] == 7'd0 && writedata[8:7] <= 2'd2 && writedata[6:0] <= ZOOM_VSTART_MAX;
+                         writedata[15:9] == 7'd0 && writedata[8:7] <= 2'd2 &&
+                         ((writedata[6:0] <= ZOOM_VSTART_MAX) || pal_sd_vstart_ok);
 
  // Zoom control bus_clk -> core_clk CDC (9x ipm_cdc_1clk_sync + 4-cycle stability filter)
  // {zoom_mode[1:0], zoom_vstart[6:0]}, reset {2'd0, 7'd60} (NTSC) / {2'd0, 7'd36} (PAL)

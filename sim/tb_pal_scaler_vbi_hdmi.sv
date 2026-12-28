@@ -45,12 +45,13 @@ module tb_pal_s3_scaler;
     wire         signal_lost, event_overflow;
     logic [8:0]  zoom_ctrl = 9'd36;
     wire [8:0]   zoom_applied;
+    wire         film_mode, sd_576_out, scan_576i_out;
 
     neural_cached_raster #(
         .BOB(1), .WIDTH(928), .ROWS(288), .LIMITED_RANGE(1'b1),
         .PX_BITS(10), .YCBCR10(1'b1), .PAL_MODE(1'b1)
     ) u_raster (
-        .pixel_clk, .reset, .film_request(1'b1), .film_mode(),
+        .pixel_clk, .reset, .film_request(1'b1), .film_mode,
         .command, .command_valid, .command_take,
         .event_data, .event_valid, .event_ready(1'b1),
         .cache_read, .cache_slot, .cache_x, .cache_valid, .cache_data,
@@ -58,7 +59,8 @@ module tb_pal_s3_scaler;
         .out_frame_start, .out_parity, .out_field, .out_x, .out_y,
         .video_pixel_flags, .row_underflows, .frames_repeated,
         .signal_lost, .event_overflow,
-        .zoom_ctrl, .zoom_applied
+        .zoom_ctrl, .zoom_applied,
+        .sd_576_out, .scan_576i_out
     );
 
     // 576-row YCbCr10 PAL pattern:
@@ -84,6 +86,7 @@ module tb_pal_s3_scaler;
     logic [8:0]  next_grant_pair, retired, cycle_pair_end, cycle_pair_start;
     logic [1:0]  cycle_zoom_mode;
     logic [6:0]  cycle_zoom_vstart;
+    logic        cycle_parity = 1'b0, next_req_is_576i = 1'b0, next_req_par = 1'b0;
     logic [7:0]  cur_epoch = 8'd0;
     logic [63:0] cur_fid = 64'd1;
     logic        cycle_active = 1'b0, frame_requested = 1'b0, header_sent = 1'b0, adopted = 1'b0;
@@ -101,8 +104,12 @@ module tb_pal_s3_scaler;
             if (cache_read) begin
                 int p_row;
                 p_row = int'(slot_pair_row[cache_slot]);
-                cache_data <= {src_pal_ycbcr10(2*p_row + 1, int'(cache_x)),
-                               src_pal_ycbcr10(2*p_row,     int'(cache_x))};
+                if (cycle_parity)
+                    cache_data <= {src_pal_ycbcr10(2*p_row,     int'(cache_x)),
+                                   src_pal_ycbcr10(2*p_row + 1, int'(cache_x))};
+                else
+                    cache_data <= {src_pal_ycbcr10(2*p_row + 1, int'(cache_x)),
+                                   src_pal_ycbcr10(2*p_row,     int'(cache_x))};
             end
         end
     end
@@ -115,6 +122,7 @@ module tb_pal_s3_scaler;
             next_grant_pair <= 9'd0; retired <= 9'd0;
             cycle_pair_start <= 9'd0; cycle_pair_end <= 9'd288;
             cycle_zoom_mode <= 2'd0; cycle_zoom_vstart <= 7'd36;
+            cycle_parity <= 1'b0; next_req_is_576i <= 1'b0; next_req_par <= 1'b0;
             cur_epoch <= 8'd0; cur_fid <= 64'd1;
             cycle_active <= 1'b0; frame_requested <= 1'b0; header_sent <= 1'b0; adopted <= 1'b0;
             fetch_busy <= 1'b0; fetch_cnt <= 7'd0; fetch_row_r <= 9'd0;
@@ -124,7 +132,9 @@ module tb_pal_s3_scaler;
             command_valid <= 1'b0;
             if (event_valid) begin
                 if (event_data[17:16] == 2'b00) begin
-                    frame_requested <= 1'b1;
+                    frame_requested  <= 1'b1;
+                    next_req_is_576i <= event_data[1];
+                    next_req_par     <= event_data[0];
                 end else if (event_data[17:16] == 2'b01 && event_data[15:8] == cur_epoch && cycle_active) begin
                     adopted <= 1'b1;
                 end else if (event_data[17:16] == 2'b10 && event_data[15:8] == cur_epoch && cycle_active) begin
@@ -142,17 +152,20 @@ module tb_pal_s3_scaler;
             if (!cycle_active && frame_requested) begin
                 logic [9:0] z_vpx, z_lo, z_hi;
                 logic [8:0] p_start, p_end;
+                logic       is_sd;
+                is_sd   = (zoom_ctrl[6:5] == 2'b11);
                 z_vpx   = {2'b00, zoom_ctrl[6:0], 1'b0};
                 z_lo    = (z_vpx >= 10'd2) ? (z_vpx - 10'd2) : 10'd0;
                 z_hi    = (z_vpx + 10'd433 <= 10'd575) ? (z_vpx + 10'd433) : 10'd575;
-                p_start = (zoom_ctrl[8:7] == 2'd1) ? {z_lo[9:3], 2'b00} : 9'd0;
-                p_end   = (zoom_ctrl[8:7] == 2'd1) ? (z_hi[9:1] + 9'd1) : 9'd288;
+                p_start = (!is_sd && zoom_ctrl[8:7] == 2'd1) ? {z_lo[9:3], 2'b00} : 9'd0;
+                p_end   = (!is_sd && zoom_ctrl[8:7] == 2'd1) ? (z_hi[9:1] + 9'd1) : 9'd288;
                 cycle_active      <= 1'b1;
                 frame_requested   <= 1'b0;
                 cur_epoch         <= cur_epoch + 8'd1;
                 cur_fid           <= cur_fid + 64'd800000;
                 cycle_zoom_mode   <= zoom_ctrl[8:7];
                 cycle_zoom_vstart <= zoom_ctrl[6:0];
+                cycle_parity      <= (is_sd && zoom_ctrl[0]) ? (next_req_is_576i ? next_req_par : 1'b0) : 1'b0;
                 cycle_pair_start  <= p_start;
                 cycle_pair_end    <= p_end;
                 next_grant_pair   <= p_start;
@@ -178,7 +191,7 @@ module tb_pal_s3_scaler;
                     end
                 end else if (prepared == 4'b1111 && !header_sent) begin
                     command_valid <= 1'b1;
-                    command <= {1'b1, cur_epoch, cur_fid, 1'b0, 1'b1, 5'd0};
+                    command <= {1'b1, cur_epoch, cur_fid, cycle_parity, !(cycle_zoom_vstart[6:5] == 2'b11 && cycle_zoom_vstart[0]), 5'd0};
                     header_sent <= 1'b1;
                 end else if (next_grant_pair < cycle_pair_end && !slot_busy[next_grant_pair[1:0]]) begin
                     slot_busy[next_grant_pair[1:0]] <= 1'b1;
@@ -191,25 +204,39 @@ module tb_pal_s3_scaler;
         end
     end
 
-    // Measure VIC 19 timing & sample pixels across all 3 PAL scaler modes
+    // Measure VIC 19 (720p50), VIC 17/18 (576p50) & VIC 21/22 (1440x576i50) timing & pixels
     int hsync_w_meas, h_total_meas, de_px_frame;
     int hs_rise_x, hs_fall_x;
     logic prev_hs;
     int px_since_fs;
     int f_idx_vis;
-    logic [1:0] vis_mode;
+    logic [8:0] vis_zoom;
+    logic       vis_sd, vis_576i, vis_par;
     logic [2:0] mode_seen;
+    logic       sd576p_601_seen, sd576p_raw_seen, sd576i_top_seen, sd576i_bot_seen, back720_seen;
     logic [7:0] sample_pill_l[0:2], sample_pill_r[0:2];
     logic [7:0] sample_top_mark[0:2], sample_mid_act[0:2], sample_bot_mark[0:2];
+    logic [7:0] s576p_bdr_l, s576p_bdr_r, s576p_top, s576p_mid, s576p_bot;
+    logic [7:0] s576raw_l, s576raw_r, s576raw_mid;
+    logic [7:0] s576i_bdr_l, s576i_bdr_r, s576i_pr0, s576i_pr1, s576i_top, s576i_bot;
+    int         ht_576p, hsw_576p, de_576p, ht_576i, hsw_576i, de_576i_t, de_576i_b, de_back720;
     int         m0_ph0_hi_cnt, m0_ph0_sum, m1_vph2_hi_cnt;
 
     always_ff @(posedge pixel_clk) begin
         if (reset) begin
             hsync_w_meas <= 0; h_total_meas <= 0; de_px_frame <= 0;
             prev_hs <= 0; px_since_fs <= 0; f_idx_vis <= 0;
-            vis_mode <= 2'd0; mode_seen <= 3'd0;
+            vis_zoom <= 9'd36; vis_sd <= 1'b0; vis_576i <= 1'b0; vis_par <= 1'b0;
+            mode_seen <= 3'd0;
+            sd576p_601_seen <= 1'b0; sd576p_raw_seen <= 1'b0;
+            sd576i_top_seen <= 1'b0; sd576i_bot_seen <= 1'b0; back720_seen <= 1'b0;
             hs_rise_x <= -1; hs_fall_x <= -1;
             m0_ph0_hi_cnt <= 0; m0_ph0_sum <= 0; m1_vph2_hi_cnt <= 0;
+            s576p_bdr_l <= 0; s576p_bdr_r <= 0; s576p_top <= 0; s576p_mid <= 0; s576p_bot <= 0;
+            s576raw_l <= 0; s576raw_r <= 0; s576raw_mid <= 0;
+            s576i_bdr_l <= 0; s576i_bdr_r <= 0; s576i_pr0 <= 0; s576i_pr1 <= 0; s576i_top <= 0; s576i_bot <= 0;
+            ht_576p <= 0; hsw_576p <= 0; de_576p <= 0;
+            ht_576i <= 0; hsw_576i <= 0; de_576i_t <= 0; de_576i_b <= 0; de_back720 <= 0;
             for (int k = 0; k < 3; k++) begin
                 sample_pill_l[k] <= 0; sample_pill_r[k] <= 0;
                 sample_top_mark[k] <= 0; sample_mid_act[k] <= 0; sample_bot_mark[k] <= 0;
@@ -217,41 +244,106 @@ module tb_pal_s3_scaler;
         end else begin
             prev_hs <= out_hsync_n;
             if (out_frame_start) begin
+                $display("[PAL TB] frame=%0d vis_sd=%0b vis_576i=%0b par=%0b zoom_app=%03x de=%0d HT=%0d HSW=%0d rise=%0d fall=%0d underflows=%0d",
+                         f_idx_vis, vis_sd, vis_576i, vis_par, vis_zoom, de_px_frame, h_total_meas, hsync_w_meas, hs_rise_x, hs_fall_x, row_underflows);
                 if (f_idx_vis > 0) begin
-                    if (de_px_frame != 1280 * 720) begin
-                        $error("PAL 720p50 active pixel count mismatch: %0d (exp 921600)", de_px_frame);
-                        $fatal(1);
-                    end
-                    if (hsync_w_meas != 40 || h_total_meas != 1980 || hs_rise_x != 1720 || hs_fall_x != 1760) begin
-                        $error("PAL VIC 19 HSYNC mismatch: HT=%0d HSW=%0d rise=%0d fall=%0d (exp 1980,40,1720,1760)",
-                               h_total_meas, hsync_w_meas, hs_rise_x, hs_fall_x);
-                        $fatal(1);
+                    if (!vis_sd) begin
+                        if (de_px_frame != 1280 * 720) begin
+                            $error("PAL 720p50 active pixel count mismatch: %0d (exp 921600)", de_px_frame);
+                            $fatal(1);
+                        end
+                        if (hsync_w_meas != 40 || h_total_meas != 1980 || hs_rise_x != 1720 || hs_fall_x != 1760) begin
+                            $error("PAL VIC 19 HSYNC mismatch: HT=%0d HSW=%0d rise=%0d fall=%0d (exp 1980,40,1720,1760)",
+                                   h_total_meas, hsync_w_meas, hs_rise_x, hs_fall_x);
+                            $fatal(1);
+                        end
+                        if (sd576i_bot_seen) begin
+                            de_back720   <= de_px_frame;
+                            back720_seen <= 1'b1;
+                        end
+                    end else if (!vis_576i) begin
+                        if (de_px_frame != 720 * 576) begin
+                            $error("PAL 576p50 active pixel count mismatch: %0d (exp 414720)", de_px_frame);
+                            $fatal(1);
+                        end
+                        if (hsync_w_meas != 64 || h_total_meas != 864 || hs_fall_x != 732 || hs_rise_x != 796) begin
+                            $error("PAL 576p50 -HSYNC mismatch: HT=%0d HSW=%0d fall=%0d rise=%0d (exp 864,64,732,796)",
+                                   h_total_meas, hsync_w_meas, hs_fall_x, hs_rise_x);
+                            $fatal(1);
+                        end
+                        ht_576p  <= h_total_meas;
+                        hsw_576p <= hsync_w_meas;
+                        de_576p  <= de_px_frame;
+                        if (vis_zoom == {2'd0, 7'd96}) sd576p_601_seen <= 1'b1;
+                        if (vis_zoom == {2'd0, 7'd98}) sd576p_raw_seen <= 1'b1;
+                    end else begin
+                        if (de_px_frame != 1440 * 288) begin
+                            $error("PAL 1440x576i50 active pixel count mismatch (par=%0b): %0d (exp 414720)", vis_par, de_px_frame);
+                            $fatal(1);
+                        end
+                        if (hsync_w_meas != 126 || h_total_meas != 1728 || hs_fall_x != 1464 || hs_rise_x != 1590) begin
+                            $error("PAL 1440x576i50 -HSYNC mismatch: HT=%0d HSW=%0d fall=%0d rise=%0d (exp 1728,126,1464,1590)",
+                                   h_total_meas, hsync_w_meas, hs_fall_x, hs_rise_x);
+                            $fatal(1);
+                        end
+                        ht_576i  <= h_total_meas;
+                        hsw_576i <= hsync_w_meas;
+                        if (!vis_par) begin
+                            de_576i_t <= de_px_frame;
+                            if (vis_zoom == {2'd2, 7'd97}) sd576i_top_seen <= 1'b1;
+                        end else begin
+                            de_576i_b <= de_px_frame;
+                            if (vis_zoom == {2'd2, 7'd97} && sd576i_top_seen) sd576i_bot_seen <= 1'b1;
+                        end
                     end
                 end
                 f_idx_vis    <= f_idx_vis + 1;
-                vis_mode     <= zoom_applied[8:7];
+                vis_zoom     <= zoom_applied;
+                vis_sd       <= sd_576_out;
+                vis_576i     <= scan_576i_out;
+                vis_par      <= out_parity;
                 de_px_frame  <= out_de ? 1 : 0;
                 px_since_fs  <= 1;
                 hsync_w_meas <= 0;
+                h_total_meas <= 0;
+                hs_rise_x    <= -1;
+                hs_fall_x    <= -1;
             end else begin
                 px_since_fs <= px_since_fs + 1;
                 if (out_de) de_px_frame <= de_px_frame + 1;
             end
-            if (px_since_fs < 2000) begin
-                if (!prev_hs && out_hsync_n) hs_rise_x <= px_since_fs;
-                if (prev_hs && !out_hsync_n) hs_fall_x <= px_since_fs;
-                if (out_hsync_n) hsync_w_meas <= hsync_w_meas + 1;
+            if (!vis_sd) begin
+                if (px_since_fs < 1980) begin
+                    if (!prev_hs && out_hsync_n) hs_rise_x <= px_since_fs;
+                    if (prev_hs && !out_hsync_n) hs_fall_x <= px_since_fs;
+                    if (out_hsync_n) hsync_w_meas <= hsync_w_meas + 1;
+                end
+                if (px_since_fs == 1980 && out_de && out_x == 11'd0 && out_y == 11'd1) h_total_meas <= 1980;
+            end else if (!vis_576i) begin
+                if (px_since_fs < 864) begin
+                    if (prev_hs && !out_hsync_n) hs_fall_x <= px_since_fs;
+                    if (!prev_hs && out_hsync_n) hs_rise_x <= px_since_fs;
+                    if (!out_hsync_n) hsync_w_meas <= hsync_w_meas + 1;
+                end
+                if (px_since_fs == 864 && out_de && out_x == 11'd0 && out_y == 11'd1) h_total_meas <= 864;
+            end else begin
+                if (px_since_fs < 1728) begin
+                    if (prev_hs && !out_hsync_n) hs_fall_x <= px_since_fs;
+                    if (!prev_hs && out_hsync_n) hs_rise_x <= px_since_fs;
+                    if (!out_hsync_n) hsync_w_meas <= hsync_w_meas + 1;
+                end
+                if (px_since_fs == 1728 && out_de && out_x == 11'd0 && out_y == 11'd1) h_total_meas <= 1728;
             end
-            if (px_since_fs == 1980 && out_de && out_x == 11'd0 && out_y == 11'd1) h_total_meas <= 1980;
-            if (out_de && f_idx_vis >= 2 && vis_mode <= 2'd2) begin
-                if (out_y == 11'd360 && out_x == 11'd40)   sample_pill_l[vis_mode]   <= out_rgb[23:16];
-                if (out_y == 11'd360 && out_x == 11'd1240) sample_pill_r[vis_mode]   <= out_rgb[23:16];
-                if (out_y == 11'd20  && out_x == 11'd640)  sample_top_mark[vis_mode] <= out_rgb[23:16];
-                if (out_y == 11'd360 && out_x == 11'd640)  sample_mid_act[vis_mode]  <= out_rgb[23:16];
-                if (out_y == 11'd690 && out_x == 11'd640)  sample_bot_mark[vis_mode] <= out_rgb[23:16];
-                // Regression check: signed 13-bit tap overflow at phase==0 (x960 = 42 + 127*k)
-                // previously forced every 127th column to min(4 neighbors) (~174 instead of alternating ~174/~208).
-                if (vis_mode == 2'd0 && !mode_seen[0] && out_y == 11'd225 && out_x >= 11'd160 && out_x < 11'd1120) begin
+
+            if (out_de && f_idx_vis >= 2 && !vis_sd && vis_zoom[8:7] <= 2'd2) begin
+                logic [1:0] vm;
+                vm = vis_zoom[8:7];
+                if (out_y == 11'd360 && out_x == 11'd40)   sample_pill_l[vm]   <= out_rgb[23:16];
+                if (out_y == 11'd360 && out_x == 11'd1240) sample_pill_r[vm]   <= out_rgb[23:16];
+                if (out_y == 11'd20  && out_x == 11'd640)  sample_top_mark[vm] <= out_rgb[23:16];
+                if (out_y == 11'd360 && out_x == 11'd640)  sample_mid_act[vm]  <= out_rgb[23:16];
+                if (out_y == 11'd690 && out_x == 11'd640)  sample_bot_mark[vm] <= out_rgb[23:16];
+                if (vm == 2'd0 && !mode_seen[0] && out_y == 11'd225 && out_x >= 11'd160 && out_x < 11'd1120) begin
                     int x960;
                     x960 = int'(out_x) - 160;
                     if (x960 >= 42 && ((x960 - 42) % 127) == 0) begin
@@ -259,13 +351,30 @@ module tb_pal_s3_scaler;
                         if (out_rgb[23:16] >= 8'd200) m0_ph0_hi_cnt <= m0_ph0_hi_cnt + 1;
                     end
                 end
-                // Regression check: PAL Letterbox vertical ph==2 (out_y % 5 == 2) on alternating rows 340..379
-                // (out_y = 460..500) must pass high rows (>=200) instead of clamping all ph==2 rows to low (~174).
-                if (vis_mode == 2'd1 && !mode_seen[1] && out_x == 11'd640 && out_y >= 11'd460 && out_y < 11'd500) begin
+                if (vm == 2'd1 && !mode_seen[1] && out_x == 11'd640 && out_y >= 11'd460 && out_y < 11'd500) begin
                     if ((int'(out_y) % 5) == 2 && out_rgb[23:16] >= 8'd200)
                         m1_vph2_hi_cnt <= m1_vph2_hi_cnt + 1;
                 end
-                if (out_y == 11'd719 && out_x == 11'd1279) mode_seen[vis_mode]       <= 1'b1;
+                if (out_y == 11'd719 && out_x == 11'd1279) mode_seen[vm] <= 1'b1;
+            end else if (out_de && vis_sd && !vis_576i) begin
+                if (vis_zoom == {2'd0, 7'd96}) begin
+                    if (out_y == 11'd288 && out_x == 11'd2)   s576p_bdr_l <= out_rgb[23:16];
+                    if (out_y == 11'd288 && out_x == 11'd717) s576p_bdr_r <= out_rgb[23:16];
+                    if (out_y == 11'd16  && out_x == 11'd360) s576p_top   <= out_rgb[23:16];
+                    if (out_y == 11'd288 && out_x == 11'd360) s576p_mid   <= out_rgb[23:16];
+                    if (out_y == 11'd552 && out_x == 11'd360) s576p_bot   <= out_rgb[23:16];
+                end else if (vis_zoom == {2'd0, 7'd98}) begin
+                    if (out_y == 11'd288 && out_x == 11'd2)   s576raw_l   <= out_rgb[23:16];
+                    if (out_y == 11'd288 && out_x == 11'd717) s576raw_r   <= out_rgb[23:16];
+                    if (out_y == 11'd288 && out_x == 11'd360) s576raw_mid <= out_rgb[23:16];
+                end
+            end else if (out_de && vis_sd && vis_576i && vis_zoom == {2'd2, 7'd97}) begin
+                if (out_y == 11'd144 && out_x == 11'd4)    s576i_bdr_l <= out_rgb[23:16];
+                if (out_y == 11'd144 && out_x == 11'd1435) s576i_bdr_r <= out_rgb[23:16];
+                if (out_y == 11'd144 && out_x == 11'd720)  s576i_pr0   <= out_rgb[23:16];
+                if (out_y == 11'd144 && out_x == 11'd721)  s576i_pr1   <= out_rgb[23:16];
+                if (out_y == 11'd8   && out_x == 11'd720)  s576i_top   <= out_rgb[23:16];
+                if (out_y == 11'd276 && out_x == 11'd720)  s576i_bot   <= out_rgb[23:16];
             end
         end
     end
@@ -276,14 +385,31 @@ module tb_pal_s3_scaler;
 
         zoom_ctrl <= {2'd0, 7'd36};
         wait (mode_seen[0] == 1'b1);
+        if (sd_576_out !== 1'b0 || scan_576i_out !== 1'b0 || film_mode !== 1'b1) $fatal(1, "720p50 control flags wrong");
         zoom_ctrl <= {2'd1, 7'd36};
         wait (mode_seen[1] == 1'b1);
         zoom_ctrl <= {2'd2, 7'd36};
         wait (mode_seen[2] == 1'b1);
+
+        // Live runtime switch: 720p50 -> 576p50 Rec.601 -> 576p50 Raw 4fsc -> 1440x576i50 -> 720p50!
+        zoom_ctrl <= {2'd0, 7'd96};
+        wait (sd576p_601_seen == 1'b1);
+        if (sd_576_out !== 1'b1 || scan_576i_out !== 1'b0 || film_mode !== 1'b1) $fatal(1, "576p50 control flags wrong");
+
+        zoom_ctrl <= {2'd0, 7'd98};
+        wait (sd576p_raw_seen == 1'b1);
+
+        zoom_ctrl <= {2'd2, 7'd97};
+        wait (sd576i_bot_seen == 1'b1);
+        if (sd_576_out !== 1'b1 || scan_576i_out !== 1'b1 || film_mode !== 1'b0) $fatal(1, "576i50 control flags wrong");
+
+        zoom_ctrl <= {2'd0, 7'd36};
+        wait (back720_seen == 1'b1);
+        if (sd_576_out !== 1'b0 || scan_576i_out !== 1'b0 || film_mode !== 1'b1) $fatal(1, "return-to-720p50 flags wrong");
         repeat (50) @(posedge pixel_clk);
 
         if (sched_fault || row_underflows != 0 || event_overflow || video_pixel_flags != 3'd0) begin
-            $error("PAL 720p50 scaler fault: sched=%0b underflows=%0d ovf=%0b flags=%b",
+            $error("PAL scaler fault: sched=%0b underflows=%0d ovf=%0b flags=%b",
                    sched_fault, row_underflows, event_overflow, video_pixel_flags);
             $fatal(1);
         end
@@ -308,6 +434,25 @@ module tb_pal_s3_scaler;
                    sample_pill_l[2], sample_pill_r[2], sample_top_mark[2], sample_mid_act[2], sample_bot_mark[2]);
             $fatal(1);
         end
+        // Direct 576p50 Rec.601: 8-px limited-black borders + bright active + top/bot markers
+        if (s576p_bdr_l != 8'd16 || s576p_bdr_r != 8'd16 ||
+            s576p_top < 8'd135 || s576p_mid < 8'd180 || s576p_bot < 8'd195) begin
+            $error("PAL 576p50 Rec.601 check failed: bdr=(%0d,%0d) top=%0d mid=%0d bot=%0d",
+                   s576p_bdr_l, s576p_bdr_r, s576p_top, s576p_mid, s576p_bot);
+            $fatal(1);
+        end
+        // Direct 576p50 1:1 Raw 4fsc: full 720-px active width bright (no 8-px borders)
+        if (s576raw_l < 8'd180 || s576raw_r < 8'd180 || s576raw_mid < 8'd180) begin
+            $error("PAL 576p50 Raw 4fsc check failed: l=%0d mid=%0d r=%0d", s576raw_l, s576raw_mid, s576raw_r);
+            $fatal(1);
+        end
+        // Direct 1440x576i50 Rec.601: 16-px doubled borders, 2x PR identical pixels, top/bot markers
+        if (s576i_bdr_l != 8'd16 || s576i_bdr_r != 8'd16 ||
+            s576i_pr0 < 8'd180 || s576i_pr1 < 8'd180 || s576i_top < 8'd135 || s576i_bot < 8'd195) begin
+            $error("PAL 1440x576i50 Rec.601 check failed: bdr=(%0d,%0d) pr=(%0d,%0d) top=%0d bot=%0d",
+                   s576i_bdr_l, s576i_bdr_r, s576i_pr0, s576i_pr1, s576i_top, s576i_bot);
+            $fatal(1);
+        end
 
         // Signed 13-bit tap overflow regression check (phase==0 horizontal & PAL Letterbox ph==2 vertical)
         if (m0_ph0_hi_cnt < 3 || m1_vph2_hi_cnt < 2) begin
@@ -316,20 +461,17 @@ module tb_pal_s3_scaler;
             $fatal(1);
         end
 
-        $display("[PAL Stage3 Scaler] HT=%0d HSW=%0d frames=%0d underflows=%0d ph0_hi=%0d/8 vph2_hi=%0d/8 M0=(%0d,%0d,%0d) M1=(%0d,%0d,%0d) M2=(%0d,%0d,%0d)",
-                 h_total_meas, hsync_w_meas, f_idx_vis, row_underflows, m0_ph0_hi_cnt, m1_vph2_hi_cnt,
-                 sample_pill_l[0], sample_top_mark[0], sample_bot_mark[0],
-                 sample_pill_l[1], sample_top_mark[1], sample_bot_mark[1],
-                 sample_pill_l[2], sample_top_mark[2], sample_bot_mark[2]);
-        $display("PASS ALL PAL STAGE 3 SCALER (720P50 VIC19 3-MODE + 9-BIT ROWS) CHECKS!");
+        $display("[PAL Stage3 Scaler] 720p50(HT=1980,DE=%0d) 576p50(HT=%0d,HSW=%0d,DE=%0d) 576i50(HT=%0d,HSW=%0d,DE=%0d/%0d) frames=%0d underflows=%0d",
+                 de_back720, ht_576p, hsw_576p, de_576p, ht_576i, hsw_576i, de_576i_t, de_576i_b, f_idx_vis, row_underflows);
+        $display("PASS ALL PAL STAGE 3 SCALER (720P50 + 576P50 + 1440x576I50 RUNTIME SWITCHING) CHECKS!");
         $finish;
     end
 
     initial begin
-        repeat (10000000) @(posedge pixel_clk);
-        $error("[PAL Stage3 Scaler] WATCHDOG TIMEOUT: f_idx=%0d mode_seen=%b zoom_ctrl=%03x zoom_app=%03x retired=%0d/%0d make_row=%0d/%0d v=%0d",
-               f_idx_vis, mode_seen, zoom_ctrl, zoom_applied, retired, cycle_pair_end,
-               u_raster.make_row, u_raster.make_row_end, u_raster.v);
+        repeat (22000000) @(posedge pixel_clk);
+        $error("[PAL Stage3 Scaler] WATCHDOG TIMEOUT: f_idx=%0d mode_seen=%b 576p=%0b/%0b 576i=%0b/%0b back=%0b zoom_ctrl=%03x zoom_app=%03x retired=%0d/%0d make_row=%0d/%0d v=%0d",
+               f_idx_vis, mode_seen, sd576p_601_seen, sd576p_raw_seen, sd576i_top_seen, sd576i_bot_seen, back720_seen,
+               zoom_ctrl, zoom_applied, retired, cycle_pair_end, u_raster.make_row, u_raster.make_row_end, u_raster.v);
         $fatal(1);
     end
 endmodule
@@ -495,8 +637,8 @@ module tb_pal_s3_vbi_hdmi;
     wire [7:0] i2c_reg, i2c_wdata, i2c_rdata;
     wire [1:0] i2c_err;
     wire [3:0] hdmi_fcode;
-    logic wide_req = 1'b0;
-    wire  wide_app;
+    logic wide_req = 1'b0, int_req = 1'b0, sd_req = 1'b0;
+    wire  wide_app, int_app, sd_app;
     assign scl = scl_low ? 1'b0 : 1'bz;
     assign sda = sda_low ? 1'b0 : 1'bz;
 
@@ -519,7 +661,8 @@ module tb_pal_s3_vbi_hdmi;
         .ready(hdmi_ready), .fault(hdmi_fault), .fault_code(hdmi_fcode),
         .audio_mode(2'b00), .audio_mode_applied(), .audio_mode_busy(), .audio_clk_48k(),
         .video_aspect_wide(wide_req), .video_aspect_applied(wide_app),
-        .video_interlaced(1'b0), .video_interlaced_applied()
+        .video_interlaced(int_req), .video_interlaced_applied(int_app),
+        .video_sd(sd_req), .video_sd_applied(sd_app)
     );
 
     adv7513_model u_sink (.scl, .sda, .irq_n);
@@ -580,6 +723,35 @@ module tb_pal_s3_vbi_hdmi;
         repeat (25) @(posedge core_clk);
         if (csr_zoom_bus !== {2'd1, 7'd72}) begin
             $error("PAL yiq_dnr_csr failed to reject vstart=73: got 0x%03x", csr_zoom_bus);
+            $fatal(1);
+        end
+        // PAL Direct 576 SD bounds: accept vstart=96..99 with mode=0/2, reject mode=1 or vstart=100
+        @(posedge bus_clk); csr_write <= 1'b1; csr_wdata <= 32'h5A4D_0060; // mode=0, vstart=96 (576p Rec.601)
+        @(posedge bus_clk); csr_write <= 1'b0;
+        repeat (25) @(posedge core_clk);
+        if (csr_zoom_bus !== {2'd0, 7'd96}) begin
+            $error("PAL yiq_dnr_csr failed to accept 576p vstart=96: got 0x%03x", csr_zoom_bus);
+            $fatal(1);
+        end
+        @(posedge bus_clk); csr_write <= 1'b1; csr_wdata <= 32'h5A4D_0163; // mode=2, vstart=99 (576i Raw 16:9)
+        @(posedge bus_clk); csr_write <= 1'b0;
+        repeat (25) @(posedge core_clk);
+        if (csr_zoom_bus !== {2'd2, 7'd99}) begin
+            $error("PAL yiq_dnr_csr failed to accept 576i vstart=99 mode=2: got 0x%03x", csr_zoom_bus);
+            $fatal(1);
+        end
+        @(posedge bus_clk); csr_write <= 1'b1; csr_wdata <= 32'h5A4D_00E0; // mode=1, vstart=96 -> REJECT!
+        @(posedge bus_clk); csr_write <= 1'b0;
+        repeat (25) @(posedge core_clk);
+        if (csr_zoom_bus !== {2'd2, 7'd99}) begin
+            $error("PAL yiq_dnr_csr failed to reject mode=1 vstart=96: got 0x%03x", csr_zoom_bus);
+            $fatal(1);
+        end
+        @(posedge bus_clk); csr_write <= 1'b1; csr_wdata <= 32'h5A4D_0064; // mode=0, vstart=100 -> REJECT!
+        @(posedge bus_clk); csr_write <= 1'b0;
+        repeat (25) @(posedge core_clk);
+        if (csr_zoom_bus !== {2'd2, 7'd99}) begin
+            $error("PAL yiq_dnr_csr failed to reject vstart=100: got 0x%03x", csr_zoom_bus);
             $fatal(1);
         end
 
@@ -722,22 +894,62 @@ module tb_pal_s3_vbi_hdmi;
             $display("[PAL WST Teletext] 2x42B Page 888 packets (5.6MHz LPF + +-400ppm + frac offset) 0-bit err + bad-MRAG rejected!");
         end
 
-        // ADV7513 PAL VIC 19 (0x13) + runtime 4:3 -> 16:9 AVI
+        // ADV7513 PAL VIC 19 (0x13) <-> 576p (0x11/0x12) <-> 576i (0x15/0x16, 2x PR) live switching!
         wait (hdmi_ready == 1'b1);
-        if (hdmi_fault || u_sink.registers[8'h3c] !== 8'h13 || u_sink.registers[8'h56] !== 8'h69) begin
-            $error("ADV7513 PAL init mismatch: fault=%0b reg3c=0x%02x reg56=0x%02x",
-                   hdmi_fault, u_sink.registers[8'h3c], u_sink.registers[8'h56]);
+        if (hdmi_fault || u_sink.registers[8'h3c] !== 8'h13 || u_sink.registers[8'h56] !== 8'h69 || u_sink.registers[8'h3b] !== 8'hc0) begin
+            $error("ADV7513 PAL init mismatch: fault=%0b reg3c=0x%02x reg56=0x%02x reg3b=0x%02x",
+                   hdmi_fault, u_sink.registers[8'h3c], u_sink.registers[8'h56], u_sink.registers[8'h3b]);
             $fatal(1);
         end
         wide_req <= 1'b1;
         wait (wide_app == 1'b1);
         if (!hdmi_ready || u_sink.registers[8'h3c] !== 8'h13 || u_sink.registers[8'h56] !== 8'h6a) begin
-            $error("ADV7513 PAL wide switch mismatch: ready=%0b reg3c=0x%02x reg56=0x%02x",
+            $error("ADV7513 PAL 720p wide switch mismatch: ready=%0b reg3c=0x%02x reg56=0x%02x",
                    hdmi_ready, u_sink.registers[8'h3c], u_sink.registers[8'h56]);
             $fatal(1);
         end
+        // 720p50 -> 576p50 4:3 (mutes TMDS, settles, reprograms VIC 17 + 0x56=0x59, re-enables)
+        sd_req <= 1'b1; wide_req <= 1'b0; int_req <= 1'b0;
+        wait (sd_app == 1'b1 && hdmi_ready == 1'b1);
+        if (hdmi_fault || u_sink.registers[8'h3c] !== 8'h11 || u_sink.registers[8'h56] !== 8'h59 || u_sink.registers[8'h3b] !== 8'hc0) begin
+            $error("ADV7513 PAL 576p 4:3 mismatch: fault=%0b reg3c=0x%02x reg56=0x%02x reg3b=0x%02x",
+                   hdmi_fault, u_sink.registers[8'h3c], u_sink.registers[8'h56], u_sink.registers[8'h3b]);
+            $fatal(1);
+        end
+        // 576p50 4:3 -> 576p50 16:9 (VIC 18 + 0x56=0x6A)
+        wide_req <= 1'b1;
+        wait (wide_app == 1'b1);
+        if (!hdmi_ready || u_sink.registers[8'h3c] !== 8'h12 || u_sink.registers[8'h56] !== 8'h6a || u_sink.registers[8'h3b] !== 8'hc0) begin
+            $error("ADV7513 PAL 576p 16:9 mismatch: ready=%0b reg3c=0x%02x reg56=0x%02x reg3b=0x%02x",
+                   hdmi_ready, u_sink.registers[8'h3c], u_sink.registers[8'h56], u_sink.registers[8'h3b]);
+            $fatal(1);
+        end
+        // 576p50 16:9 -> 576i50 16:9 (VIC 22 + 0x3B=0xC2 2x PR)
+        int_req <= 1'b1;
+        wait (int_app == 1'b1);
+        if (!hdmi_ready || u_sink.registers[8'h3c] !== 8'h16 || u_sink.registers[8'h56] !== 8'h6a || u_sink.registers[8'h3b] !== 8'hc2) begin
+            $error("ADV7513 PAL 576i 16:9 mismatch: ready=%0b reg3c=0x%02x reg56=0x%02x reg3b=0x%02x",
+                   hdmi_ready, u_sink.registers[8'h3c], u_sink.registers[8'h56], u_sink.registers[8'h3b]);
+            $fatal(1);
+        end
+        // 576i50 16:9 -> 576i50 4:3 (VIC 21 + 0x56=0x59 + 0x3B=0xC2)
+        wide_req <= 1'b0;
+        wait (wide_app == 1'b0);
+        if (!hdmi_ready || u_sink.registers[8'h3c] !== 8'h15 || u_sink.registers[8'h56] !== 8'h59 || u_sink.registers[8'h3b] !== 8'hc2) begin
+            $error("ADV7513 PAL 576i 4:3 mismatch: ready=%0b reg3c=0x%02x reg56=0x%02x reg3b=0x%02x",
+                   hdmi_ready, u_sink.registers[8'h3c], u_sink.registers[8'h56], u_sink.registers[8'h3b]);
+            $fatal(1);
+        end
+        // 576i50 -> back to 720p50 (VIC 19 + 0x56=0x69 + 0x3B=0xC0)
+        sd_req <= 1'b0; int_req <= 1'b0;
+        wait (sd_app == 1'b0 && hdmi_ready == 1'b1);
+        if (hdmi_fault || u_sink.registers[8'h3c] !== 8'h13 || u_sink.registers[8'h56] !== 8'h69 || u_sink.registers[8'h3b] !== 8'hc0) begin
+            $error("ADV7513 PAL return-to-720p mismatch: fault=%0b reg3c=0x%02x reg56=0x%02x reg3b=0x%02x",
+                   hdmi_fault, u_sink.registers[8'h3c], u_sink.registers[8'h56], u_sink.registers[8'h3b]);
+            $fatal(1);
+        end
 
-        $display("[PAL Stage3 VBI+WSS+HDMI+CSR] VIC=0x%02x AVI=0x%02x VBI=%06x/%06x WSS=0x%04x do=%0d",
+        $display("[PAL Stage3 VBI+WSS+HDMI+CSR] VIC=0x%02x AVI=0x%02x (576p/576i/720p verified!) VBI=%06x/%06x WSS=0x%04x do=%0d",
                  u_sink.registers[8'h3c], u_sink.registers[8'h56], f0_l16, f0_l17, wss_word[13:0], do_word[15:0]);
         $display("PASS ALL PAL STAGE 3 VBI+WSS+HDMI+CSR CHECKS!");
         $finish;

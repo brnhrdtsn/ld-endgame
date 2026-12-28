@@ -96,6 +96,8 @@ def format_osd_rows(
         _append_seg(r1, "IDLE", WHITE)
     elif deint.get("mode") == "480i":
         _append_seg(r1, "480i RAW", GREEN)
+    elif deint.get("mode") == "576i":
+        _append_seg(r1, "576i RAW", GREEN)
     elif deint.get("mode") == "ivtc":
         _append_seg(r1, "IVTC", GREEN)
         fb = int(deint.get("bwdif_fallbacks", 0))

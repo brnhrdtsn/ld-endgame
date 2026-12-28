@@ -25,6 +25,8 @@ ZOOM_VSTART_MAX = 120
 ZOOM_VSTART_DEFAULT = 60
 PAL_ZOOM_VSTART_MAX = 72
 PAL_ZOOM_VSTART_DEFAULT = 36
+PAL_OUTPUT_MODES = ("720p", "576p", "576i")
+PAL_SD_VSTART_BASE = 96
 DIRECT480_SCAN_MODES = (0, 1)
 DIRECT480_HMODES = (0, 1)
 DIRECT480_ASPECT_MODES = (0, 2)
@@ -313,6 +315,9 @@ class VideoHardwareMixin:
     def is_pal_active(self):
         return is_pal_core(self.fpga_core_info().get("active", ""))
 
+    def is_pal_sd_setting(self):
+        return self.is_pal_active() and self.settings.pal_output in ("576p", "576i")
+
     def zoom_vstart_bounds(self):
         if self.is_pal_active():
             return (ZOOM_VSTART_MIN, PAL_ZOOM_VSTART_MAX, PAL_ZOOM_VSTART_DEFAULT, 2)
@@ -322,16 +327,32 @@ class VideoHardwareMixin:
         if zoom is None:
             return None
         vmin, vmax, vdef, vstep = self.zoom_vstart_bounds()
-        return dict(zoom, vstart_min=vmin, vstart_max=vmax, vstart_default=vdef, vstart_step_lines=vstep)
+        out = dict(zoom, vstart_min=vmin, vstart_max=vmax, vstart_default=vdef, vstart_step_lines=vstep)
+        if self.is_pal_active():
+            vreq = int(zoom.get("vstart_requested", 0))
+            vapp = int(zoom.get("vstart_applied", 0))
+            out["pal_output_requested"] = ("576i" if (vreq & 1) else "576p") if vreq >= PAL_SD_VSTART_BASE else "720p"
+            out["pal_output_applied"] = ("576i" if (vapp & 1) else "576p") if vapp >= PAL_SD_VSTART_BASE else "720p"
+            out["pal_output"] = self.settings.pal_output
+            out["pal_sd_hmode"] = self.settings.pal_sd_hmode
+            out["pal_sd_aspect"] = self.settings.pal_sd_aspect
+        return out
 
     def default_aspect_mode(self):
-        return self.settings.direct480_aspect if self.is_direct480_active() else self.settings.zoom_mode
+        if self.is_direct480_active():
+            return self.settings.direct480_aspect
+        if self.is_pal_sd_setting():
+            return self.settings.pal_sd_aspect
+        return self.settings.zoom_mode
 
     @staticmethod
-    def _annotate_deint_for_core(deint, zoom, is_direct480):
-        if deint is not None and is_direct480 and zoom is not None and (zoom.get("vstart_applied", 0) & 1) == 1:
-            if deint.get("active"):
+    def _annotate_deint_for_core(deint, zoom, is_direct480, is_pal=False):
+        if deint is not None and zoom is not None and deint.get("active"):
+            vapp = zoom.get("vstart_applied", 0)
+            if is_direct480 and (vapp & 1) == 1:
                 return dict(deint, mode="480i")
+            if is_pal and vapp >= PAL_SD_VSTART_BASE and (vapp & 1) == 1:
+                return dict(deint, mode="576i")
         return deint
 
     def video_status_snapshot(self):
@@ -346,7 +367,7 @@ class VideoHardwareMixin:
         snap = self.read_video_snapshot()
         if snap is None:
             zoom = self._annotate_zoom_for_core(self.video_zoom())
-            deint = self._annotate_deint_for_core(self.video_deint(), zoom, is_d480)
+            deint = self._annotate_deint_for_core(self.video_deint(), zoom, is_d480, is_pal=is_pal)
             video_active = (deint is None) or bool(deint.get("active", True))
             return dict(
                 video_rate=self.video_rate(),
@@ -370,7 +391,7 @@ class VideoHardwareMixin:
             )
 
         zoom = self._annotate_zoom_for_core(parse_zoom_text(snap.get("video_zoom")))
-        deint = self._annotate_deint_for_core(parse_deint_text(snap.get("video_deint")), zoom, is_d480)
+        deint = self._annotate_deint_for_core(parse_deint_text(snap.get("video_deint")), zoom, is_d480, is_pal=is_pal)
         video_active = (deint is None) or bool(deint.get("active", True))
 
         rf_eq = None
@@ -533,6 +554,7 @@ class VideoHardwareMixin:
                     parse_deint_text(snap.get("video_deint")),
                     parse_zoom_text(snap.get("video_zoom")),
                     self.is_direct480_active(),
+                    is_pal=self.is_pal_active(),
                 )
                 video_active = (deint is None) or bool(deint.get("active", True))
                 vbi = self._mask_vbi_if_idle(parse_vbi_sysfs(snap["vbi"]) if "vbi" in snap else None, video_active)
@@ -760,6 +782,7 @@ class VideoHardwareMixin:
                 parse_deint_text(snap.get("video_deint")),
                 parse_zoom_text(snap.get("video_zoom")),
                 self.is_direct480_active(),
+                is_pal=self.is_pal_active(),
             )
         else:
             try:
@@ -892,8 +915,12 @@ class VideoHardwareMixin:
                 want_mode = self.settings.direct480_aspect
                 want_vstart = (self.settings.direct480_hmode << 1) | self.settings.direct480_scan
             elif self.is_pal_active():
-                want_mode = self.settings.zoom_mode
-                want_vstart = self.settings.zoom_vstart_pal
+                if self.settings.pal_output in ("576p", "576i"):
+                    want_mode = self.settings.pal_sd_aspect
+                    want_vstart = PAL_SD_VSTART_BASE | (self.settings.pal_sd_hmode << 1) | (1 if self.settings.pal_output == "576i" else 0)
+                else:
+                    want_mode = self.settings.zoom_mode
+                    want_vstart = self.settings.zoom_vstart_pal
             else:
                 want_mode = self.settings.zoom_mode
                 want_vstart = self.settings.zoom_vstart
@@ -950,8 +977,10 @@ class VideoHardwareMixin:
 
     def video_deint(self):
         deint = self.deint_state(self.video_deint_path)
-        if deint is not None and self.is_direct480_active():
-            return self._annotate_deint_for_core(deint, self.video_zoom(), True)
+        if deint is not None and (self.is_direct480_active() or self.is_pal_active()):
+            return self._annotate_deint_for_core(
+                deint, self.video_zoom(), self.is_direct480_active(), is_pal=self.is_pal_active()
+            )
         return deint
 
     def video_osd(self):

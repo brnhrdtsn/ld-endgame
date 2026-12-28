@@ -41,6 +41,7 @@
 /fpga/ip/pixel_pll/
 /fpga/ip/pixel_pll_27m/
 /fpga/ip/pixel_pll_74m25/
+/fpga/ip/pixel_pll_pal_dual/
 /fpga/ip/pll/
 /fpga/ip/hps_subsys/hps_subsys/
 /fpga/ip/hps_subsys/ip/hps_subsys/agilex_hps/

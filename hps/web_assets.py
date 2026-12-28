@@ -180,6 +180,10 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <option value="0">23.976p · Film IVTC</option><option value="1">59.94p · Field rate</option></select>
 <p id="video-status" class="feedback" role="status"></p></div>
 <div class="setting" id="zoom-setting" hidden>
+<div id="pal-output-wrap" hidden style="margin-bottom:.65rem"><label for="pal-output">PAL HDMI resolution (live switch)</label>
+<select id="pal-output" disabled><option value="720p">720p50 HD (1280×720p · Lanczos-2 · 74.25 MHz)</option>
+<option value="576p">576p50 Direct SD (720×576p · IVTC + BWDIF · 27.00 MHz)</option>
+<option value="576i">576i50 Native Interlaced (1440×576i · 1:1 Field Passthrough)</option></select></div>
 <div id="zoom-720-wrap"><label for="video-zoom">Aspect / Zoom (10-bit Lanczos-2)</label>
 <select id="video-zoom" disabled><option value="0">4:3 Normal (Pillarboxed)</option>
 <option value="1">16:9 Letterbox Zoom (Widescreen)</option>
@@ -187,6 +191,13 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <div id="zoom-pan-wrap" hidden><label for="zoom-vshift" style="margin-top:.65rem">Vertical subtitle pan</label>
 <div class="range-row"><input type="range" id="zoom-vshift" min="-60" max="60" step="2" value="0" disabled>
 <output id="zoom-vshift-val">0 ln</output><button type="button" id="zoom-vshift-reset" class="btn-compact" disabled>Center</button></div></div></div>
+<div id="pal-sd-wrap" hidden>
+<label for="pal-sd-hmode">Horizontal sampling</label>
+<select id="pal-sd-hmode" disabled><option value="0">Rec.601 13.5 MHz (Lanczos-2 · 704 active px)</option>
+<option value="1">1:1 Raw 4fsc (Center 720 px · Zero Resampling)</option></select>
+<label for="pal-sd-aspect" style="margin-top:.65rem">HDMI aspect signaling</label>
+<select id="pal-sd-aspect" disabled><option value="0">4:3 Standard (VIC 17 / VIC 21)</option>
+<option value="2">16:9 Anamorphic / WSS (VIC 18 / VIC 22)</option></select></div>
 <div id="direct480-wrap" hidden>
 <label for="d480-scan">SD scan mode (27.000 MHz CEA-861D)</label>
 <select id="d480-scan" disabled><option value="0">480p Progressive (720×480p · IVTC + BWDIF)</option>
@@ -926,6 +937,22 @@ async function applyDirect480(){
   finally{zoomRevision++;zoomBusy=false;for(const id of ['d480-scan','d480-hmode','d480-aspect'])el(id).disabled=!token;}
 }
 for(const id of ['d480-scan','d480-hmode','d480-aspect'])el(id).addEventListener('change',applyDirect480);
+async function applyPalOutput(fields){
+  zoomRevision++;zoomBusy=true;zoomError='';
+  for(const id of ['pal-output','pal-sd-hmode','pal-sd-aspect'])el(id).disabled=true;
+  el('zoom-status').textContent='Switching PAL HDMI output…';
+  try{
+    const r=await fetch('/api/pal-output',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify(fields)});
+    if(!r.ok)throw Error();
+    showZoom(await r.json());
+  }catch(e){zoomError='Could not switch PAL HDMI output.';el('zoom-status').textContent=zoomError;}
+  finally{zoomRevision++;zoomBusy=false;for(const id of ['pal-output','pal-sd-hmode','pal-sd-aspect'])el(id).disabled=!token;}
+}
+el('pal-output').addEventListener('change',()=>applyPalOutput({output:el('pal-output').value}));
+el('pal-sd-hmode').addEventListener('change',()=>applyPalOutput({output:el('pal-output').value,hmode:Number(el('pal-sd-hmode').value)}));
+el('pal-sd-aspect').addEventListener('change',()=>applyPalOutput({output:el('pal-output').value,aspect:Number(el('pal-sd-aspect').value)}));
 async function applyZoom(mode,vshift){
   zoomRevision++;zoomBusy=true;zoomError='';
   const isPal=isPalCore(activeCore), vMax=isPal?72:120, vDef=isPal?36:60, vStep=isPal?2:1;
@@ -956,14 +983,18 @@ function showZoom(z){
   const wrap=el('zoom-setting');
   if(!z){wrap.hidden=true;return;}
   wrap.hidden=false;
-  const st=el('zoom-status'), isD480=(activeCore==='direct480');
-  el('zoom-720-wrap').hidden=isD480;
+  const st=el('zoom-status'), isD480=(activeCore==='direct480'), isPal=isPalCore(activeCore);
+  const palSdReq=isPal&&z.vstart_requested>=96, palSdApp=isPal&&z.vstart_applied>=96;
+  const isSdUi=isD480||palSdReq;
+  el('pal-output-wrap').hidden=!isPal;
+  el('zoom-720-wrap').hidden=isSdUi;
   el('direct480-wrap').hidden=!isD480;
+  el('pal-sd-wrap').hidden=!palSdReq;
   const emOpts=el('video-edge-mask').options;
   if(emOpts&&emOpts.length===4){
-    emOpts[1].textContent=isD480?'Subtle (4V / 6H px)':'Subtle (6V / 8H px)';
-    emOpts[2].textContent=isD480?'Standard (8V / 12H px)':'Standard (12V / 16H px)';
-    emOpts[3].textContent=isD480?'Wide (12V / 18H px)':'Wide (18V / 24H px)';
+    emOpts[1].textContent=isSdUi?'Subtle (4V / 6H px)':'Subtle (6V / 8H px)';
+    emOpts[2].textContent=isSdUi?'Standard (8V / 12H px)':'Standard (12V / 16H px)';
+    emOpts[3].textContent=isSdUi?'Wide (12V / 18H px)':'Wide (18V / 24H px)';
   }
   if(isD480){
     const scReq=z.vstart_requested&1, hmReq=(z.vstart_requested>>1)&1, asReq=(z.mode_requested===2)?2:0;
@@ -979,8 +1010,26 @@ function showZoom(z){
     st.textContent=pend?'Switching at next VBLANK…':(vic+' · '+hmTxt+' @ 27.000 MHz');
     return;
   }
+  if(isPal){
+    const outReq=palSdReq?((z.vstart_requested&1)?'576i':'576p'):'720p';
+    el('pal-output').value=outReq;
+    el('pal-output').disabled=!token||zoomBusy;
+    if(palSdReq){
+      const hmReq=(z.vstart_requested>>1)&1, asReq=(z.mode_requested===2)?2:0;
+      const scApp=z.vstart_applied&1, hmApp=(z.vstart_applied>>1)&1, asApp=(z.mode_applied===2)?2:0;
+      el('pal-sd-hmode').value=String(hmReq);
+      el('pal-sd-aspect').value=String(asReq);
+      el('pal-sd-hmode').disabled=!token||zoomBusy;
+      el('pal-sd-aspect').disabled=!token||zoomBusy;
+      if(zoomError){st.textContent=zoomError;return;}
+      const pend=z.mode_requested!==z.mode_applied||z.vstart_requested!==z.vstart_applied||!palSdApp;
+      const vic=scApp?(asApp===2?'1440×576i50 · 16:9 VIC 22':'1440×576i50 · 4:3 VIC 21'):(asApp===2?'720×576p50 · 16:9 VIC 18':'720×576p50 · 4:3 VIC 17');
+      const hmTxt=hmApp?'1:1 Raw 4fsc':'Rec.601 13.5 MHz';
+      st.textContent=pend?'Switching at next VBLANK…':(vic+' · '+hmTxt+' @ 27.000 MHz');
+      return;
+    }
+  }
   const sel=el('video-zoom'), rng=el('zoom-vshift'), rst=el('zoom-vshift-reset');
-  const isPal=isPalCore(activeCore);
   const vMax=Number(z.vstart_max??(isPal?72:120)), vDef=Number(z.vstart_default??(isPal?36:60)), vStep=Number(z.vstart_step_lines??(isPal?2:1));
   rng.min=String(-(vDef*vStep));rng.max=String((vMax-vDef)*vStep);rng.step='2';
   sel.disabled=!token||zoomBusy;rng.disabled=!token||zoomBusy;
@@ -1162,6 +1211,7 @@ function showDeint(state){
   if(!state){modeEl.textContent='Unavailable';cntEl.textContent='—';return;}
   if(!state.active){modeEl.textContent='Idle';}
   else if(state.mode==='480i'){modeEl.textContent='480i Native Interlaced (1:1)';}
+  else if(state.mode==='576i'){modeEl.textContent='576i Native Interlaced (1:1)';}
   else if(state.mode==='ivtc'){modeEl.textContent=isPalCore(activeCore)?'IVTC (2:2 film · 25p)':'IVTC (2:3 film)';}
   else{modeEl.textContent=state.cadence_locked?'BWDIF (combing guard)':'BWDIF';}
   cntEl.textContent=String(state.bwdif_fallbacks)+(state.bwdif_fallbacks>=65535?' (max)':'');

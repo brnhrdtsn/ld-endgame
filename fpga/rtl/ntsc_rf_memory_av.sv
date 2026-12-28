@@ -76,7 +76,8 @@ module ntsc_rf_memory_av #(parameter bit NATIVE_SD=0,BOB=0,RESTARTABLE=0,paramet
  output wire [23:0] deint_status,
  input wire [8:0] zoom_ctrl = 9'd60,
  output wire [8:0] zoom_applied,
- output wire scan_480i_pixel
+ output wire scan_480i_pixel,
+ output wire sd_576_pixel
 
 );
 
