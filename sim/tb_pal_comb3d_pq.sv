@@ -1204,8 +1204,10 @@ module tb_pal_memory_928x288_bwdif;
                 cr10 = inside_bar ? 10'd700 : 10'd512;
                 cb10 = inside_bar ? 10'd340 : 10'd512;
                 in_valid       <= 1'b1;
-                in_good        <= 1'b1;
-                in_cgood       <= 1'b1;
+                // Mirror real PAL bottom blanking (row 287 inactive, odd-field row 286 inactive)
+                // to verify BWDIF 2-tap near fallback never blanks row 285 (y=571)!
+                in_good        <= (r < 287) && !(par && r == 286);
+                in_cgood       <= (r < 287) && !(par && r == 286);
                 in_parity      <= par;
                 in_field_start <= f_time;
                 in_x           <= 10'(x);
@@ -1231,7 +1233,8 @@ module tb_pal_memory_928x288_bwdif;
         input int         row9,
         input int         x_probe,
         output logic [9:0] y_plane0,
-        output logic [9:0] y_plane1
+        output logic [9:0] y_plane1,
+        output bit         g_plane1
     );
         @(posedge clk);
         while (!fetch_ready) @(posedge clk);
@@ -1262,6 +1265,7 @@ module tb_pal_memory_928x288_bwdif;
         while (!cache_valid) @(posedge clk);
         y_plane0 = cache_data[29:20];
         y_plane1 = cache_data[32 + 29 : 32 + 20];
+        g_plane1 = cache_data[63];
 
         release_slot  <= 2'd1;
         release_valid <= 1'b1;
@@ -1318,14 +1322,15 @@ module tb_pal_memory_928x288_bwdif;
                 if (pub_valid) begin
                     logic [3:0] bm, bo;
                     bit pp;
-                    logic [9:0] y_raw_lo, y_der_lo, y_raw_odd, y_der_odd, y_raw_hi, y_der_hi, y_raw_hio, y_der_hio, y_w0, y_w1;
+                    logic [9:0] y_raw_lo, y_der_lo, y_raw_odd, y_der_odd, y_raw_hi, y_der_hi, y_raw_hio, y_der_hio, y_w0, y_w1, y_raw_285, y_der_285;
+                    bit g_tmp, g_der_285;
                     bm = pub_bank; bo = pub_opposite; pp = pub_parity;
                     pub_ready <= 1'b1; @(posedge clk); pub_ready <= 1'b0; @(posedge clk);
                     // 1) Verify 50i BWDIF fetch at row 270 (>256) for BOTH even & odd x (50,51 and 850,851)!
-                    verify_fetched_row(bm, bo, 1'b0, pp, 270, 50,  y_raw_lo,  y_der_lo);
-                    verify_fetched_row(bm, bo, 1'b0, pp, 270, 51,  y_raw_odd, y_der_odd);
-                    verify_fetched_row(bm, bo, 1'b0, pp, 270, 850, y_raw_hi,  y_der_hi);
-                    verify_fetched_row(bm, bo, 1'b0, pp, 270, 851, y_raw_hio, y_der_hio);
+                    verify_fetched_row(bm, bo, 1'b0, pp, 270, 50,  y_raw_lo,  y_der_lo,  g_tmp);
+                    verify_fetched_row(bm, bo, 1'b0, pp, 270, 51,  y_raw_odd, y_der_odd, g_tmp);
+                    verify_fetched_row(bm, bo, 1'b0, pp, 270, 850, y_raw_hi,  y_der_hi,  g_tmp);
+                    verify_fetched_row(bm, bo, 1'b0, pp, 270, 851, y_raw_hio, y_der_hio, g_tmp);
                     if (y_raw_lo  != 10'd131 || y_der_lo  < 10'd128 || y_der_lo  > 10'd134 ||
                         y_raw_odd != 10'd131 || y_der_odd < 10'd128 || y_der_odd > 10'd134 ||
                         y_raw_hi  != 10'd420 || y_der_hi  < 10'd416 || y_der_hi  > 10'd424 ||
@@ -1334,8 +1339,15 @@ module tb_pal_memory_928x288_bwdif;
                                y_raw_lo, y_der_lo, y_raw_odd, y_der_odd, y_raw_hi, y_der_hi, y_raw_hio, y_der_hio);
                         $fatal(1);
                     end
+                    // 1b) Bottom-edge regression: row 285 (y=571) above missing row 287 MUST remain good=1 with midpoint luma!
+                    verify_fetched_row(bm, bo, 1'b0, pp, 285, 50, y_raw_285, y_der_285, g_der_285);
+                    if (!g_der_285 || y_der_285 < 10'd130 || y_der_285 > 10'd140) begin
+                        $error("PAL 928x288 BWDIF bottom-edge row 285 (y=571) blanked/mismatch: good=%0b raw=%0d der=%0d (exp good=1, ~135)",
+                               g_der_285, y_raw_285, y_der_285);
+                        $fatal(1);
+                    end
                     // 2) Verify 2:2 woven fetch across bank 15 & bank 14 at row 270 (>256), x=850 (>800)!
-                    verify_fetched_row(4'd15, 4'd14, 1'b1, 1'b0, 270, 850, y_w0, y_w1);
+                    verify_fetched_row(4'd15, 4'd14, 1'b1, 1'b0, 270, 850, y_w0, y_w1, g_tmp);
                     if (y_w0 != 10'd420 || y_w1 != 10'd420) begin
                         $error("PAL 928x288 woven row 270 x=850 mismatch: (%0d,%0d) exp 420", y_w0, y_w1);
                         $fatal(1);
@@ -1672,8 +1684,10 @@ module tb_pal_ivtc_22_cadence;
                 inside_bar = (prog_y >= 20 && prog_y < 556 && x >= bar_x && x < bar_x + 160);
                 y10 = inside_bar ? 10'd920 : 10'd80;
                 in_valid       <= 1'b1;
-                in_good        <= 1'b1;
-                in_cgood       <= 1'b1;
+                // Mirror real PAL bottom blanking (row 287 inactive, odd-field row 286 inactive)
+                // to verify BWDIF 2-tap near fallback never blanks row 285 (y=571)!
+                in_good        <= (r < 287) && !(par && r == 286);
+                in_cgood       <= (r < 287) && !(par && r == 286);
                 in_parity      <= par;
                 in_field_start <= f_time;
                 in_x           <= 10'(x);

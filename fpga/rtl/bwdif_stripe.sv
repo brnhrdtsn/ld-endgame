@@ -77,6 +77,7 @@ module bwdif_stripe #(parameter integer WIDTH=800,ROWS=240,PX_BITS=8,
  logic [2*PX_BITS-1:0] issued[18];
  logic [1:0] issue_mode;
  logic [1:0] issue_flags;
+ logic       issue_near_2tap;
  wire spatial_parity=parity^second;
  wire signed [10:0] read_row=$signed({2'b0,9'(compute_row)})+$signed({8'd0,phase})-11'sd2;
  wire [2:0] ring_row=read_row<0?3'd0:read_row>=ROWS?3'(ROWS-1):read_row[2:0];
@@ -102,15 +103,22 @@ module bwdif_stripe #(parameter integer WIDTH=800,ROWS=240,PX_BITS=8,
  wire [1:0] core_flags=gathered[0][PIX_W-1:PIX_W-2]&gathered[1][PIX_W-1:PIX_W-2]&
                        gathered[9][PIX_W-1:PIX_W-2]&gathered[10][PIX_W-1:PIX_W-2]&gathered[11][PIX_W-1:PIX_W-2]&
                        gathered[14][PIX_W-1:PIX_W-2]&gathered[15][PIX_W-1:PIX_W-2]&gathered[16][PIX_W-1:PIX_W-2];
- wire [1:0] spatial_flags=gathered[0][PIX_W-1:PIX_W-2]&gathered[1][PIX_W-1:PIX_W-2]&gathered[2][PIX_W-1:PIX_W-2]
+ wire [1:0] near_flags=gathered[0][PIX_W-1:PIX_W-2]&gathered[1][PIX_W-1:PIX_W-2];
+ wire [1:0] spatial_flags=near_flags&gathered[2][PIX_W-1:PIX_W-2]
                           &(gather_parity?gathered[3][PIX_W-1:PIX_W-2]:incoming[2][PIX_W-1:PIX_W-2]);
+ // When outer spatial tap t[2]/t[3] is missing (e.g., bottom active row above blank row 287),
+ // fall back to exact 2-tap vertical midpoint by mirroring t[0]->t[2], t[1]->t[3] (5077-981 = 4096).
+ wire       use_near_2tap=!core_flags[1]&&!spatial_flags[1]&&near_flags[1];
+ wire       p0_near_2tap =FAST_5CLK?use_near_2tap:issue_near_2tap;
  wire [1:0] p0_mode=core_flags[1]?gather_mode:2'd3;
- wire [1:0] p0_flags=core_flags[1]?core_flags:spatial_flags;
+ wire [1:0] p0_flags=core_flags[1]?core_flags:(spatial_flags[1]?spatial_flags:near_flags);
  wire [18*PX_BITS-1:0] component_taps;
  for(genvar t=0;t<18;t++)begin: mux_taps
   wire [PX_BITS-1:0] p0_tap =
       (FAST_5CLK && t == 12) ? incoming[1][PX_BITS-1:0] :
       (FAST_5CLK && t == 17) ? incoming[3][PX_BITS-1:0] :
+      (t == 2 && p0_near_2tap) ? gathered[0][PX_BITS-1:0] :
+      (t == 3 && p0_near_2tap) ? gathered[1][PX_BITS-1:0] :
       (FAST_5CLK && t == 3 && !gather_parity) ? incoming[2][PX_BITS-1:0] :
       gathered[t][PX_BITS-1:0];
   assign component_taps[PX_BITS*t+:PX_BITS]=(phase==3'd0)?p0_tap:issued[t][PX_BITS-1:0];
@@ -159,7 +167,7 @@ module bwdif_stripe #(parameter integer WIDTH=800,ROWS=240,PX_BITS=8,
  always_ff @(posedge clk)begin
   if(reset||start)begin
    active<=start&&!reset;parity<=pair_parity;one_picture<=single;stripe<=0;compute_row<=0;col<=0;second<=0;
-   phase<=0;response<=0;gather<=0;have_taps<=0;available<=0;
+   phase<=0;response<=0;gather<=0;have_taps<=0;available<=0;issue_near_2tap<=0;
   end else begin
    if(held&&chunk==3&&finish_row)available<=available+1'b1;
    if(advance)begin
@@ -189,7 +197,13 @@ module bwdif_stripe #(parameter integer WIDTH=800,ROWS=240,PX_BITS=8,
      for(int t=0;t<18;t++)issued[t]<=gathered[t][3*PX_BITS-1:PX_BITS];
      // The last RAM response is concurrent with this transfer.
      issued[12]<=incoming[1][3*PX_BITS-1:PX_BITS];issued[17]<=incoming[3][3*PX_BITS-1:PX_BITS];
-     if(!gather_parity)issued[3]<=incoming[2][3*PX_BITS-1:PX_BITS];
+     if(use_near_2tap)begin
+      issued[2]<=gathered[0][3*PX_BITS-1:PX_BITS];
+      issued[3]<=gathered[1][3*PX_BITS-1:PX_BITS];
+     end else if(!gather_parity)begin
+      issued[3]<=incoming[2][3*PX_BITS-1:PX_BITS];
+     end
+     issue_near_2tap<=use_near_2tap;
      issue_mode<=p0_mode;
      issue_flags<=p0_flags;
     end
