@@ -83,13 +83,15 @@ module neural_memory_lines #(
   endcase
  endfunction
  wire capture_accept=pixel_valid&&pixel_ready;
- // Tolerate up to 256 bad pixels per field (~0.14% of active area) so isolated RF dropouts
- // never falsely veto IVTC cadence lock on noisy/rotted discs while genuinely corrupt fields still fail.
+ // Tolerate up to 256 bad pixels per field (~0.14% of active area) across active interior rows
+ // (excluding top/bottom 2 overscan/half-line blanking rows such as PAL line 623 / row 287) so
+ // inactive edge blanking or isolated RF dropouts never falsely veto NTSC/PAL IVTC cadence lock.
  logic [8:0] field_bad_pixels;
+ logic       capture_row_active;
  assign field_luma_good = (field_bad_pixels <= 9'd256);
  always_ff @(posedge clk)begin
   if(reset||(seal_done&&seal_ack))field_bad_pixels<=9'd0;
-  else if(capture_accept&&capture_x>=16&&int'(capture_x)<WIDTH-16&&!pixel_data[PIX_W-1]&&field_bad_pixels<=9'd256)
+  else if(capture_accept&&capture_row_active&&capture_x>=16&&int'(capture_x)<WIDTH-16&&!pixel_data[PIX_W-1]&&field_bad_pixels<=9'd256)
    field_bad_pixels<=field_bad_pixels+9'd1;
  end
  // 800 raw pixel/flag words occupy 3200 bytes. Append 800 luma bytes
@@ -161,7 +163,7 @@ module neural_memory_lines #(
  assign idle=!collecting&&queued==0&&ws==W_IDLE&&rs==R_IDLE&&!awvalid&&!arvalid;
  always_ff @(posedge clk) begin
   if(reset) begin
-   head<=0;tail<=0;queued<=0;collecting<=0;capture_x<=0;
+   head<=0;tail<=0;queued<=0;collecting<=0;capture_x<=0;capture_row_active<=1'b0;
    sealing<=0;seal_done<=0;seal_good<=0;write_bad<=0;
    ws<=W_IDLE;awvalid<=0;awaddr<=0;awlen<=0;
    write_offset<=0;write_beat<=0;write_count<=0;
@@ -170,6 +172,7 @@ module neural_memory_lines #(
    if(seal_done&&seal_ack) begin seal_done<=0;write_bad<=0;end
    if(line_valid&&line_ready) begin
     collecting<=1;capture_x<=0;
+    capture_row_active<=(line_row>=ROW_W'(2))&&(int'(line_row)<(ROWS-2));
     row_address[tail]<=raw_row_address(line_bank,line_row);
    end
    if(abort_line&&collecting) begin collecting<=0;write_bad<=1;end

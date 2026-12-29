@@ -9,7 +9,7 @@ Single version-controlled Quartus Prime Pro **26.1.1** project (`audio_video_boa
 - **Audio & HPS Subsystems:** Analog FM stereo, EFM digital PCM stereo, AC-3 RF 2.0/5.1, and DTS-LD 2.0/5.1 via HPS ARM64 Linux (`44.1 kHz` / `48 kHz` glitch-free muxed MCLK), simultaneous continuous 40 MSPS RF capture DMA (`rf_capture`), and clean SystemVerilog AXI4 bridges (`qsys_top.sv`, `axi4_replay_payload_bridge.sv`, `axi4_lwhps_csr_bridge.sv`, `axi4_f2sdram_write_arb.sv`).
 
 ## Directory Layout
-- `audio_video_board.qpf`, `audio_video_board.qsf` — self-contained project using 100% relative paths.
+- `audio_video_board.qpf`, `audio_video_board.qsf`, `audio_video_board_direct480.qsf`, `audio_video_board_pal.qsf` — self-contained 3-core project (`ntsc`, `direct480`, `pal`) using 100% relative paths.
 - `rtl/` — project-authored SystemVerilog/Verilog modules (zero redistributed Intel/Altera generated RTL; built-in Quartus `ipm_cdc_*` macros and Agilex 5 `tennm_mac` primitives are resolved directly by Quartus).
 - `data/` — filter, trig, font, and WLS TBC ROM initialization files (resolved via `SEARCH_PATH data`).
 - `constraints/` — active `.sdc` timing and CDC constraints.
@@ -26,11 +26,15 @@ Run from `fpga/` with Quartus Prime Pro **26.1.1** (`quartus/bin64`) on `PATH`:
 quartus_ipgenerate audio_video_board
 quartus_syn --analysis_and_elaboration audio_video_board
 
-# 2. Full compile (synthesis, fit, timing, assembly)
-quartus_sh --flow compile audio_video_board
+# 2. Full compile (synthesis, fit, timing, assembly) — swap revision for direct480 / pal
+quartus_sh --flow compile audio_video_board -c audio_video_board
+quartus_sh --flow compile audio_video_board -c audio_video_board_direct480
+quartus_sh --flow compile audio_video_board -c audio_video_board_pal
 
-# 3. Post-fit ADC / block timing / expanded CDC signoff
-quartus_sta -t signoff.tcl
+# 3. Post-fit ADC / block timing / expanded CDC signoff (pass revision for direct480 / pal)
+quartus_sta -t signoff.tcl audio_video_board audio_video_board
+quartus_sta -t signoff.tcl audio_video_board audio_video_board_direct480
+quartus_sta -t signoff.tcl audio_video_board audio_video_board_pal
 ```
 
 For HPS-first QSPI / Linux FPGA Manager packaging (`playback.core.rbf` + `ld-endgame.hps.jic`), see [`docs/HARDWARE_SETUP.md`](../docs/HARDWARE_SETUP.md#3-building-the-fpga-bitstreams-quartus-prime-pro-2611).

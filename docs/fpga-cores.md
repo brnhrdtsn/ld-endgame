@@ -28,7 +28,7 @@ Because `ld-endgame` boots HPS-first from QSPI flash (`*.hps.rbf` / `.jic`) and 
 └── cores/                        # Optional multi-core directory
     ├── ntsc.core.rbf             # Default NTSC 720p59.94 full-PQ decoder (74.167 MHz)
     ├── direct480.core.rbf        # NTSC Direct 720x480p59.94 / 1440x480i59.94 SD core (27.000 MHz)
-    └── pal.core.rbf              # (Future) PAL 720p50 / 576p decoder
+    └── pal.core.rbf              # PAL All-in-One: 720p50 (74.25 MHz) + live-switchable 576p50 / 1440x576i50 (27.000 MHz)
 ```
 
 ## 3. Safe Cold-Boot Core Switching (Live DMA Safety)
@@ -58,7 +58,16 @@ Built from the single `fpga/rtl/` source tree (`DIRECT_480 = 1`, `fpga/ip/pixel_
 - **Horizontal sampling:** `Rec.601 13.5 MHz` (exact `35:33` 33-phase Q12 Lanczos-2) and `1:1 Raw 4fsc` (centered `720` samples `x = 40..759`, zero horizontal resampling).
 - **Aspect signaling:** `4:3` (`VIC 2 / 6`) and `16:9 Squeeze LD` (`VIC 3 / 7`) with live Line 20 WSS Auto-Squeeze, crisp `480p`/`480i` OSD, CEA-608 Closed Captions, and Overscan Edge Mask.
 
-## 5. Packaging Multi-Core Releases
+## 5. `pal` FPGA Core Capabilities (`audio_video_board_pal` Revision)
+
+Built from the same `fpga/rtl/` source tree (`PAL_MODE = 1`, `PAL_COMB_MODE = 2`, dual-output `pixel_pll_pal_dual.ip` @ `VCO = 2970 MHz` generating exact `74.250000 MHz` + `27.000000 MHz` through a glitch-free `audio_clk_mux`), `pal` provides full 625/50 PAL LaserDisc decoding (`64 µs` line, `4.43361875 MHz` subcarrier, `928 × 576` active raster, `4 × fsc` WLS TBC, **N±2 3D PAL comb** + 3-line fallback, **2:2 film IVTC** + 3-field BWDIF v7, **PAL analog FM stereo** at `683.6 / 1066.4 kHz` + **EFM digital PCM**) with VBLANK-atomic live runtime output switching (`POST /api/pal-output`) across three HDMI rasters:
+
+- **`720p50` (`1280×720p50`, VIC 19 @ `74.250 MHz`):** Q12 Lanczos-2 scaling across **4:3 Normal** (`960×720`), **16:9 Letterbox Zoom** (`1280×720` with vertical pan), and **16:9 Squeeze LD**.
+- **`576p50` (`720×576p50`, VIC 17/18 @ `27.000 MHz`):** Direct 1:1 progressive SD output (`Rec.601 13.5 MHz` Lanczos-2 or `1:1 Raw 4fsc`) via a PAL progressive pair-line source cache (`0` underflows).
+- **`576i50` (`1440×576i50`, VIC 21/22 @ `27.000 MHz`, `2×` pixel repetition):** Native 1:1 interlaced field passthrough for CRTs and external scalers (`RetroTINK-4K`, `OSSC`) with automatic parity re-lock.
+- **PAL VBI & Subtitles:** Live **Line 23 WSS** (`ETSI EN 300 294`) auto-squeeze + HDMI AVI signaling and hardware **6.9375 Mbit/s WST Teletext (`ETS 300 706`)** slicer decoding **Page 888** (and auto-detected subtitle pages) onto the HDMI overlay across `720p50`, `576p50`, and `576i50`.
+
+## 6. Packaging Multi-Core Releases
 
 `deploy/package_release.py` supports bundling extra FPGA cores alongside the default NTSC image (and emits standalone `ld-endgame-<version>-<core>.core.rbf` upgrade files in `SHA256SUMS.txt`):
 
@@ -66,8 +75,9 @@ Built from the single `fpga/rtl/` source tree (`DIRECT_480 = 1`, `fpga/ip/pixel_
 python3 deploy/package_release.py \
   --version v1.4.0 \
   --arm64-dir tmp/arm64 \
-  --core-rbf tmp/ntsc/playback.core.rbf \
-  --fpga-core direct480=tmp/direct480/direct480.core.rbf \
+  --core-rbf tmp/v140-cores/ntsc.core.rbf \
+  --fpga-core direct480=tmp/v140-cores/direct480.core.rbf \
+  --fpga-core pal=tmp/v140-cores/pal.core.rbf \
   --out-dir dist/
 ```
 

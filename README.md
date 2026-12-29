@@ -1,10 +1,10 @@
 # ld-endgame
 
-Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-Nano Rev B** (Altera Agilex 5 SoC, `A5EB013BB23BE4SCS`, JTAG ID `0x4362C0DD`) paired with a **Domesday Duplicator ADC board** (v3.0.2, 10-bit parallel @ 40 MSPS).
+Standalone real-time **NTSC & PAL LaserDisc RF decoder** targeting the **Terasic DE25-Nano Rev B** (Altera Agilex 5 SoC, `A5EB013BB23BE4SCS`, JTAG ID `0x4362C0DD`) paired with a **Domesday Duplicator ADC board** (v3.0.2, 10-bit parallel @ 40 MSPS).
 
-**ld-endgame** captures raw 40 MSPS RF from any LaserDisc player with an RF-output tap and outputs synchronized **720p59.94 HDMI video** and **audio** (**analog FM stereo**, **EFM digital PCM stereo**, **AC-3 RF 2.0/5.1**, and **DTS-LD 2.0/5.1**), with a built-in **HDMI on-screen display** (boot/IP idle screen + live VBI/IVTC/audio status overlay), a browser **web dashboard** (`hps/audio_web.py`), and optional lossless **Ethernet RF recording / replay** (`.lds`, `.ldf`/`.flac`, and `museld`-compatible ETHADC UDP streaming).
+**ld-endgame** captures raw 40 MSPS RF from any LaserDisc player with an RF-output tap and outputs synchronized **HDMI video** across three modular FPGA cores — **NTSC 720p59.94 HD** (`ntsc`), **NTSC Direct 480p / 480i SD** (`direct480`), and **PAL All-in-One 720p50 / 576p50 / 576i50** (`pal`) — with synchronized **audio** (**NTSC/PAL analog FM stereo**, **EFM digital PCM stereo**, **AC-3 RF 2.0/5.1**, and **DTS-LD 2.0/5.1**), a built-in **HDMI on-screen display** (boot/IP idle screen + live VBI/IVTC/audio status overlay + **CEA-608 Closed Captions** / **PAL WST Teletext Page 888**), a browser **web dashboard** (`hps/audio_web.py`), and optional lossless **Ethernet RF recording / replay** (`.lds`, `.ldf`/`.flac`, and `museld`-compatible ETHADC UDP streaming).
 
-> **NTSC first, LaserDisc primary.** PAL development is deferred (existing PAL reference code and deemphasis tests are retained). Picture quality is the project's highest priority.
+> **LaserDisc primary — NTSC & PAL supported.** All three FPGA cores share the exact frozen HPS SoC shell (`HPS IO Hash 2C6BA7E8...`) and switch cleanly from the web dashboard without reflashing QSPI. Picture quality is the project's highest priority.
 
 ---
 
@@ -15,12 +15,15 @@ Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-
   ├─► 17-tap Blind Burst RF Auto-EQ ─► 65-tap Analytic Hilbert BPF ─► Conjugate-Phase FM Demod
   │     ─► RF Audio Sideband Canceller ─► Adaptive 1-fsc RF Dropout Bridge
   │     ─► 30-DSP 5.4 MHz Wideband Post-FM IIR ─► Predicted-Pilot WLS 32-tap Group-Delay TBC
-  │     ─► 240 MHz 12-Slot Full 3D Comb (5-field history + 2:3 dup-twin aware + temporal DOC + Y/C-NR)
-  │     ─► Sub-Pixel Y/C Auto-Align ─► Wide-I / Narrow-Q Chroma LPF
+  │     ─► 240 MHz 12-Slot Full 3D Comb (NTSC 5-field dup-twin aware / PAL N±2 3D + 3L + temporal DOC + Y/C-NR)
+  │     ─► Sub-Pixel Y/C Auto-Align ─► Wide-I / Narrow-Q (NTSC) or Rec.601 UV (PAL) Chroma LPF
   │     ─► 240 MHz Adaptive FM Luma DNR (3-line detail guard) + 13-tap Rim-Guided De-Halo + CfL Chroma-SR
-  │     ─► 10-bit YCbCr 4:4:4 DDR Framebuffer ─► 2:3 IVTC Weave + Per-Row 60i / 3-Field BWDIF v7 Fallback
-  │     ─► Direct720 Q12 Lanczos-2 (4:3 / 16:9 Letterbox + Pan / 16:9 WSS Auto-Squeeze) + AR + Bayer
-  │     ─► Overscan Edge Mask + Unified OSD / Line 21 CEA-608 CC ─► 720p59.94 HDMI (ADV7513, Live AVI Aspect)
+  │     ─► 10-bit YCbCr 4:4:4 DDR Framebuffer ─► 2:3 / 2:2 Film IVTC Weave + Per-Row Interlaced / 3-Field BWDIF v7
+  │     ─► Output Raster Core:
+  │          • ntsc:      720p59.94 Q12 Lanczos-2 (4:3 / 16:9 Letterbox + Pan / 16:9 WSS Auto-Squeeze)
+  │          • direct480: 27 MHz Native 720×480p59.94 & 1440×480i59.94 (Rec.601 Lanczos-2 or 1:1 Raw 4fsc)
+  │          • pal:       Dual-PLL 720p50 (74.25 MHz) + Live-Switchable 720×576p50 & 1440×576i50 (27 MHz)
+  │     ─► Overscan Edge Mask + Unified OSD / CEA-608 CC / PAL WST Teletext (Page 888) ─► ADV7513 HDMI (Live AVI)
   │
   ├─► Analog FM Stereo (Dual-Mono/CX14) / EFM Digital PCM / AC-3 RF (2.0/5.1) / DTS-LD (2.0/5.1)
   │     ─► HPS ARM64 Linux (6.12.11, Live Lip-Sync & 5 Hz VU Telemetry) ─► Clock-Matched HDMI I2S (44.1 / 48 kHz muxed MCLK)
@@ -37,7 +40,11 @@ Standalone real-time **NTSC LaserDisc RF decoder** targeting the **Terasic DE25-
 - **Chroma & Cleanup Engine (`v1.1.0` / `v1.3.0`):** Vector-edge sub-pixel Y/C delay auto-aligner, asymmetric Wide-I / Narrow-Q chroma demodulation, 13-tap matched-LPF Chroma-from-Luma edge sharpening, **Adaptive FM Luma DNR** (auto-calibrated to each disc's blanking noise floor with a 3-line vertical detail guard), and strictly additive 13-tap rim-guided dark-halo removal.
 - **10-bit Broadcast Deinterlacing, 3-Mode Scaling & VBI Automation (`v1.2.0` / `v1.3.0`):** Full 10-bit YCbCr 4:4:4 DDR framebuffer + scaler path, 2:3 film IVTC weave with per-row 60i detection, 3-field BWDIF v7 fallback (live mode + fallback counter on web UI & OSD), Direct720 Q12 Lanczos-2 + anti-ringing scaling with Bayer dither to 720p59.94 across **3 frame-atomic aspect modes** (**4:3 Normal** `960×720`, **16:9 Letterbox Zoom** `1280×720` with `-60..+60` line vertical subtitle pan, and **16:9 Squeeze LD** anamorphic `480→720`), **Line 20 WSS Auto-Squeeze LD** with live **HDMI AVI InfoFrame** aspect signaling (`4:3` ↔ `16:9`, zero video interruption), **Overscan Edge Mask** (`Off / Light / Med / Heavy`), **Line 21 CEA-608 Closed Captions** (`CC1–CC4` bottom-screen HDMI overlay), and **Auto NTSC-J / US Black-Level (`0 IRE`) detection** + **Disc Health Logger** (`JSON` / `CSV` export).
 - **Full LaserDisc Audio Suite (`v1.2.0` / `v1.3.0`):** Fast `Auto` track probe (`~0.5 s` carrier-absence reject for AC-3 RF & EFM with VBI Lead-In/CAV Still guard), glitch-free 44.1 kHz / 48 kHz muxed MCLK supporting analog FM stereo (Philips VBI-driven CX14 with 3 s dropout holdover + click-free **Dual-Mono / Commentary** routing: `Stereo`, `Left / Ch 1`, `Right / Ch 2`), EFM digital PCM stereo, AC-3 RF (2.0 LPCM with exact `48k→44.0979k` rate matching or 5.1 IEC 61937 bitstream @ 48 kHz), and DTS-LD (2.0 LPCM or 5.1 bitstream, including legacy 1997–1999 14-bit `FSIZE` compatibility), plus click-free **Lip-Sync Delay (`-40..+150 ms`)** across all 4 decoders and **5 Hz live Audio Health / Stereo Peak & RMS VU / CX14 telemetry**.
-- **Standalone Appliance UX & Modular FPGA Cores (`v1.3.0+`):** Cold-boots directly from onboard QSPI flash + microSD (`SW5`: `OFF / ON / ON`) with modular FPGA core switching ([`docs/fpga-cores.md`](docs/fpga-cores.md)) — including the default **`ntsc`** (`720p59.94` Lanczos-2) core and **`direct480`** (`27.000 MHz` native `720×480p59.94` & `1440×480i59.94` SD core for CRTs & RetroTINK-4K). Unified HDMI text OSD (`fpga/rtl/video_text_osd.sv`) displays top-right **`ld-endgame`** + amber **`Booting...`** during startup, transitioning automatically to the live cyan **`<ip>:8080`** web address once ready, plus a web-toggleable live status overlay and bottom CEA-608 caption rows.
+- **Standalone Appliance UX & Modular 3-Core FPGA Suite (`v1.4.0`):** Cold-boots directly from onboard QSPI flash + microSD (`SW5`: `OFF / ON / ON`) with SHA-256-verified modular FPGA core switching ([`docs/fpga-cores.md`](docs/fpga-cores.md)):
+  - **`ntsc` (Default):** `1280×720p59.94` (`74.167 MHz`) full-PQ NTSC decoder with 3-mode Lanczos-2 scaling, 2:3 IVTC + BWDIF v7, Line 20 WSS, and Line 21 CEA-608 CC.
+  - **`direct480`:** `27.000 MHz` (`0.000 ppm` `59.94 Hz`) native **`720×480p59.94`** (VIC 2/3) & **`1440×480i59.94`** (VIC 6/7, `2×` PR) SD passthrough for CRTs and external scalers (`RetroTINK-4K`, `OSSC`), with live Rec.601 Lanczos-2 / `1:1 Raw 4fsc` switching.
+  - **`pal` (All-in-One 625/50):** Dual-output IOPLL (`74.250 MHz` + `27.000 MHz`, glitch-free clock mux) delivering **N±2 3D PAL comb** + 3-line fallback, **2:2 film IVTC** + BWDIF v7, **PAL analog FM stereo** (`683.6 / 1066.4 kHz`) + EFM digital PCM, **Line 23 WSS** Auto-Squeeze, **hardware 6.94 Mbit/s WST Teletext (`ETS 300 706`, Page 888)** subtitles, and VBLANK-atomic live switching across **`1280×720p50`** (VIC 19), **`720×576p50`** (VIC 17/18), and **`1440×576i50`** (VIC 21/22, `2×` PR).
+  - Unified HDMI text OSD (`fpga/rtl/video_text_osd.sv`) adapts cleanly across 720p, 480p/480i, and 576p/576i, displaying top-right **`ld-endgame`** + amber **`Booting...`** → live cyan **`<ip>:8080`**, plus web-toggleable status overlay and subtitle/CC rows.
 - **Browser Control Dashboard (`hps/audio_web.py`, single-lock `video_snapshot`):** One-tap picture presets (**Default**, **Noisy CLV**, **Animation**, **Pure Raw**, preserving NTSC black-level setup), **Display Aspect / Zoom** + **Vertical Subtitle Pan** + **Auto-Squeeze LD (WSS)** + **Overscan Edge Mask**, **Closed Captions (`CC1–CC4`)**, live **Signal health** panel with a 60-second rolling SVG sparkline and **Disc Health Report (`JSON` / `CSV`)** export, live **Audio health & levels** panel (stereo Peak/RMS VU bars, CBS CX14 gain reduction, codec lock & error counters), **Auto NTSC-J / US 0 IRE** black-level detection, audio source preference, **Analog Channel** router, **Lip-Sync Delay** slider, resampler quality, AC-3/DTS output mode, CX expander, RF Auto-EQ, 5.4 MHz wideband FM, advanced PQ toggles, Y/C DNR, de-halo, CTI, RF MTF, live Philips VBI readout, IVTC/BWDIF fallback counter + reset, HDMI OSD toggle, and ETHADC UDP streaming.
 
 ### Mobile Web Dashboard (`http://<device-ip>:8080`)
@@ -73,6 +80,13 @@ All **`ld-endgame`** frames and videos below are live 720p59.94 HDMI captures fr
   <img src="docs/images/cmp-t2-sarah.png" alt="6-panel raw and DNR comparison on Terminator 2 Sarah's arm: ld-endgame with De-Halo High, ld-decode ntsc3d, museld, and LD Player Composite" width="900">
 </p>
 
+### PAL 625/50 Reference & Live-Action Comparison (`v1.4.0` — PM5544, GGV Multiburst & Marbella Vice)
+*Live DE25-Nano `pal` FPGA core (**N±2 3D PAL comb** + 3-line motion fallback, 720p50 HDMI) compared side by side against **`ld-decode`** (`transform3d + DOC`) and **`museld`** (`pal-rf, NR Off`): razor-straight PM5544 grid geometry, rainbow-free 5.0 MHz multiburst separation, and clean motion-adaptive decoding on real PAL LaserDisc video.*
+
+<p align="center">
+  <img src="docs/images/cmp-pal.png" alt="3-way PAL 625/50 comparison across Philips PM5544 test card, GGV Multiburst, and Marbella Vice: ld-endgame v1.4.0 PAL N+-2 3D Comb vs ld-decode transform3d vs museld pal-rf" width="900">
+</p>
+
 ### Synchronized Video Comparisons (`59.94p`)
 
 Frame-synced and spatially aligned clips comparing live **`ld-endgame` v1.1.0** (DE25-Nano FPGA via **Hama USB3 HDMI stick**, shipping defaults `Y=Low, C=Med, De-Halo=High, CTI=Med`, Phase 1 `RF Auto-EQ` + `5.4 MHz FM` + Phase 2 enabled), **`ld-decode`** (`ntsc3d` + dropout correction, deinterlaced via `bwdif` for 60i / `fieldmatch + bwdif` for 24p film), **`museld`** (`NTSC RF · NR Low`), and — where captured simultaneously — the **LaserDisc player's composite output** (**Osprey-260e**, shown in a 2×2 4-way grid), all from the same 40 MSPS RF captures with synced stereo audio.
@@ -99,20 +113,21 @@ https://github.com/user-attachments/assets/86f39d87-70ea-44ce-b122-7c756ee33b0d
 
 ---
 
-## Verified FPGA Fit & Signoff (`v1.3.0`, 2026-12-26)
+## Verified FPGA Fit & Signoff (`v1.4.0`, 2026-12-29)
 
-Canonical project: [`fpga/audio_video_board.qpf`](fpga/audio_video_board.qpf) (Quartus Prime Pro **26.1.1**, `SEED 29`, 100% relative paths, zero redistributed Intel/Altera generated RTL — see [`fpga/README.md`](fpga/README.md)).
+Canonical project: [`fpga/audio_video_board.qpf`](fpga/audio_video_board.qpf) (Quartus Prime Pro **26.1.1**, 100% relative paths, zero redistributed Intel/Altera generated RTL — see [`fpga/README.md`](fpga/README.md) and [`docs/fpga-cores.md`](docs/fpga-cores.md)). All three cores pass **`0.000 ns` TNS** across every clock domain, **`0 / 34` High DRC**, **`0 / 7` Expanded CDC (`signoff.tcl`)**, and preserve the exact frozen **HPS IO Hash `2C6BA7E8...`**:
 
-| Metric | Measured | Device Limit | Status |
-|---|---|---|---|
-| ALMs | 43,782 | 46,800 (94%, 3,018 free) | PASS |
-| LABs | 4,674 (`34` MLABs) | 4,680 (100%, 6 free) | PASS |
-| M20K RAM blocks | 322 | 358 (90%, 36 free) | PASS |
-| Physical DSP Blocks Needed | 153 | 188 (81%, 35 free) | PASS |
-| IOPLLs | 7 | 11 (5/5 HVIO) | PASS |
-| Worst setup slack (`240 / 80 / 155 / 74.17 / 100 MHz`) | `+0.055 / +0.396 / +1.586 / +4.012 / +2.093 ns` | `≥ 0.000 ns` (`0.000 ns` TNS) | PASS |
-| Post-fit timing & CDC signoff (`signoff.tcl`) | `0` STA violations, `0` unconstrained paths, `0` `Warning (16788)`, `0 / 7` Expanded CDC rules failed | PASS | PASS |
-| Standalone QSPI cold boot (`MSEL=001` AS Fast) | `0xC0000089`, `fpga0=operating`, 4/4 services active, HPS IO Hash unchanged (`2C6BA7E8...`) | Zero errors | VERIFIED |
+| Metric (`A5EB013BB23BE4SCS`) | `ntsc` (`720p59.94`, `SEED 29`) | `direct480` (`480p/480i`, `SEED 29`) | `pal` (`720p/576p/576i`, `SEED 32`) | Device Limit |
+|---|---|---|---|---|
+| ALMs | 43,700 (93%) | 43,013 (92%) | 40,776 (87%) | 46,800 |
+| LABs | 4,680 (100%) | 4,651 (99%) | 4,589 (98%) | 4,680 |
+| M20K RAM blocks | 322 (90%) | 313 (87%) | 308 (86%) | 358 |
+| Physical DSP Blocks Needed | 153 (81%) | 147 (78%) | 147 (78%) | 188 |
+| IOPLLs | 7 | 7 | 7 | 11 |
+| Worst setup slack (all clocks) | `+0.151 ns` (`240 MHz`) | `+0.186 ns` (`240 MHz`) | `+0.064 ns` (`hdmi_capture`; `+0.275 ns` @ `240 MHz`) | `≥ 0.000 ns` (`0.000 ns` TNS) |
+| Hold / Recovery / Removal / MPW | `0.000 / +4.025 / +0.085 / +0.220 ns` | `0.000 / +3.936 / +0.051 / +0.220 ns` | `0.000 / +4.126 / +0.043 / +0.220 ns` | `≥ 0.000 ns` (`0.000 ns` TNS) |
+| DRC / Expanded CDC (`signoff.tcl`) | `0/34` High · `0/7` CDC | `0/34` High · `0/7` CDC | `0/34` High · `0/7` CDC | `0` violations |
+| HPS IO Hash & Cold Boot | `2C6BA7E8...` · `fpga0=operating` | `2C6BA7E8...` · `fpga0=operating` | `2C6BA7E8...` · `fpga0=operating` | Frozen match |
 
 ---
 
@@ -160,7 +175,7 @@ python -m host.tcp_recording --bind 127.0.0.1 --port 9900 --output-dir ./capture
 ## Quick Start & Regression Tests
 
 ### 1. Production RTL Simulation + HPS/Host Python Tests (Windows + Questa FSE)
-Runs all **44 self-checking Questa testbenches** against `fpga/rtl/` plus **192 Windows Python unit tests**:
+Runs all **72 self-checking Questa testbenches** against `fpga/rtl/` (NTSC, Direct 480p/480i, PAL 720p50/576p50/576i50, N±2 3D comb, 2:3 & 2:2 IVTC, BWDIF, Teletext/WSS/CC) plus **202 Windows Python unit tests**:
 ```powershell
 ./scripts/run_sim.ps1 -ProductionOnly
 ```
