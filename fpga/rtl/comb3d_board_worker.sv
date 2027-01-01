@@ -54,12 +54,16 @@ module comb3d_board_worker #(
  wire reader_fault,reader_idle;
  wire fetched_identity_good=references[field_number]&&fetch_done&&fetch_good&&fetch_parity==1'(field_number);
  wire cache_write;wire [4:0] write_slot;wire [8:0] write_address;wire [79:0] write_data;wire [15:0] residual_data;
- wire cache_read;wire [9:0] cache_x;wire [39:0] cache_q[0:11];wire [7:0] original_res_word;
+ wire cache_read,donor_read;wire [1:0] cache_micro;wire [9:0] cache_x;wire [39:0] cache_q[0:11];wire [7:0] original_res_word;
  wire signed [5:0] original_residual=$signed(original_res_word[5:0]);
  wire original_repaired=original_res_word[6];
  wire original_shallow=original_res_word[7];
  wire [19:0] row_data[0:16];wire [16:0] row_valid,row_phase_good,row_vswitch;wire signed [15:0] row_phase[0:16];
  logic [4:0] map[0:16];
+ wire [2:0] donor_read_slot=(cache_micro==2'd0)?map[6][2:0]:(cache_micro==2'd1)?map[9][2:0]:(cache_micro==2'd2)?map[12][2:0]:map[15][2:0];
+ wire [1:0] donor_flag_word;
+ logic df_m1_r,df_p1_r,df_m2_r;
+ wire [3:0] donor_repaired={donor_flag_word[0],df_m2_r,df_p1_r,df_m1_r};
  wire line_ready,line_done,line_fault;wire [31:0] elapsed_clocks;
  // In PAL_MODE, swapping 1 & 2 yields exact delta_k = -312 for t-1 (group 1) and +312 for t+1 (group 2):
  // 312 * 283.7516 = 88530.4992 turns (180 +- 0.288 deg) with SAME V-switch ((-1)^312 = +1)!
@@ -114,6 +118,8 @@ module comb3d_board_worker #(
  comb3d_reuse_cache cache(.clk,.write(cache_write),.write_slot,.write_address,.write_data,.read(cache_read),.read_address(cache_x),.q(cache_q));
  comb3d_residual_cache residual(.clk,.write(cache_write&&write_slot<4),.write_slot(write_slot[2:0]),.write_address,
   .write_data(residual_data),.read(cache_read),.read_slot(map[2][2:0]),.read_address(cache_x),.q(original_res_word));
+ comb3d_donor_flags_cache donor_flags(.clk,.write(cache_write&&write_slot>=5'd4&&write_slot<5'd12),.write_slot(write_slot[2:0]),.write_address,
+  .write_data({residual_data[15:14],residual_data[7:6]}),.read(donor_read),.read_slot(donor_read_slot),.read_address(cache_x),.q(donor_flag_word));
  wire [19:0] cached_c2[0:6];
  localparam integer CENTRE[0:6]='{2,1,3,6,9,12,15};
  for(genvar i=0;i<17;i++)begin: mapped_rows
@@ -128,10 +134,10 @@ module comb3d_board_worker #(
   .ACTIVE_END(PAL_MODE ? 1012 : 894),
   .PAL_MODE(PAL_MODE)
  ) line_engine(.fast_clk,.clk,.reset(reset||job_cancel),.start(state==START_LINE&&line_ready&&!job_cancel),.ready(line_ready),
-  .cached_c2,.row_data,.row_valid,.row_phase_good,.row_vswitch,.row_phase,.original_residual,.original_repaired,.original_shallow,.scene_pair_good(scenes[parity]),
+  .cached_c2,.row_data,.row_valid,.row_phase_good,.row_vswitch,.row_phase,.original_residual,.original_repaired,.original_shallow,.donor_repaired,.scene_pair_good(scenes[parity]),
   .dup_prev(dup_prev_r[parity]),.dup_next(dup_next_r[parity]),
   .out_decision,.out_difference_previous,.out_difference_next,.out_scene_region,.out_hd_delta,
-  .cache_read,.cache_x,.out_valid,.out_ready,.out_y,.out_c,.out_good,.out_pixel,.done(line_done),.fault(line_fault),.elapsed_clocks);
+  .cache_read,.donor_read,.cache_micro,.cache_x,.out_valid,.out_ready,.out_y,.out_c,.out_good,.out_pixel,.done(line_done),.fault(line_fault),.elapsed_clocks);
  assign out_slot=row;assign out_parity=parity;assign out_field=parity?centre_odd:centre_even;
  assign out_scene_good=scenes[parity];assign out_scene_gain=scene_gains[parity];
  assign out_line=slot_good[map[2]]?slot_line[2'(map[2])]:(out_field^{55'h40000000000000,row});
@@ -148,8 +154,14 @@ module comb3d_board_worker #(
    for(int j=0;j<5;j++)heads[j]<=0;
    for(int j=0;j<12;j++)slot_phase[j]<=0;
    for(int j=0;j<4;j++)slot_line[j]<=0;
+   df_m1_r<=1'b0;df_p1_r<=1'b0;df_m2_r<=1'b0;
   end else begin
    job_done<=0;
+   if(donor_read)begin
+    if(cache_micro==2'd1)df_m1_r<=donor_flag_word[0];
+    if(cache_micro==2'd2)df_p1_r<=donor_flag_word[0];
+    if(cache_micro==2'd3)df_m2_r<=donor_flag_word[0];
+   end
    lookup_loaded<=loading&&!load_finished;
    if(fetch_valid&&fetch_ready)begin waiting<=1;slot_good[target_slot]<=0;end
    if(load_finished)begin

@@ -604,6 +604,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_ring.sv"
 
 
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_residual_cache.sv"
+set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_donor_flags_cache.sv"
 
 set_global_assignment -name SYSTEMVERILOG_FILE "rtl/comb3d_reuse_writer.sv"
 

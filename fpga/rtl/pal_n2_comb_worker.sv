@@ -128,6 +128,18 @@ module pal_n2_comb_worker #(
   return s0 + s1 + s2 + s3 + s4;
  endfunction
 
+ // Exact 0..63 signed shift-add product (0 DSPs, used for DOC donor phase cos(delta) = 1 - omc6/64)
+ function automatic logic signed [24:0] mul6s(input logic [5:0] w, input logic signed [18:0] v);
+  logic signed [24:0] s0, s1, s2, s3, s4, s5;
+  s0 = w[0] ?  25'(v)        : 25'sd0;
+  s1 = w[1] ? (25'(v) <<< 1) : 25'sd0;
+  s2 = w[2] ? (25'(v) <<< 2) : 25'sd0;
+  s3 = w[3] ? (25'(v) <<< 3) : 25'sd0;
+  s4 = w[4] ? (25'(v) <<< 4) : 25'sd0;
+  s5 = w[5] ? (25'(v) <<< 5) : 25'sd0;
+  return s0 + s1 + s2 + s3 + s4 + s5;
+ endfunction
+
  // Exact 0..16 motion ramp: clamp((val - none) * 16 / span, 0, 16) with 0 dividers, 0 DSPs!
  function automatic logic [4:0] ramp16(input logic [18:0] val, input logic [18:0] none_t, input logic [18:0] span_t);
   logic [22:0] rem, s8, s4, s2, s1;
@@ -183,6 +195,50 @@ module pal_n2_comb_worker #(
    6'd52: return 16'sd12308; 6'd53: return 16'sd12625; 6'd54: return 16'sd12949; 6'd55: return 16'sd13279;
    6'd56: return 16'sd13615; 6'd57: return 16'sd13959; 6'd58: return 16'sd14309; 6'd59: return 16'sd14667;
    6'd60: return 16'sd15034; 6'd61: return 16'sd15408; 6'd62: return 16'sd15792; default: return 16'sd16184;
+  endcase
+ endfunction
+
+ // 64-entry Q14 sin(delta) & 6-bit Q6 (1 - cos(delta)) LUTs for exact PAL DOC donor chroma de-rotation
+ // (reuses the 2 existing rot_pair DSPs on deep-dropout pixels -> 0 extra DSPs!).
+ function automatic logic signed [15:0] sin_q14(input logic [5:0] idx);
+  case (idx)
+   6'd0:  return 16'sd0;     6'd1:  return 16'sd603;   6'd2:  return 16'sd1005;  6'd3:  return 16'sd1406;
+   6'd4:  return 16'sd1806;  6'd5:  return 16'sd2205;  6'd6:  return 16'sd2603;  6'd7:  return 16'sd2999;
+   6'd8:  return 16'sd3393;  6'd9:  return 16'sd3786;  6'd10: return 16'sd4176;  6'd11: return 16'sd4563;
+   6'd12: return 16'sd4948;  6'd13: return 16'sd5330;  6'd14: return 16'sd5708;  6'd15: return 16'sd6084;
+   6'd16: return 16'sd6455;  6'd17: return 16'sd6823;  6'd18: return 16'sd7186;  6'd19: return 16'sd7545;
+   6'd20: return 16'sd7900;  6'd21: return 16'sd8250;  6'd22: return 16'sd8595;  6'd23: return 16'sd8935;
+   6'd24: return 16'sd9269;  6'd25: return 16'sd9598;  6'd26: return 16'sd9921;  6'd27: return 16'sd10238;
+   6'd28: return 16'sd10549; 6'd29: return 16'sd10853; 6'd30: return 16'sd11151; 6'd31: return 16'sd11442;
+   6'd32: return 16'sd11727; 6'd33: return 16'sd12004; 6'd34: return 16'sd12274; 6'd35: return 16'sd12537;
+   6'd36: return 16'sd12792; 6'd37: return 16'sd13039; 6'd38: return 16'sd13279; 6'd39: return 16'sd13510;
+   6'd40: return 16'sd13733; 6'd41: return 16'sd13949; 6'd42: return 16'sd14155; 6'd43: return 16'sd14354;
+   6'd44: return 16'sd14543; 6'd45: return 16'sd14724; 6'd46: return 16'sd14896; 6'd47: return 16'sd15059;
+   6'd48: return 16'sd15213; 6'd49: return 16'sd15357; 6'd50: return 16'sd15493; 6'd51: return 16'sd15619;
+   6'd52: return 16'sd15736; 6'd53: return 16'sd15843; 6'd54: return 16'sd15941; 6'd55: return 16'sd16029;
+   6'd56: return 16'sd16107; 6'd57: return 16'sd16176; 6'd58: return 16'sd16235; 6'd59: return 16'sd16284;
+   6'd60: return 16'sd16324; 6'd61: return 16'sd16353; 6'd62: return 16'sd16373; default: return 16'sd16383;
+  endcase
+ endfunction
+
+ function automatic logic [5:0] omc6_lut(input logic [5:0] idx);
+  case (idx)
+   6'd0:  return 6'd0;  6'd1:  return 6'd0;  6'd2:  return 6'd0;  6'd3:  return 6'd0;
+   6'd4:  return 6'd0;  6'd5:  return 6'd1;  6'd6:  return 6'd1;  6'd7:  return 6'd1;
+   6'd8:  return 6'd1;  6'd9:  return 6'd2;  6'd10: return 6'd2;  6'd11: return 6'd3;
+   6'd12: return 6'd3;  6'd13: return 6'd3;  6'd14: return 6'd4;  6'd15: return 6'd5;
+   6'd16: return 6'd5;  6'd17: return 6'd6;  6'd18: return 6'd6;  6'd19: return 6'd7;
+   6'd20: return 6'd8;  6'd21: return 6'd9;  6'd22: return 6'd10; 6'd23: return 6'd10;
+   6'd24: return 6'd11; 6'd25: return 6'd12; 6'd26: return 6'd13; 6'd27: return 6'd14;
+   6'd28: return 6'd15; 6'd29: return 6'd16; 6'd30: return 6'd17; 6'd31: return 6'd18;
+   6'd32: return 6'd19; 6'd33: return 6'd20; 6'd34: return 6'd22; 6'd35: return 6'd23;
+   6'd36: return 6'd24; 6'd37: return 6'd25; 6'd38: return 6'd27; 6'd39: return 6'd28;
+   6'd40: return 6'd29; 6'd41: return 6'd30; 6'd42: return 6'd32; 6'd43: return 6'd33;
+   6'd44: return 6'd35; 6'd45: return 6'd36; 6'd46: return 6'd37; 6'd47: return 6'd39;
+   6'd48: return 6'd40; 6'd49: return 6'd42; 6'd50: return 6'd43; 6'd51: return 6'd45;
+   6'd52: return 6'd46; 6'd53: return 6'd48; 6'd54: return 6'd49; 6'd55: return 6'd51;
+   6'd56: return 6'd52; 6'd57: return 6'd54; 6'd58: return 6'd55; 6'd59: return 6'd57;
+   6'd60: return 6'd59; 6'd61: return 6'd60; 6'd62: return 6'd62; default: return 6'd63;
   endcase
  endfunction
 
@@ -245,12 +301,15 @@ module pal_n2_comb_worker #(
  logic        hdr_have_chunk;
  logic [1:0]  hdr_which; // 0=cur, 1=prev, 2=next
 
- // Per-row metadata for the 2 active rows (fetch_row & emit_row = fetch_row - 1, indexed by row[0])
+ // Per-row metadata: cur uses 2 active rows (row[0]); prev/next use 3 rolling rows (row % 3)
+ // so Pass B has exact 3-line (top/mid/bot) donor validity & phase rotation for PAL temporal DOC!
  logic        rm_c_ok [0:1], rm_c_pgood [0:1], rm_c_vsw [0:1], rm_c_setup [0:1];
  logic signed [15:0] rm_c_phase [0:1];
  logic [63:0] rm_c_line [0:1];
- logic        rm_p_ok [0:1], rm_n_ok [0:1];
- logic signed [15:0] rm_tan_p [0:1], rm_tan_n [0:1];
+ logic        rm_p_ok [0:2], rm_n_ok [0:2];
+ logic signed [15:0] rm_tan_p [0:2], rm_tan_n [0:2];
+ logic signed [15:0] rm_sin_p [0:2], rm_sin_n [0:2];
+ logic [5:0]         rm_omc_p [0:2], rm_omc_n [0:2];
 
  // 8-row chunk header cache
  logic [7:0]         hc_c_ok, hc_c_pgood, hc_c_vsw, hc_c_setup;
@@ -268,38 +327,40 @@ module pal_n2_comb_worker #(
  logic        final_emit;
 
  // ---------------------------------------------------------------------------
- // 2. Rolling Pixel & Motion M20K Line Buffers (EXACTLY 11 M20Ks, ZERO RDW!)
+ // 2. Rolling Pixel & Motion M20K Line Buffers (13 M20Ks, ZERO RDW!)
  // ---------------------------------------------------------------------------
- //   cur2_b0..cur2_b3:   4 x 512 x 36b (2 px/word, {g, Q8_17}) -> 4 M20Ks
- //   prev2_b0..prev2_b1: 2 x 512 x 36b                         -> 2 M20Ks
- //   next2_b0..next2_b1: 2 x 512 x 36b                         -> 2 M20Ks
- //   mot_b0..mot_b2:     3 x 1024 x 10b ({mp5, mf5})           -> 3 M20Ks
+ //   cur2_b0..cur2_b3:   4 x 512 x 40b (2 px/word, {sh, rep, g, Q8_17}) -> 4 M20Ks (0 extra!)
+ //   prev2_b0..prev2_b2: 3 x 512 x 40b (3 rolling rows for 3L DOC!)     -> 3 M20Ks (+1 M20K)
+ //   next2_b0..next2_b2: 3 x 512 x 40b (3 rolling rows for 3L DOC!)     -> 3 M20Ks (+1 M20K)
+ //   mot_b0..mot_b2:     3 x 1024 x 15b ({mh5, mp5, mf5})               -> 3 M20Ks (0 extra!)
  // Strictly disjoint FSM phases: S_ROW_FETCH writes cur/prev/next -> S_ROW_MOTION writes mot -> S_ROW_EMIT reads all.
- (* ramstyle = "M20K, no_rw_check" *) logic [35:0] cur2_b0  [0:511];
- (* ramstyle = "M20K, no_rw_check" *) logic [35:0] cur2_b1  [0:511];
- (* ramstyle = "M20K, no_rw_check" *) logic [35:0] cur2_b2  [0:511];
- (* ramstyle = "M20K, no_rw_check" *) logic [35:0] cur2_b3  [0:511];
- (* ramstyle = "M20K, no_rw_check" *) logic [35:0] prev2_b0 [0:511];
- (* ramstyle = "M20K, no_rw_check" *) logic [35:0] prev2_b1 [0:511];
- (* ramstyle = "M20K, no_rw_check" *) logic [35:0] next2_b0 [0:511];
- (* ramstyle = "M20K, no_rw_check" *) logic [35:0] next2_b1 [0:511];
- (* ramstyle = "M20K, no_rw_check" *) logic [9:0]  mot_b0   [0:1023];
- (* ramstyle = "M20K, no_rw_check" *) logic [9:0]  mot_b1   [0:1023];
- (* ramstyle = "M20K, no_rw_check" *) logic [9:0]  mot_b2   [0:1023];
+ (* ramstyle = "M20K, no_rw_check" *) logic [39:0] cur2_b0  [0:511];
+ (* ramstyle = "M20K, no_rw_check" *) logic [39:0] cur2_b1  [0:511];
+ (* ramstyle = "M20K, no_rw_check" *) logic [39:0] cur2_b2  [0:511];
+ (* ramstyle = "M20K, no_rw_check" *) logic [39:0] cur2_b3  [0:511];
+ (* ramstyle = "M20K, no_rw_check" *) logic [39:0] prev2_b0 [0:511];
+ (* ramstyle = "M20K, no_rw_check" *) logic [39:0] prev2_b1 [0:511];
+ (* ramstyle = "M20K, no_rw_check" *) logic [39:0] prev2_b2 [0:511];
+ (* ramstyle = "M20K, no_rw_check" *) logic [39:0] next2_b0 [0:511];
+ (* ramstyle = "M20K, no_rw_check" *) logic [39:0] next2_b1 [0:511];
+ (* ramstyle = "M20K, no_rw_check" *) logic [39:0] next2_b2 [0:511];
+ (* ramstyle = "M20K, no_rw_check" *) logic [14:0] mot_b0   [0:1023];
+ (* ramstyle = "M20K, no_rw_check" *) logic [14:0] mot_b1   [0:1023];
+ (* ramstyle = "M20K, no_rw_check" *) logic [14:0] mot_b2   [0:1023];
 
- logic [35:0] q_c0, q_c1, q_c2, q_c3, q_p0, q_p1, q_n0, q_n1;
- logic [9:0]  q_m0, q_m1, q_m2;
+ logic [39:0] q_c0, q_c1, q_c2, q_c3, q_p0, q_p1, q_p2, q_n0, q_n1, q_n2;
+ logic [14:0] q_m0, q_m1, q_m2;
 
  logic        wr_pix_en;
  logic [1:0]  wr_pix_which; // 0=cur, 1=prev, 2=next
  logic [8:0]  wr_pix_addr;  // 0..511 (pair of pixels {2*addr+1, 2*addr})
- logic [35:0] wr_pix_data;
+ logic [39:0] wr_pix_data;
 
  logic [10:0] scan_x;       // 0..LAST_PX+4 (11-bit so 1019+4=1023 never wraps!)
  logic        mot_we;
  logic [1:0]  mot_wr_bank;  // fetch_row % 3
  logic [9:0]  mot_wr_addr;
- logic [9:0]  mot_wr_data;
+ logic [14:0] mot_wr_data;
 
  logic        bbc_em_wait;
  wire         eb_en       = (state == S_ROW_EMIT) && (!out_valid || out_ready) && (!HYBRID_BBC2D || !bbc_em_wait);
@@ -307,6 +368,7 @@ module pal_n2_comb_worker #(
  wire [8:0]   rd_pair_addr = scan_x_cl[9:1];
  wire         rd_mem_en   = (state == S_ROW_MOTION) || eb_en;
 
+ logic [1:0] mot_bank_cur; // fetch_row % 3
  always_ff @(posedge clk) begin
   if (wr_pix_en) begin
    if (wr_pix_which == 2'd0) begin
@@ -317,11 +379,17 @@ module pal_n2_comb_worker #(
      default: cur2_b3[wr_pix_addr] <= wr_pix_data;
     endcase
    end else if (wr_pix_which == 2'd1) begin
-    if (!fetch_row[0]) prev2_b0[wr_pix_addr] <= wr_pix_data;
-    else               prev2_b1[wr_pix_addr] <= wr_pix_data;
+    case (mot_bank_cur)
+     2'd0:    prev2_b0[wr_pix_addr] <= wr_pix_data;
+     2'd1:    prev2_b1[wr_pix_addr] <= wr_pix_data;
+     default: prev2_b2[wr_pix_addr] <= wr_pix_data;
+    endcase
    end else begin
-    if (!fetch_row[0]) next2_b0[wr_pix_addr] <= wr_pix_data;
-    else               next2_b1[wr_pix_addr] <= wr_pix_data;
+    case (mot_bank_cur)
+     2'd0:    next2_b0[wr_pix_addr] <= wr_pix_data;
+     2'd1:    next2_b1[wr_pix_addr] <= wr_pix_data;
+     default: next2_b2[wr_pix_addr] <= wr_pix_data;
+    endcase
    end
   end
   if (mot_we) begin
@@ -338,34 +406,39 @@ module pal_n2_comb_worker #(
    q_c3 <= cur2_b3[rd_pair_addr];
    q_p0 <= prev2_b0[rd_pair_addr];
    q_p1 <= prev2_b1[rd_pair_addr];
+   q_p2 <= prev2_b2[rd_pair_addr];
    q_n0 <= next2_b0[rd_pair_addr];
    q_n1 <= next2_b1[rd_pair_addr];
+   q_n2 <= next2_b2[rd_pair_addr];
    q_m0 <= mot_b0[scan_x_cl];
    q_m1 <= mot_b1[scan_x_cl];
    q_m2 <= mot_b2[scan_x_cl];
   end
  end
 
- function automatic logic [17:0] pick_px4(input logic [1:0] b, input logic odd_px,
-                                          input logic [35:0] w0, w1, w2, w3);
-  logic [35:0] w;
+ function automatic logic [19:0] pick_px4(input logic [1:0] b, input logic odd_px,
+                                          input logic [39:0] w0, w1, w2, w3);
+  logic [39:0] w;
   case (b)
    2'd0:    w = w0;
    2'd1:    w = w1;
    2'd2:    w = w2;
    default: w = w3;
   endcase
-  return odd_px ? w[35:18] : w[17:0];
+  return odd_px ? w[39:20] : w[19:0];
  endfunction
 
- function automatic logic [17:0] pick_px2(input logic b, input logic odd_px,
-                                          input logic [35:0] w0, w1);
-  logic [35:0] w;
-  w = b ? w1 : w0;
-  return odd_px ? w[35:18] : w[17:0];
+ function automatic logic [19:0] pick_px3(input logic [1:0] b, input logic odd_px,
+                                          input logic [39:0] w0, w1, w2);
+  logic [39:0] w;
+  case (b)
+   2'd0:    w = w0;
+   2'd1:    w = w1;
+   default: w = w2;
+  endcase
+  return odd_px ? w[39:20] : w[19:0];
  endfunction
 
- logic [1:0] mot_bank_cur; // fetch_row % 3
  function automatic logic [1:0] inc_mod3(input logic [1:0] v);
   return (v == 2'd2) ? 2'd0 : (v + 2'd1);
  endfunction
@@ -717,12 +790,13 @@ module pal_n2_comb_worker #(
                     (rdata[218]     == 1'b1) &&
                     (rdata[217]     == parity);
 
- // Unpack 2 pixels from beat into 36-bit {g1, q8_1, g0, q8_0}
- function automatic logic [35:0] unpack_pair(input logic [255:0] beat, input logic [1:0] sub);
+ // Unpack 2 pixels from beat into 40-bit {sh1, rep1, g1, q8_1, sh0, rep0, g0, q8_0}
+ function automatic logic [39:0] unpack_pair(input logic [255:0] beat, input logic [1:0] sub);
   logic [31:0] w0, w1;
   w0 = beat[64*sub +: 32];
   w1 = beat[64*sub + 32 +: 32];
-  return {w1[24], q12_to_q8($signed(w1[23:0]), w1[24]), w0[24], q12_to_q8($signed(w0[23:0]), w0[24])};
+  return {w1[26] && w1[24], w1[25] && w1[24], w1[24], q12_to_q8($signed(w1[23:0]), w1[24]),
+          w0[26] && w0[24], w0[25] && w0[24], w0[24], q12_to_q8($signed(w0[23:0]), w0[24])};
  endfunction
 
  // Unpack 8 pixels from rdata directly into 96-bit Q4c for HYBRID_BBC2D input buffer
@@ -750,18 +824,31 @@ module pal_n2_comb_worker #(
  logic [17:0]        ma_sr_in [0:3]; // 4-px shift reg for box4(|fn - fp|)
  logic signed [20:0] ma_sum_dp, ma_sum_df;
  logic [19:0]        ma_sum_in;
- logic [18:0]        ma2_plf, ma2_flf, ma2_inph, ma2_edge;
+ logic [18:0]        ma2_plf, ma2_flf, ma2_inph, ma2_inlf, ma2_edge;
+ logic [3:0]         ma_crep_sr; // 4-px shift reg aligning cur repaired flag with ma2_x = ma1_x - 4
+ logic               ma2_crep;
 
  // Pass B pipeline (S_ROW_EMIT)
  logic        eb1_v, eb2_v, eb3_v;
  logic [10:0] eb1_x;
  logic [9:0]  eb2_x, eb3_x;
- logic [4:0]  eb_mp_sr [0:4], eb_mf_sr [0:4];
+ logic [4:0]  eb_mp_sr [0:4], eb_mf_sr [0:4], eb_mh_sr [0:4];
  logic signed [16:0] eb_c0_sr [0:4], eb_cm_sr [0:4], eb_cp_sr [0:4];
  logic               eb_g_sr  [0:4];
  logic signed [17:0] eb_dp_sr [0:2], eb_dn_sr [0:2];
 
- // Registered Stage 2 -> Stage 3 signals (FF -> DSP -> FF, ONLY 2 DSPs for rot_pair!)
+ // PAL 3D Temporal DOC & Donor Quarantine shift registers + causal 1-sided EMA
+ logic signed [16:0] eb_sp_sr [0:3], eb_sn_sr [0:3];
+ logic signed [17:0] eb_cpinv_sr [0:3], eb_cninv_sr [0:3];
+ logic [2:0]         eb_prep_sr, eb_nrep_sr, eb_pg_sr, eb_ng_sr;
+ logic [3:0]         eb_p3ok_sr, eb_n3ok_sr;
+ logic [1:0]         eb_crep_sr, eb_cshal_sr;
+ logic [7:0]         pal_doc_ema_p, pal_doc_ema_n;
+ logic [3:0]         pal_doc_clean_cnt;
+ logic [2:0]         pal_doc_cooldown;
+ logic [3:0]         pal_doc_hist [0:7]; // 8-px delayed {p_ok, n_ok, p_only, n_only} outside box8+dilate lookahead!
+
+ // Registered Stage 2 -> Stage 3 signals (FF -> DSP -> FF, ONLY 2 DSPs shared w/ DOC!)
  (* multstyle = "dsp" *) logic signed [33:0] eb2_rp_s, eb2_rn_s;
  logic signed [17:0] eb2_c0p, eb2_c0n;
  logic signed [17:0] eb2_c3l, eb2_bbc;
@@ -769,12 +856,19 @@ module pal_n2_comb_worker #(
  logic               eb2_g;
  logic [4:0]         eb2_wp, eb2_wf, eb2_sm;
  logic [12:0]        eb2_rec;
+ logic               eb2_doc_rep, eb2_doc_shal;
+ logic [1:0]         eb2_doc_mode; // 0=none, 1=2-sided, 2=1-sided prev, 3=1-sided next
+ logic [4:0]         eb2_doc_w;
+ logic signed [17:0] eb2_y_p_don, eb2_y_n_don, eb2_cpinv_c, eb2_cninv_c, eb2_y_vmid;
 
  (* multstyle = "dsp" *) logic signed [35:0] eb3_ctemp_p;
  logic signed [17:0] eb3_c3l, eb3_bbc;
  logic signed [16:0] eb3_f0;
  logic               eb3_g;
  logic [4:0]         eb3_sm;
+ logic               eb3_doc_rep, eb3_doc_shal, eb3_cpn_ok;
+ logic [4:0]         eb3_doc_w;
+ logic signed [17:0] eb3_y_don, eb3_c_don, eb3_y_vmid;
 
  // Stage 4: 5-tap shift reg for 3-tap horizontal fsc bandpass (0.5*ct[x] - 0.25*(ct[x-2]+ct[x+2]))
  logic signed [17:0] eb4_ctl_sr [0:4];
@@ -783,27 +877,35 @@ module pal_n2_comb_worker #(
  logic               eb4_g_sr   [0:2];
  logic [9:0]         eb4_x_sr   [0:2];
  logic               eb4_v_sr   [0:2];
+ logic [4:0]         eb4_doc_w_sr [0:2];
+ logic signed [17:0] eb4_ydn_sr   [0:2];
 
  // Active emit row metadata shortcuts
  wire [8:0]         em_r       = emit_row;
  wire               em_b0      = em_r[0];
  wire               em_c_ok    = rm_c_ok[em_b0];
- wire               em_p_ok    = rm_p_ok[em_b0];
- wire               em_n_ok    = rm_n_ok[em_b0];
- wire signed [15:0] em_tan_p   = rm_tan_p[em_b0];
- wire signed [15:0] em_tan_n   = rm_tan_n[em_b0];
+ logic [1:0]        em_mot_b; // emit_row % 3
+ wire               em_is_last  = (em_r == ROW_LAST);
+ wire               em_is_first = (em_r == ROW_FIRST);
+ wire [1:0]         em_mot_top  = em_is_first ? em_mot_b : dec_mod3(em_mot_b);
+ wire [1:0]         em_mot_bot  = em_is_last  ? em_mot_b : inc_mod3(em_mot_b);
+ wire               em_p_ok     = rm_p_ok[em_mot_b];
+ wire               em_p_top_ok = !em_is_first && rm_p_ok[em_mot_top];
+ wire               em_p_bot_ok = !em_is_last  && rm_p_ok[em_mot_bot];
+ wire               em_n_ok     = rm_n_ok[em_mot_b];
+ wire               em_n_top_ok = !em_is_first && rm_n_ok[em_mot_top];
+ wire               em_n_bot_ok = !em_is_last  && rm_n_ok[em_mot_bot];
+ wire signed [15:0] em_tan_p    = rm_tan_p[em_mot_b];
+ wire signed [15:0] em_tan_n    = rm_tan_n[em_mot_b];
+ wire signed [15:0] em_sin_p    = rm_sin_p[em_mot_b];
+ wire signed [15:0] em_sin_n    = rm_sin_n[em_mot_b];
+ wire [5:0]         em_omc_p    = rm_omc_p[em_mot_b];
+ wire [5:0]         em_omc_n    = rm_omc_n[em_mot_b];
 
  // Bank selection for cur[em-1], cur[em], cur[em+1] (on ROW_FIRST mirror em+1; on ROW_LAST use em-2 for 2L comb!)
  wire [1:0] em_cur_b    = em_r[1:0];
  wire [1:0] em_top_b    = (em_r == ROW_FIRST) ? (em_r[1:0] + 2'd1) : (em_r[1:0] - 2'd1);
  wire [1:0] em_bot_b    = (em_r == ROW_LAST)  ? (em_r[1:0] - 2'd2) : (em_r[1:0] + 2'd1);
- wire       em_is_last  = (em_r == ROW_LAST);
- wire       em_is_first = (em_r == ROW_FIRST);
-
- // Motion bank selection for em-1, em, em+1
- logic [1:0] em_mot_b; // emit_row % 3
- wire [1:0]  em_mot_top = em_is_first ? em_mot_b : dec_mod3(em_mot_b);
- wire [1:0]  em_mot_bot = em_is_last  ? em_mot_b : inc_mod3(em_mot_b);
 
  // Pulse out_desc_valid at pixel 103 (after pixel 0 sets cap_active=1 in rgb_shared_line!)
  assign out_desc_valid = out_valid && out_ready && (out_pixel == 10'd103);
@@ -811,15 +913,18 @@ module pal_n2_comb_worker #(
  assign idle           = (state == S_IDLE) && (astate == A_IDLE) && !out_valid;
  assign status_observe = {fault, parity, HYBRID_BBC2D, state[3:0], (astate != A_IDLE)};
 
- // Compute exact N+-2 phase-jitter de-rotation tangent:
+ // Compute exact N+-2 phase-jitter de-rotation tangent (rot_pair) + sin/cos (PAL DOC donor rotation):
  // Carrier angle phi(x) = desc_phase + (pi/2)*x. For nominal pi-inverted neighbor:
  //   delta = (ph_n - ph_c) + 16'sh8000 = (phi_n - phi_c) - pi in [-180..+180 deg)
- //   c_rot(x) = c0(x) + q(x) * tan(delta/2), exact for |delta| < 90 deg (abs_d < 16384)!
+ //   rot_pair: c_rot(x) = c0(x) + q(x) * tan(delta/2), exact for |delta| < 90 deg (abs_d < 16384)!
+ //   DOC:      c_don(x) = c_inv(x)*(1 - omc6/64) + q_inv(x)*sin(delta)
  function automatic void calc_rot(
   input logic ok_c, ok_n, pg_c, pg_n, vsw_c, vsw_n,
   input logic signed [15:0] ph_c, ph_n,
   output logic pair_ok,
-  output logic signed [15:0] tan_h
+  output logic signed [15:0] tan_h,
+  output logic signed [15:0] sin_d,
+  output logic [5:0]         omc_d
  );
   logic signed [15:0] delta;
   logic [15:0]        abs_d;
@@ -830,9 +935,13 @@ module pal_n2_comb_worker #(
    pair_ok = 1'b1;
    idx     = abs_d[13:8];
    tan_h   = delta[15] ? -tan_q14(idx) : tan_q14(idx);
+   sin_d   = delta[15] ? -sin_q14(idx) : sin_q14(idx);
+   omc_d   = omc6_lut(idx);
   end else begin
    pair_ok = 1'b0;
    tan_h   = 16'sd0;
+   sin_d   = 16'sd0;
+   omc_d   = 6'd0;
   end
  endfunction
 
@@ -881,15 +990,26 @@ module pal_n2_comb_worker #(
    wr_pix_en        <= 1'b0;
    wr_pix_which     <= 2'd0;
    wr_pix_addr      <= 9'd0;
-   wr_pix_data      <= 36'd0;
+   wr_pix_data      <= 40'd0;
    mot_we           <= 1'b0;
    mot_wr_bank      <= 2'd0;
    mot_wr_addr      <= 10'd0;
-   mot_wr_data      <= 10'd0;
+   mot_wr_data      <= 15'd0;
    scan_x           <= 11'd0;
-   ma1_v            <= 1'b0; ma2_v <= 1'b0;
+   ma1_v            <= 1'b0; ma2_v <= 1'b0; ma_crep_sr <= 4'd0; ma2_crep <= 1'b0;
    eb1_v            <= 1'b0; eb2_v <= 1'b0; eb3_v <= 1'b0;
-   for (int k = 0; k < 3; k++) eb4_v_sr[k] <= 1'b0;
+   for (int k = 0; k < 3; k++) begin
+    eb4_v_sr[k] <= 1'b0; eb4_doc_w_sr[k] <= 5'd0; eb4_ydn_sr[k] <= 18'sd0;
+    rm_p_ok[k]  <= 1'b0; rm_n_ok[k]      <= 1'b0;
+    rm_tan_p[k] <= 16'sd0; rm_tan_n[k] <= 16'sd0;
+    rm_sin_p[k] <= 16'sd0; rm_sin_n[k] <= 16'sd0;
+    rm_omc_p[k] <= 6'd0;   rm_omc_n[k] <= 6'd0;
+   end
+   pal_doc_ema_p     <= 8'd255; pal_doc_ema_n <= 8'd255;
+   pal_doc_clean_cnt <= 4'd0;   pal_doc_cooldown <= 3'd0;
+   for (int k = 0; k < 8; k++) pal_doc_hist[k] <= 4'd0;
+   eb2_doc_rep <= 1'b0; eb2_doc_shal <= 1'b0; eb2_doc_mode <= 2'd0; eb2_doc_w <= 5'd0;
+   eb3_doc_rep <= 1'b0; eb3_doc_shal <= 1'b0; eb3_cpn_ok   <= 1'b0; eb3_doc_w <= 5'd0;
    out_valid        <= 1'b0;
    out_y            <= 26'sd0; out_c <= 25'sd0; out_good <= 1'b0;
    out_pixel        <= 10'd0; out_slot <= 9'd0; out_parity <= 1'b0; out_setup <= 1'b0;
@@ -1067,6 +1187,7 @@ module pal_n2_comb_worker #(
      final_emit       <= 1'b0;
      mot_bank_cur     <= 2'd0;
      em_mot_b         <= 2'd0;
+     for (int k = 0; k < 3; k++) begin rm_p_ok[k] <= 1'b0; rm_n_ok[k] <= 1'b0; end
      hdr_have_chunk   <= 1'b0;
      hdr_which        <= 2'd0;
      bbc_b_emit       <= 2'd0;
@@ -1236,7 +1357,8 @@ module pal_n2_comb_worker #(
      if (hdr_have_chunk && hdr_loaded_chunk == fetch_row[8:3]) begin
       logic [2:0] ri;
       logic pok, nok;
-      logic signed [15:0] tanp, tann;
+      logic signed [15:0] tanp, tann, sinp, sinn;
+      logic [5:0] omcp, omcn;
       ri = fetch_row[2:0];
       rm_c_ok[fetch_row[0]]    <= hc_c_ok[ri];
       rm_c_pgood[fetch_row[0]] <= hc_c_pgood[ri];
@@ -1245,11 +1367,13 @@ module pal_n2_comb_worker #(
       rm_c_phase[fetch_row[0]] <= hc_c_phase[ri];
       rm_c_line[fetch_row[0]]  <= hc_c_line[ri];
       calc_rot(hc_c_ok[ri], cur_val_p && hc_p_ok[ri], hc_c_pgood[ri], hc_p_pgood[ri],
-               hc_c_vsw[ri], hc_p_vsw[ri], hc_c_phase[ri], hc_p_phase[ri], pok, tanp);
+               hc_c_vsw[ri], hc_p_vsw[ri], hc_c_phase[ri], hc_p_phase[ri], pok, tanp, sinp, omcp);
       calc_rot(hc_c_ok[ri], cur_val_n && hc_n_ok[ri], hc_c_pgood[ri], hc_n_pgood[ri],
-               hc_c_vsw[ri], hc_n_vsw[ri], hc_c_phase[ri], hc_n_phase[ri], nok, tann);
-      rm_p_ok[fetch_row[0]]  <= pok; rm_tan_p[fetch_row[0]] <= tanp;
-      rm_n_ok[fetch_row[0]]  <= nok; rm_tan_n[fetch_row[0]] <= tann;
+               hc_c_vsw[ri], hc_n_vsw[ri], hc_c_phase[ri], hc_n_phase[ri], nok, tann, sinn, omcn);
+      rm_p_ok[mot_bank_cur]  <= pok; rm_tan_p[mot_bank_cur] <= tanp;
+      rm_sin_p[mot_bank_cur] <= sinp; rm_omc_p[mot_bank_cur] <= omcp;
+      rm_n_ok[mot_bank_cur]  <= nok; rm_tan_n[mot_bank_cur] <= tann;
+      rm_sin_n[mot_bank_cur] <= sinn; rm_omc_n[mot_bank_cur] <= omcn;
       fetch_which <= 2'd0;
       fetch_strip <= 4'd0;
       state       <= S_ROW_FETCH;
@@ -1293,11 +1417,11 @@ module pal_n2_comb_worker #(
      if (astate == A_IDLE) begin
       logic skip_this;
       skip_this = ((fetch_which == 2'd0) && !rm_c_ok[fetch_row[0]]) ||
-                  ((fetch_which == 2'd1) && !rm_p_ok[fetch_row[0]]) ||
-                  ((fetch_which == 2'd2) && !rm_n_ok[fetch_row[0]]);
+                  ((fetch_which == 2'd1) && !rm_p_ok[mot_bank_cur]) ||
+                  ((fetch_which == 2'd2) && !rm_n_ok[mot_bank_cur]);
       if (fetch_which == 2'd3) begin
        scan_x    <= 11'd0;
-       ma1_v     <= 1'b0; ma2_v <= 1'b0;
+       ma1_v     <= 1'b0; ma2_v <= 1'b0; ma_crep_sr <= 4'd0; ma2_crep <= 1'b0;
        ma_sum_dp <= 21'sd0; ma_sum_df <= 21'sd0; ma_sum_in <= 20'd0;
        ma_in_d0  <= 18'd0;  ma_in_d1  <= 18'd0;
        for (int k = 0; k < 7; k++) ma_sr_c[k]  <= 17'sd0;
@@ -1342,26 +1466,31 @@ module pal_n2_comb_worker #(
 
      ma2_v <= 1'b0;
      if (ma1_v) begin
-      logic [17:0] p_c, p_ct, p_p, p_n;
+      logic [19:0] p_c, p_ct, p_p, p_n;
       logic signed [16:0] s_c, s_ct, s_p, s_n;
       logic signed [17:0] dp_now, df_now, in_d;
       logic [17:0]        in_abs, in_del, eh_v, ev_now, ev_c, edge_v;
       logic signed [20:0] ns_dp, ns_df;
       logic [19:0]        ns_in;
       logic [9:0]         clx;
-      clx    = (ma1_x > {1'b0, LAST_PX}) ? LAST_PX : ma1_x[9:0];
-      p_c    = pick_px4(fetch_row[1:0], clx[0], q_c0, q_c1, q_c2, q_c3);
-      p_ct   = pick_px4(have_prev_row ? (fetch_row[1:0] - 2'd1) : fetch_row[1:0], clx[0], q_c0, q_c1, q_c2, q_c3);
-      p_p    = pick_px2(fetch_row[0], clx[0], q_p0, q_p1);
-      p_n    = pick_px2(fetch_row[0], clx[0], q_n0, q_n1);
-      s_c    = (rm_c_ok[fetch_row[0]] && p_c[17])  ? $signed(p_c[16:0])  : 17'sd0;
-      s_ct   = p_ct[17] ? $signed(p_ct[16:0]) : s_c;
-      s_p    = (rm_p_ok[fetch_row[0]] && p_p[17])  ? $signed(p_p[16:0])  : s_c;
-      s_n    = (rm_n_ok[fetch_row[0]] && p_n[17])  ? $signed(p_n[16:0])  : s_c;
+      logic               c_rep_m, p_rep_m, n_rep_m;
+      clx     = (ma1_x > {1'b0, LAST_PX}) ? LAST_PX : ma1_x[9:0];
+      p_c     = pick_px4(fetch_row[1:0], clx[0], q_c0, q_c1, q_c2, q_c3);
+      p_ct    = pick_px4(have_prev_row ? (fetch_row[1:0] - 2'd1) : fetch_row[1:0], clx[0], q_c0, q_c1, q_c2, q_c3);
+      p_p     = pick_px3(mot_bank_cur,   clx[0], q_p0, q_p1, q_p2);
+      p_n     = pick_px3(mot_bank_cur,   clx[0], q_n0, q_n1, q_n2);
+      s_c     = (rm_c_ok[fetch_row[0]] && p_c[17])  ? $signed(p_c[16:0])  : 17'sd0;
+      s_ct    = p_ct[17] ? $signed(p_ct[16:0]) : s_c;
+      s_p     = (rm_p_ok[mot_bank_cur] && p_p[17])  ? $signed(p_p[16:0])  : s_c;
+      s_n     = (rm_n_ok[mot_bank_cur] && p_n[17])  ? $signed(p_n[16:0])  : s_c;
+      c_rep_m = rm_c_ok[fetch_row[0]] && p_c[17] && p_c[18];
+      p_rep_m = rm_p_ok[mot_bank_cur] && p_p[17] && p_p[18];
+      n_rep_m = rm_n_ok[mot_bank_cur] && p_n[17] && p_n[18];
 
       dp_now = 18'(s_c) - 18'(s_p);
       df_now = 18'(s_n) - 18'(s_c);
-      in_d   = (rm_p_ok[fetch_row[0]] && rm_n_ok[fetch_row[0]] && p_p[17] && p_n[17]) ? (18'(s_n) - 18'(s_p)) : 18'sd0;
+      in_d   = (rm_p_ok[mot_bank_cur] && rm_n_ok[mot_bank_cur] && p_p[17] && p_n[17] && !p_rep_m && !n_rep_m)
+               ? (18'(s_n) - 18'(s_p)) : 18'sd0;
       in_abs = abs18(in_d);
       ev_now = abs18(18'(s_c) - 18'(s_ct));
 
@@ -1369,6 +1498,7 @@ module pal_n2_comb_worker #(
        for (int k = 0; k < 7; k++) ma_sr_c[k]  <= s_c;
        for (int k = 0; k < 4; k++) begin ma_sr_ev[k] <= ev_now; ma_sr_in[k] <= in_abs; end
        for (int k = 0; k < 8; k++) begin ma_sr_dp[k] <= dp_now; ma_sr_df[k] <= df_now; end
+       ma_crep_sr <= {4{c_rep_m}};
        ma_in_d0 <= in_abs;
        ma_in_d1 <= in_abs;
        ns_dp = 21'(dp_now) <<< 3;
@@ -1387,45 +1517,52 @@ module pal_n2_comb_worker #(
        ma_sr_in[0] <= in_del; ma_sr_ev[0] <= ev_now;
        for (int k = 6; k >= 1; k--) ma_sr_c[k] <= ma_sr_c[k-1];
        ma_sr_c[0] <= s_c;
+       ma_crep_sr <= {ma_crep_sr[2:0], c_rep_m};
       end
       ma_sum_dp <= ns_dp;
       ma_sum_df <= ns_df;
       ma_sum_in <= ns_in;
 
-      // Centered at x = ma1_x - 4: ma_sr_c[1] = x+2, ma_sr_c[5] = x-2; ma_sr_ev[3] = ev(x)
+      // Centered at x = ma1_x - 4: ma_sr_c[1] = x+2, ma_sr_c[5] = x-2; ma_sr_ev[3] = ev(x); ma_crep_sr[3] = c_rep(x)
       eh_v   = abs18(18'(ma_sr_c[1]) - 18'(ma_sr_c[5]));
       ev_c   = ma_sr_ev[3];
       edge_v = (eh_v > ev_c) ? eh_v : ev_c;
 
       if (ma1_x >= 11'd4) begin
        logic signed [20:0] avg_dp, avg_df;
+       logic signed [21:0] avg_inlf;
        avg_dp   = ns_dp >>> 3; // explicit signed arithmetic shift!
        avg_df   = ns_df >>> 3;
+       avg_inlf = (22'(ns_dp) + 22'(ns_df)) >>> 3; // exact box8(s_n - s_p): s_c & subcarrier cancel identically!
        ma2_v    <= 1'b1;
        ma2_x    <= 10'(ma1_x - 11'd4);
        ma2_plf  <= abs19(avg_dp[18:0]);
        ma2_flf  <= abs19(avg_df[18:0]);
        ma2_inph <= {1'b0, ns_in[19:2]};
+       ma2_inlf <= abs19(avg_inlf[18:0]);
        ma2_edge <= {1'b0, edge_v};
+       ma2_crep <= ma_crep_sr[3];
       end
      end
 
      if (ma2_v) begin
-      logic [18:0] nl, sl, nh, sh_t;
-      logic [4:0]  mlp, mlf, mh, mp_o, mf_o;
-      nl   = 19'd640  + (ma2_edge >> 4); // 2.5 IRE + 0.0625 * edge
-      sl   = 19'd2432 + (ma2_edge >> 2); // 9.5 IRE + 0.25   * edge
-      nh   = 19'd1536 + (ma2_edge >> 3); // 6.0 IRE + 0.125  * edge
-      sh_t = 19'd3584 + (ma2_edge >> 2); // 14.0 IRE + 0.25  * edge
-      mlp  = ramp16(ma2_plf, nl, sl);
-      mlf  = ramp16(ma2_flf, nl, sl);
-      mh   = ramp16(ma2_inph, nh, sh_t);
-      mp_o = (ma2_flf > ((ma2_plf << 1) + 19'd1536)) ? mlp : ((mlp > mh) ? mlp : mh);
-      mf_o = (ma2_plf > ((ma2_flf << 1) + 19'd1536)) ? mlf : ((mlf > mh) ? mlf : mh);
+      logic [18:0] nl, sl, nh, sh_t, edge_h;
+      logic [4:0]  mlp, mlf, mh, mh_doc, mp_o, mf_o;
+      edge_h = ma2_crep ? 19'd0 : ma2_edge; // prevent dropout spikes from loosening in-phase DOC threshold!
+      nl     = 19'd640  + (ma2_edge >> 4); // 2.5 IRE + 0.0625 * edge
+      sl     = 19'd2432 + (ma2_edge >> 2); // 9.5 IRE + 0.25   * edge
+      nh     = 19'd1536 + (edge_h   >> 3); // 6.0 IRE + 0.125  * edge
+      sh_t   = 19'd3584 + (edge_h   >> 2); // 14.0 IRE + 0.25  * edge
+      mlp    = ramp16(ma2_plf, nl, sl);
+      mlf    = ramp16(ma2_flf, nl, sl);
+      mh     = ramp16(ma2_inph, nh, sh_t);
+      mh_doc = ramp16(ma2_inlf, 19'd768, 19'd2304); // 3.0..12.0 IRE chroma-free & phase-jitter-immune DOC gate!
+      mp_o   = (ma2_flf > ((ma2_plf << 1) + 19'd1536)) ? mlp : ((mlp > mh) ? mlp : mh);
+      mf_o   = (ma2_plf > ((ma2_flf << 1) + 19'd1536)) ? mlf : ((mlf > mh) ? mlf : mh);
       mot_we      <= 1'b1;
       mot_wr_bank <= mot_bank_cur;
       mot_wr_addr <= ma2_x;
-      mot_wr_data <= {mp_o, mf_o};
+      mot_wr_data <= {mh_doc, mp_o, mf_o};
      end
 
      if (!ma1_v && !ma2_v && scan_x > {1'b0, LAST_PX} + 11'd4) begin
@@ -1441,7 +1578,10 @@ module pal_n2_comb_worker #(
        em_mot_b  <= dec_mod3(mot_bank_cur);
        scan_x    <= 11'd0;
        eb1_v <= 1'b0; eb2_v <= 1'b0; eb3_v <= 1'b0;
-       for (int k = 0; k < 3; k++) eb4_v_sr[k] <= 1'b0;
+       for (int k = 0; k < 3; k++) begin eb4_v_sr[k] <= 1'b0; eb4_doc_w_sr[k] <= 5'd0; end
+       pal_doc_ema_p <= 8'd255; pal_doc_ema_n <= 8'd255;
+       pal_doc_clean_cnt <= 4'd0; pal_doc_cooldown <= 3'd0;
+       for (int k = 0; k < 8; k++) pal_doc_hist[k] <= 4'd0;
        if (HYBRID_BBC2D && (!bbc_have_ready || next_em[8:3] != bbc_ready_chunk)) begin
         // Advance BBC 2D chunk (wait for background band -> rotate -> launch next -> enter S_ROW_EMIT!)
         bbc_step <= 3'd0;
@@ -1470,40 +1610,66 @@ module pal_n2_comb_worker #(
        eb1_v <= 1'b0;
       end
 
-      // Stage 1 -> 2: unpack, shift 3x5 motion dilation & 3-tap rot_pair window
+      // Stage 1 -> 2: unpack, shift 3x5 motion dilation, rot_pair window & PAL 3D Temporal DOC
       eb2_v <= 1'b0;
       if (eb1_v) begin
        logic [9:0] clx;
-       logic [17:0] p_cur, p_top, p_bot, p_prv, p_nxt;
-       logic signed [16:0] s_cur, s_top, s_bot, s_prv, s_nxt;
-       logic signed [17:0] d_p, d_n, c0_p, c0_n;
-       logic [9:0] mt_w, mm_w, mb_w;
-       logic [4:0] mp_col, mf_col, mp_max, mf_max;
+       logic [19:0] p_cur, p_top, p_bot, p_prv, p_ptop, p_pbot, p_nxt, p_ntop, p_nbot;
+       logic signed [16:0] s_cur, s_top, s_bot, s_prv, s_ptop, s_pbot, s_nxt, s_ntop, s_nbot;
+       logic signed [17:0] d_p, d_n, c0_p, c0_n, c_pinv_now, c_ninv_now;
+       logic               c_rep_now, c_sh_now, p_g_now, p_rep_now, p_3ok_now, n_g_now, n_rep_now, n_3ok_now;
+       logic [14:0] mt_w, mm_w, mb_w;
+       logic [4:0] mp_col, mf_col, mh_col, mp_max, mf_max, mh_max;
        logic signed [17:0] c0p_c, cmp_c, cpp_c, c0n_c, cmn_c, cpn_c;
        logic signed [17:0] qp_d, qn_d, qp_c, qn_c;
        logic signed [17:0] c3l_sum, c3l_v;
        logic [4:0] wp_v, wf_v, sm_v;
 
-       clx   = (eb1_x > {1'b0, LAST_PX}) ? LAST_PX : eb1_x[9:0];
-       p_cur = pick_px4(em_cur_b, clx[0], q_c0, q_c1, q_c2, q_c3);
-       p_top = pick_px4(em_top_b, clx[0], q_c0, q_c1, q_c2, q_c3);
-       p_bot = pick_px4(em_bot_b, clx[0], q_c0, q_c1, q_c2, q_c3);
-       p_prv = pick_px2(em_b0,    clx[0], q_p0, q_p1);
-       p_nxt = pick_px2(em_b0,    clx[0], q_n0, q_n1);
+       clx    = (eb1_x > {1'b0, LAST_PX}) ? LAST_PX : eb1_x[9:0];
+       p_cur  = pick_px4(em_cur_b,   clx[0], q_c0, q_c1, q_c2, q_c3);
+       p_top  = pick_px4(em_top_b,   clx[0], q_c0, q_c1, q_c2, q_c3);
+       p_bot  = pick_px4(em_bot_b,   clx[0], q_c0, q_c1, q_c2, q_c3);
+       p_prv  = pick_px3(em_mot_b,   clx[0], q_p0, q_p1, q_p2);
+       p_ptop = pick_px3(em_mot_top, clx[0], q_p0, q_p1, q_p2);
+       p_pbot = pick_px3(em_mot_bot, clx[0], q_p0, q_p1, q_p2);
+       p_nxt  = pick_px3(em_mot_b,   clx[0], q_n0, q_n1, q_n2);
+       p_ntop = pick_px3(em_mot_top, clx[0], q_n0, q_n1, q_n2);
+       p_nbot = pick_px3(em_mot_bot, clx[0], q_n0, q_n1, q_n2);
 
-       s_cur = (em_c_ok && p_cur[17]) ? $signed(p_cur[16:0]) : 17'sd0;
-       s_top = p_top[17] ? $signed(p_top[16:0]) : s_cur;
-       s_bot = p_bot[17] ? $signed(p_bot[16:0]) : s_cur;
-       s_prv = (em_p_ok && p_prv[17]) ? $signed(p_prv[16:0]) : s_cur;
-       s_nxt = (em_n_ok && p_nxt[17]) ? $signed(p_nxt[16:0]) : s_cur;
+       s_cur  = (em_c_ok && p_cur[17]) ? $signed(p_cur[16:0]) : 17'sd0;
+       s_top  = p_top[17] ? $signed(p_top[16:0]) : s_cur;
+       s_bot  = p_bot[17] ? $signed(p_bot[16:0]) : s_cur;
+       s_prv  = (em_p_ok && p_prv[17]) ? $signed(p_prv[16:0]) : s_cur;
+       s_nxt  = (em_n_ok && p_nxt[17]) ? $signed(p_nxt[16:0]) : s_cur;
+       s_ptop = (em_p_top_ok && p_ptop[17]) ? $signed(p_ptop[16:0]) : s_prv;
+       s_pbot = (em_p_bot_ok && p_pbot[17]) ? $signed(p_pbot[16:0]) : s_prv;
+       s_ntop = (em_n_top_ok && p_ntop[17]) ? $signed(p_ntop[16:0]) : s_nxt;
+       s_nbot = (em_n_bot_ok && p_nbot[17]) ? $signed(p_nbot[16:0]) : s_nxt;
+
+       c_rep_now = em_c_ok && p_cur[17] && p_cur[18];
+       c_sh_now  = em_c_ok && p_cur[17] && p_cur[19];
+       p_g_now   = em_p_ok && p_prv[17];
+       p_rep_now = p_g_now && p_prv[18];
+       p_3ok_now = p_g_now && !p_rep_now && em_p_top_ok && em_p_bot_ok &&
+                   p_ptop[17] && !p_ptop[18] && p_pbot[17] && !p_pbot[18];
+       n_g_now   = em_n_ok && p_nxt[17];
+       n_rep_now = n_g_now && p_nxt[18];
+       n_3ok_now = n_g_now && !n_rep_now && em_n_top_ok && em_n_bot_ok &&
+                   p_ntop[17] && !p_ntop[18] && p_nbot[17] && !p_nbot[18];
+
+       // Exact PAL 3-line donor chroma inverted to cur sign: c_inv = (D[r-1]+D[r+1])/2 - D[r] = +C_don
+       c_pinv_now = ((18'(s_ptop) + 18'(s_pbot)) >>> 1) - 18'(s_prv);
+       c_ninv_now = ((18'(s_ntop) + 18'(s_nbot)) >>> 1) - 18'(s_nxt);
 
        mt_w = (em_mot_top == 2'd0) ? q_m0 : ((em_mot_top == 2'd1) ? q_m1 : q_m2);
        mm_w = (em_mot_b   == 2'd0) ? q_m0 : ((em_mot_b   == 2'd1) ? q_m1 : q_m2);
        mb_w = (em_mot_bot == 2'd0) ? q_m0 : ((em_mot_bot == 2'd1) ? q_m1 : q_m2);
-       mp_col = (mt_w[9:5] > mm_w[9:5]) ? ((mt_w[9:5] > mb_w[9:5]) ? mt_w[9:5] : mb_w[9:5])
-                                        : ((mm_w[9:5] > mb_w[9:5]) ? mm_w[9:5] : mb_w[9:5]);
-       mf_col = (mt_w[4:0] > mm_w[4:0]) ? ((mt_w[4:0] > mb_w[4:0]) ? mt_w[4:0] : mb_w[4:0])
-                                        : ((mm_w[4:0] > mb_w[4:0]) ? mm_w[4:0] : mb_w[4:0]);
+       mh_col = (mt_w[14:10] > mm_w[14:10]) ? ((mt_w[14:10] > mb_w[14:10]) ? mt_w[14:10] : mb_w[14:10])
+                                            : ((mm_w[14:10] > mb_w[14:10]) ? mm_w[14:10] : mb_w[14:10]);
+       mp_col = (mt_w[9:5]   > mm_w[9:5])   ? ((mt_w[9:5]   > mb_w[9:5])   ? mt_w[9:5]   : mb_w[9:5])
+                                            : ((mm_w[9:5]   > mb_w[9:5])   ? mm_w[9:5]   : mb_w[9:5]);
+       mf_col = (mt_w[4:0]   > mm_w[4:0])   ? ((mt_w[4:0]   > mb_w[4:0])   ? mt_w[4:0]   : mb_w[4:0])
+                                            : ((mm_w[4:0]   > mb_w[4:0])   ? mm_w[4:0]   : mb_w[4:0]);
 
        d_p  = 18'(s_cur) - 18'(s_prv);
        d_n  = 18'(s_cur) - 18'(s_nxt);
@@ -1512,36 +1678,75 @@ module pal_n2_comb_worker #(
 
        if (eb1_x == 11'd0) begin
         for (int k = 0; k < 5; k++) begin
-         eb_mp_sr[k] <= mp_col; eb_mf_sr[k] <= mf_col;
+         eb_mp_sr[k] <= mp_col; eb_mf_sr[k] <= mf_col; eb_mh_sr[k] <= mh_col;
          eb_c0_sr[k] <= s_cur; eb_cm_sr[k] <= s_top; eb_cp_sr[k] <= s_bot;
          eb_g_sr[k]  <= em_c_ok && p_cur[17];
         end
         for (int k = 0; k < 3; k++) begin eb_dp_sr[k] <= c0_p; eb_dn_sr[k] <= c0_n; end
+        for (int k = 0; k < 4; k++) begin
+         eb_sp_sr[k] <= s_prv; eb_sn_sr[k] <= s_nxt;
+         eb_cpinv_sr[k] <= c_pinv_now; eb_cninv_sr[k] <= c_ninv_now;
+        end
+        eb_prep_sr  <= {3{p_rep_now}}; eb_nrep_sr  <= {3{n_rep_now}};
+        eb_pg_sr    <= {3{p_g_now}};   eb_ng_sr    <= {3{n_g_now}};
+        eb_p3ok_sr  <= {4{p_3ok_now}}; eb_n3ok_sr  <= {4{n_3ok_now}};
+        eb_crep_sr  <= {2{c_rep_now}}; eb_cshal_sr <= {2{c_sh_now}};
        end else begin
         for (int k = 4; k >= 1; k--) begin
-         eb_mp_sr[k] <= eb_mp_sr[k-1]; eb_mf_sr[k] <= eb_mf_sr[k-1];
+         eb_mp_sr[k] <= eb_mp_sr[k-1]; eb_mf_sr[k] <= eb_mf_sr[k-1]; eb_mh_sr[k] <= eb_mh_sr[k-1];
          eb_c0_sr[k] <= eb_c0_sr[k-1]; eb_cm_sr[k] <= eb_cm_sr[k-1]; eb_cp_sr[k] <= eb_cp_sr[k-1];
          eb_g_sr[k]  <= eb_g_sr[k-1];
         end
-        eb_mp_sr[0] <= mp_col; eb_mf_sr[0] <= mf_col;
+        eb_mp_sr[0] <= mp_col; eb_mf_sr[0] <= mf_col; eb_mh_sr[0] <= mh_col;
         eb_c0_sr[0] <= s_cur; eb_cm_sr[0] <= s_top; eb_cp_sr[0] <= s_bot;
         eb_g_sr[0]  <= em_c_ok && p_cur[17];
         for (int k = 2; k >= 1; k--) begin eb_dp_sr[k] <= eb_dp_sr[k-1]; eb_dn_sr[k] <= eb_dn_sr[k-1]; end
         eb_dp_sr[0] <= c0_p; eb_dn_sr[0] <= c0_n;
+        for (int k = 3; k >= 1; k--) begin
+         eb_sp_sr[k] <= eb_sp_sr[k-1]; eb_sn_sr[k] <= eb_sn_sr[k-1];
+         eb_cpinv_sr[k] <= eb_cpinv_sr[k-1]; eb_cninv_sr[k] <= eb_cninv_sr[k-1];
+        end
+        eb_sp_sr[0] <= s_prv; eb_sn_sr[0] <= s_nxt;
+        eb_cpinv_sr[0] <= c_pinv_now; eb_cninv_sr[0] <= c_ninv_now;
+        eb_prep_sr  <= {eb_prep_sr[1:0],  p_rep_now};
+        eb_nrep_sr  <= {eb_nrep_sr[1:0],  n_rep_now};
+        eb_pg_sr    <= {eb_pg_sr[1:0],    p_g_now};
+        eb_ng_sr    <= {eb_ng_sr[1:0],    n_g_now};
+        eb_p3ok_sr  <= {eb_p3ok_sr[2:0],  p_3ok_now};
+        eb_n3ok_sr  <= {eb_n3ok_sr[2:0],  n_3ok_now};
+        eb_crep_sr  <= {eb_crep_sr[0],    c_rep_now};
+        eb_cshal_sr <= {eb_cshal_sr[0],   c_sh_now};
        end
 
        if (eb1_x >= 11'd2 && eb1_x <= {1'b0, LAST_PX} + 11'd2) begin
         logic [9:0] cur_x;
         logic signed [14:0] bbc_px15;
+        logic p_rep_3, n_rep_3, p_doc_ok, n_doc_ok, in_pal_ap, c_rep_c, c_sh_c;
+        logic [4:0] w2_doc, doc_w_sel;
+        logic [1:0] doc_mode_sel;
+        logic       doc_rep_sel, doc_shal_sel;
+        logic signed [19:0] cp_bpf, cn_bpf, cp_1d, cn_1d;
+        logic signed [17:0] cpinv_use, cninv_use, q_pinv, q_ninv, y_p_don_v, y_n_don_v;
+        logic               h_p_ok, h_n_ok, h_p_only, h_n_only;
+
         cur_x  = 10'(eb1_x - 11'd2);
         mp_max = mp_col;
         mf_max = mf_col;
+        mh_max = mh_col;
         for (int k = 0; k < 4; k++) begin
          if (eb_mp_sr[k] > mp_max) mp_max = eb_mp_sr[k];
          if (eb_mf_sr[k] > mf_max) mf_max = eb_mf_sr[k];
+         if (eb_mh_sr[k] > mh_max) mh_max = eb_mh_sr[k];
         end
-        wp_v = em_p_ok ? (5'd16 - mp_max) : 5'd0;
-        wf_v = em_n_ok ? (5'd16 - mf_max) : 5'd0;
+
+        // Donor quarantine across 3-px rot_pair window [cur_x-1 .. cur_x+1]
+        p_rep_3  = |eb_prep_sr;
+        n_rep_3  = |eb_nrep_sr;
+        p_doc_ok = em_p_ok && (&eb_pg_sr) && !p_rep_3;
+        n_doc_ok = em_n_ok && (&eb_ng_sr) && !n_rep_3;
+
+        wp_v = (em_p_ok && !p_rep_3) ? (5'd16 - mp_max) : 5'd0;
+        wf_v = (em_n_ok && !n_rep_3) ? (5'd16 - mf_max) : 5'd0;
         sm_v = (wp_v >= wf_v) ? wp_v : wf_v;
 
         c0p_c = eb_dp_sr[1]; cmp_c = eb_dp_sr[2]; cpp_c = eb_dp_sr[0];
@@ -1559,6 +1764,92 @@ module pal_n2_comb_worker #(
          c3l_v   = 18'(eb_c0_sr[1]) - (c3l_sum >>> 1);
         end
 
+        // PAL DOC donor luma & chroma extraction (3-line exact when donor top/bot clean, else 1D 4*fsc notch)
+        cp_bpf = (20'(eb_cpinv_sr[1]) >>> 1) - ((20'(eb_cpinv_sr[3]) + 20'(c_pinv_now)) >>> 2);
+        cn_bpf = (20'(eb_cninv_sr[1]) >>> 1) - ((20'(eb_cninv_sr[3]) + 20'(c_ninv_now)) >>> 2);
+        cp_1d  = ((20'(eb_sp_sr[3]) + 20'(s_prv)) >>> 2) - (20'(eb_sp_sr[1]) >>> 1);
+        cn_1d  = ((20'(eb_sn_sr[3]) + 20'(s_nxt)) >>> 2) - (20'(eb_sn_sr[1]) >>> 1);
+        if (p_3ok_now && (&eb_p3ok_sr)) begin
+         cpinv_use = eb_cpinv_sr[1];
+         q_pinv    = (eb_cpinv_sr[2] - eb_cpinv_sr[0]) >>> 1;
+         y_p_don_v = 18'(eb_sp_sr[1]) + cp_bpf[17:0];
+        end else begin
+         cpinv_use = cp_1d[17:0];
+         q_pinv    = (18'(eb_sp_sr[0]) - 18'(eb_sp_sr[2])) >>> 1;
+         y_p_don_v = 18'(eb_sp_sr[1]) + cp_1d[17:0];
+        end
+        if (n_3ok_now && (&eb_n3ok_sr)) begin
+         cninv_use = eb_cninv_sr[1];
+         q_ninv    = (eb_cninv_sr[2] - eb_cninv_sr[0]) >>> 1;
+         y_n_don_v = 18'(eb_sn_sr[1]) + cn_bpf[17:0];
+        end else begin
+         cninv_use = cn_1d[17:0];
+         q_ninv    = (18'(eb_sn_sr[0]) - 18'(eb_sn_sr[2])) >>> 1;
+         y_n_don_v = 18'(eb_sn_sr[1]) + cn_1d[17:0];
+        end
+
+        // PAL 3-tier DOC decision (active PAL picture rows >= 22, x in [60..1011])
+        in_pal_ap = (em_r >= PAL_ACTIVE_FIRST) && (cur_x >= 10'd60) && (cur_x < 10'd1012) && eb_g_sr[1];
+        c_rep_c   = eb_crep_sr[1];
+        c_sh_c    = eb_cshal_sr[1];
+        w2_doc    = (p_doc_ok && n_doc_ok) ? (5'd16 - mh_max) : 5'd0;
+        h_p_ok    = pal_doc_hist[7][3];
+        h_n_ok    = pal_doc_hist[7][2];
+        h_p_only  = pal_doc_hist[7][1];
+        h_n_only  = pal_doc_hist[7][0];
+
+        doc_mode_sel = 2'd0;
+        doc_w_sel    = 5'd0;
+        doc_rep_sel  = 1'b0;
+        doc_shal_sel = 1'b0;
+        if (in_pal_ap && c_rep_c) begin
+         if (w2_doc >= 5'd8) begin
+          doc_mode_sel = 2'd1; doc_w_sel = w2_doc; doc_rep_sel = 1'b1;
+         end else if (p_doc_ok && !n_doc_ok && h_p_ok) begin
+          doc_mode_sel = 2'd2; doc_w_sel = 5'd16; doc_rep_sel = 1'b1;
+         end else if (n_doc_ok && !p_doc_ok && h_n_ok) begin
+          doc_mode_sel = 2'd3; doc_w_sel = 5'd16; doc_rep_sel = 1'b1;
+         end else if (h_p_only && p_doc_ok) begin
+          doc_mode_sel = 2'd2; doc_w_sel = 5'd16; doc_rep_sel = 1'b1;
+         end else if (h_n_only && n_doc_ok) begin
+          doc_mode_sel = 2'd3; doc_w_sel = 5'd16; doc_rep_sel = 1'b1;
+         end else if (w2_doc != 5'd0) begin
+          doc_mode_sel = 2'd1; doc_w_sel = w2_doc; doc_rep_sel = 1'b1;
+         end
+        end else if (in_pal_ap && c_sh_c && (w2_doc >= 5'd12)) begin
+         doc_mode_sel = 2'd1; doc_w_sel = w2_doc; doc_shal_sel = 1'b1;
+        end
+
+        // Update causal clean-neighbor 1-sided EMA (8-px delayed history keeps box8+dilate pre-edge out!)
+        if (in_pal_ap) begin
+         if (c_rep_c || c_sh_c) begin
+          pal_doc_cooldown <= 3'd4;
+         end else if (pal_doc_cooldown != 3'd0) begin
+          pal_doc_cooldown <= pal_doc_cooldown - 3'd1;
+         end else if (p_doc_ok || n_doc_ok) begin
+          logic [7:0] mp8, mf8, next_ep, next_en;
+          logic       s_pok, s_nok, s_ponly, s_nonly;
+          mp8 = (mp_max == 5'd16) ? 8'd255 : {mp_max[3:0], 4'd0};
+          mf8 = (mf_max == 5'd16) ? 8'd255 : {mf_max[3:0], 4'd0};
+          s_pok   = (pal_doc_clean_cnt >= 4'd8) && (pal_doc_ema_p <= 8'd48);
+          s_nok   = (pal_doc_clean_cnt >= 4'd8) && (pal_doc_ema_n <= 8'd48);
+          s_ponly = s_pok && (pal_doc_ema_n >= 8'd128);
+          s_nonly = s_nok && (pal_doc_ema_p >= 8'd128);
+          for (int k = 7; k >= 1; k--) pal_doc_hist[k] <= pal_doc_hist[k-1];
+          pal_doc_hist[0] <= {s_pok, s_nok, s_ponly, s_nonly};
+          if (pal_doc_clean_cnt == 4'd0) begin
+           next_ep = p_doc_ok ? mp8 : 8'd255;
+           next_en = n_doc_ok ? mf8 : 8'd255;
+          end else begin
+           next_ep = p_doc_ok ? 8'($signed({2'b00, pal_doc_ema_p}) + (($signed({2'b00, mp8}) - $signed({2'b00, pal_doc_ema_p})) >>> 4)) : pal_doc_ema_p;
+           next_en = n_doc_ok ? 8'($signed({2'b00, pal_doc_ema_n}) + (($signed({2'b00, mf8}) - $signed({2'b00, pal_doc_ema_n})) >>> 4)) : pal_doc_ema_n;
+          end
+          pal_doc_ema_p <= next_ep;
+          pal_doc_ema_n <= next_en;
+          if (pal_doc_clean_cnt < 4'd8) pal_doc_clean_cnt <= pal_doc_clean_cnt + 4'd1;
+         end
+        end
+
         bbc_px15 = $signed(bbc_ola_word_r[15*cur_x[2:0] +: 15]);
         if (HYBRID_BBC2D && (em_r >= PAL_ACTIVE_FIRST) && (cur_x >= 10'd72) && (cur_x <= 10'd1015))
          eb2_bbc <= 18'(bbc_px15) <<< 4; // Q4 -> Q8!
@@ -1573,50 +1864,88 @@ module pal_n2_comb_worker #(
          bbc_em_wait        <= 1'b1;
         end
 
-        eb2_v    <= 1'b1;
-        eb2_x    <= cur_x;
-        eb2_f0   <= eb_c0_sr[1];
-        eb2_g    <= eb_g_sr[1];
-        eb2_c3l  <= c3l_v;
-        eb2_c0p  <= c0p_c;
-        eb2_c0n  <= c0n_c;
-        eb2_wp   <= wp_v;
-        eb2_wf   <= wf_v;
-        eb2_sm   <= sm_v;
-        eb2_rec  <= recip32_q12({1'b0, wp_v} + {1'b0, wf_v});
-        eb2_rp_s <= qp_c * em_tan_p;
-        eb2_rn_s <= qn_c * em_tan_n;
+        eb2_v        <= 1'b1;
+        eb2_x        <= cur_x;
+        eb2_f0       <= eb_c0_sr[1];
+        eb2_g        <= eb_g_sr[1];
+        eb2_c3l      <= c3l_v;
+        eb2_c0p      <= c0p_c;
+        eb2_c0n      <= c0n_c;
+        eb2_wp       <= wp_v;
+        eb2_wf       <= wf_v;
+        eb2_sm       <= sm_v;
+        eb2_rec      <= recip32_q12({1'b0, wp_v} + {1'b0, wf_v});
+        eb2_doc_rep  <= doc_rep_sel;
+        eb2_doc_shal <= doc_shal_sel;
+        eb2_doc_mode <= doc_mode_sel;
+        eb2_doc_w    <= doc_w_sel;
+        eb2_y_p_don  <= y_p_don_v;
+        eb2_y_n_don  <= y_n_don_v;
+        eb2_cpinv_c  <= cpinv_use;
+        eb2_cninv_c  <= cninv_use;
+        eb2_y_vmid   <= (18'(eb_cm_sr[1]) + 18'(eb_cp_sr[1])) >>> 1;
+        // Share the 2 existing rot_pair DSPs cleanly: normal rot_pair on clean/shallow, sin(delta) on deep DOC!
+        eb2_rp_s     <= doc_rep_sel ? (q_pinv * em_sin_p) : (qp_c * em_tan_p);
+        eb2_rn_s     <= doc_rep_sel ? (q_ninv * em_sin_n) : (qn_c * em_tan_n);
        end
       end
 
-      // Stage 2 -> 3: finish rot_pair (c0 + q*tan(delta/2)) -> weighted temporal average (1 DSP)
+      // Stage 2 -> 3: finish rot_pair (c0 + q*tan(delta/2)) OR PAL DOC donor de-rotation -> weighted temporal avg (1 DSP)
       eb3_v <= eb2_v;
       if (eb2_v) begin
        logic signed [33:0] rp_sh, rn_sh;
-       logic signed [17:0] rp_v, rn_v;
+       logic signed [17:0] rp_v, rn_v, cp_rot, cn_rot, y_dn_v, c_dn_v;
        logic signed [23:0] w_num;
-       rp_sh = (eb2_rp_s + 34'sd8192) >>> 14;
-       rn_sh = (eb2_rn_s + 34'sd8192) >>> 14;
-       rp_v  = eb2_c0p + rp_sh[17:0];
-       rn_v  = eb2_c0n + rn_sh[17:0];
-       w_num = mul5s(eb2_wp, 19'(rp_v)) + mul5s(eb2_wf, 19'(rn_v));
-       eb3_x       <= eb2_x;
-       eb3_f0      <= eb2_f0;
-       eb3_g       <= eb2_g;
-       eb3_c3l     <= eb2_c3l;
-       eb3_bbc     <= eb2_bbc;
-       eb3_sm      <= eb2_sm;
-       eb3_ctemp_p <= 36'(w_num) * 36'($signed({1'b0, eb2_rec}));
+       logic signed [24:0] omc_p_p, omc_n_p;
+       rp_sh   = (eb2_rp_s + 34'sd8192) >>> 14;
+       rn_sh   = (eb2_rn_s + 34'sd8192) >>> 14;
+       rp_v    = eb2_c0p + rp_sh[17:0];
+       rn_v    = eb2_c0n + rn_sh[17:0];
+       w_num   = mul5s(eb2_wp, 19'(rp_v)) + mul5s(eb2_wf, 19'(rn_v));
+       omc_p_p = (mul6s(em_omc_p, 19'(eb2_cpinv_c)) + 25'sd32) >>> 6;
+       omc_n_p = (mul6s(em_omc_n, 19'(eb2_cninv_c)) + 25'sd32) >>> 6;
+       cp_rot  = eb2_cpinv_c - omc_p_p[17:0] + rp_sh[17:0];
+       cn_rot  = eb2_cninv_c - omc_n_p[17:0] + rn_sh[17:0];
+       if (eb2_doc_rep) begin
+        case (eb2_doc_mode)
+         2'd2: begin y_dn_v = eb2_y_p_don; c_dn_v = cp_rot; end
+         2'd3: begin y_dn_v = eb2_y_n_don; c_dn_v = cn_rot; end
+         default: begin
+          y_dn_v = (eb2_y_p_don + eb2_y_n_don) >>> 1;
+          c_dn_v = (cp_rot + cn_rot) >>> 1;
+         end
+        endcase
+       end else begin
+        y_dn_v = (eb2_y_p_don + eb2_y_n_don) >>> 1;
+        c_dn_v = (eb2_cpinv_c + eb2_cninv_c) >>> 1;
+       end
+       eb3_x        <= eb2_x;
+       eb3_f0       <= eb2_f0;
+       eb3_g        <= eb2_g;
+       eb3_c3l      <= eb2_c3l;
+       eb3_bbc      <= eb2_bbc;
+       eb3_sm       <= eb2_sm;
+       eb3_doc_rep  <= eb2_doc_rep;
+       eb3_doc_shal <= eb2_doc_shal;
+       eb3_doc_w    <= eb2_doc_w;
+       eb3_y_don    <= y_dn_v;
+       eb3_c_don    <= c_dn_v;
+       eb3_y_vmid   <= eb2_y_vmid;
+       eb3_cpn_ok   <= (abs19(19'(eb2_cpinv_c) - 19'(eb2_cninv_c)) <= 19'd2048); // <= 8.0 IRE
+       eb3_ctemp_p  <= 36'(w_num) * 36'($signed({1'b0, eb2_rec}));
       end
 
-      // Stage 3 -> 4: motion-gated blend + 3-tap fsc horizontal bandpass luma subtraction
+      // Stage 3 -> 4: motion-gated blend + PAL DOC blend + 3-tap fsc horizontal bandpass luma subtraction
       eb4_v_sr[0] <= eb3_v;
       eb4_v_sr[1] <= eb4_v_sr[0];
       eb4_v_sr[2] <= eb4_v_sr[1];
       if (eb3_v) begin
        logic signed [35:0] ctemp_sh;
-       logic signed [17:0] ctemp_v, ctl_v, co_v;
-       logic signed [23:0] bl_l, bl_c, bl_l_sh, bl_c_sh;
+       logic signed [17:0] ctemp_v, ctl_v, co_v, ctl_eff, co_eff;
+       logic signed [23:0] bl_l, bl_c, bl_l_sh, bl_c_sh, d_ctl, d_co;
+       logic signed [18:0] y_cur_est, d_temp, d_vert;
+       logic               sh_y_clk, sh_c_clk;
+       logic [4:0]         doc_wy_eff, doc_wc_eff;
        ctemp_sh = (eb3_ctemp_p + 36'sd2048) >>> 12;
        ctemp_v  = (eb3_sm == 5'd0) ? 18'sd0 : ctemp_sh[17:0];
        bl_l     = (24'(eb3_c3l) <<< 4) + mul5s(eb3_sm, 19'(ctemp_v) - 19'(eb3_c3l));
@@ -1625,17 +1954,44 @@ module pal_n2_comb_worker #(
        bl_c_sh  = (bl_c + 24'sd8) >>> 4;
        ctl_v    = bl_l_sh[17:0];
        co_v     = HYBRID_BBC2D ? bl_c_sh[17:0] : ctl_v;
+
+       // Shallow-fade vertical-outlier click & chroma-click corroboration (zero false triggers on clean pixels!)
+       y_cur_est = 19'(eb3_f0) - 19'(eb3_c_don);
+       d_temp    = y_cur_est - 19'(eb3_y_don);
+       d_vert    = y_cur_est - 19'(eb3_y_vmid);
+       sh_y_clk  = eb3_doc_shal && (y_cur_est < 19'sd21760) && (d_temp[18] == d_vert[18]) &&
+                   (abs19(d_temp) > 19'd1536) && (abs19(d_vert) > 19'd1536);
+       sh_c_clk  = eb3_doc_shal && eb3_cpn_ok && (abs19(19'(co_v) - 19'(eb3_c_don)) > 19'd3072);
+
+       doc_wy_eff = (eb3_doc_rep || sh_y_clk) ? eb3_doc_w : 5'd0;
+       doc_wc_eff = (eb3_doc_rep || sh_y_clk || sh_c_clk) ? eb3_doc_w : 5'd0;
+
+       if (doc_wc_eff == 5'd0) begin
+        ctl_eff = ctl_v;
+        co_eff  = co_v;
+       end else begin
+        d_ctl   = (24'(ctl_v) <<< 4) + mul5s(doc_wc_eff, 19'(eb3_c_don) - 19'(ctl_v));
+        d_co    = (24'(co_v)  <<< 4) + mul5s(doc_wc_eff, 19'(eb3_c_don) - 19'(co_v));
+        ctl_eff = 18'((d_ctl + 24'sd8) >>> 4);
+        co_eff  = 18'((d_co  + 24'sd8) >>> 4);
+       end
+
        if (eb3_x == 10'd0) begin
-        for (int k = 0; k < 5; k++) eb4_ctl_sr[k] <= ctl_v;
-        for (int k = 0; k < 3; k++) begin eb4_co_sr[k] <= co_v; eb4_f0_sr[k] <= eb3_f0; eb4_g_sr[k] <= eb3_g; eb4_x_sr[k] <= 10'd0; end
+        for (int k = 0; k < 5; k++) eb4_ctl_sr[k] <= ctl_eff;
+        for (int k = 0; k < 3; k++) begin
+         eb4_co_sr[k] <= co_eff; eb4_f0_sr[k] <= eb3_f0; eb4_g_sr[k] <= eb3_g; eb4_x_sr[k] <= 10'd0;
+         eb4_doc_w_sr[k] <= doc_wy_eff; eb4_ydn_sr[k] <= eb3_y_don;
+        end
        end else begin
         for (int k = 4; k >= 1; k--) eb4_ctl_sr[k] <= eb4_ctl_sr[k-1];
-        eb4_ctl_sr[0] <= ctl_v;
+        eb4_ctl_sr[0] <= ctl_eff;
         for (int k = 2; k >= 1; k--) begin
          eb4_co_sr[k] <= eb4_co_sr[k-1]; eb4_f0_sr[k] <= eb4_f0_sr[k-1];
          eb4_g_sr[k]  <= eb4_g_sr[k-1];  eb4_x_sr[k]  <= eb4_x_sr[k-1];
+         eb4_doc_w_sr[k] <= eb4_doc_w_sr[k-1]; eb4_ydn_sr[k] <= eb4_ydn_sr[k-1];
         end
-        eb4_co_sr[0] <= co_v; eb4_f0_sr[0] <= eb3_f0; eb4_g_sr[0] <= eb3_g; eb4_x_sr[0] <= eb3_x;
+        eb4_co_sr[0] <= co_eff; eb4_f0_sr[0] <= eb3_f0; eb4_g_sr[0] <= eb3_g; eb4_x_sr[0] <= eb3_x;
+        eb4_doc_w_sr[0] <= doc_wy_eff; eb4_ydn_sr[0] <= eb3_y_don;
        end
       end else if (eb4_v_sr[0] || eb4_v_sr[1]) begin
        // Flush final 2 pixels (LAST_PX-1, LAST_PX) with edge-replicated ct_luma[LAST_PX]
@@ -1643,19 +1999,27 @@ module pal_n2_comb_worker #(
        for (int k = 2; k >= 1; k--) begin
         eb4_co_sr[k] <= eb4_co_sr[k-1]; eb4_f0_sr[k] <= eb4_f0_sr[k-1];
         eb4_g_sr[k]  <= eb4_g_sr[k-1];  eb4_x_sr[k]  <= eb4_x_sr[k-1];
+        eb4_doc_w_sr[k] <= eb4_doc_w_sr[k-1]; eb4_ydn_sr[k] <= eb4_ydn_sr[k-1];
        end
       end
 
       // Output register (centered at eb4_x_sr[2] -> eb4_ctl_sr[2] = x, [4] = x-2, [0] = x+2)
       if (eb4_v_sr[2]) begin
        logic signed [19:0] bpf_sum, bpf_c, bpf_sides;
-       logic signed [18:0] c_bpf, y_q8;
+       logic signed [18:0] c_bpf, y_base, y_q8;
+       logic signed [23:0] y_bl;
        logic signed [17:0] c_q8;
        bpf_c     = 20'(eb4_ctl_sr[2]) >>> 1;
        bpf_sides = (20'(eb4_ctl_sr[4]) + 20'(eb4_ctl_sr[0])) >>> 2;
        bpf_sum   = bpf_c - bpf_sides;
        c_bpf     = bpf_sum[18:0];
-       y_q8      = 19'(eb4_f0_sr[2]) - c_bpf;
+       y_base    = 19'(eb4_f0_sr[2]) - c_bpf;
+       if (eb4_doc_w_sr[2] == 5'd0) begin
+        y_q8 = y_base;
+       end else begin
+        y_bl = (24'(y_base) <<< 4) + mul5s(eb4_doc_w_sr[2], 19'(eb4_ydn_sr[2]) - y_base);
+        y_q8 = 19'((y_bl + 24'sd8) >>> 4);
+       end
        c_q8      = eb4_co_sr[2];
        out_valid        <= 1'b1;
        out_y            <= eb4_g_sr[2] ? {{3{y_q8[18]}}, y_q8, 4'd0} : 26'sd0;
@@ -1680,7 +2044,10 @@ module pal_n2_comb_worker #(
          em_mot_b   <= mot_bank_cur;
          scan_x     <= 11'd0;
          eb1_v <= 1'b0; eb2_v <= 1'b0; eb3_v <= 1'b0;
-         for (int k = 0; k < 3; k++) eb4_v_sr[k] <= 1'b0;
+         for (int k = 0; k < 3; k++) begin eb4_v_sr[k] <= 1'b0; eb4_doc_w_sr[k] <= 5'd0; end
+         pal_doc_ema_p <= 8'd255; pal_doc_ema_n <= 8'd255;
+         pal_doc_clean_cnt <= 4'd0; pal_doc_cooldown <= 3'd0;
+         for (int k = 0; k < 8; k++) pal_doc_hist[k] <= 4'd0;
          if (HYBRID_BBC2D) begin
           bbc_ola_rd_bank_80 <= bbc_b_emit;
           bbc_ola_rd_addr_80 <= {ROW_LAST[2:0], 7'd0};

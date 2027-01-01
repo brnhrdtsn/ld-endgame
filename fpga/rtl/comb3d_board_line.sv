@@ -18,10 +18,11 @@ module comb3d_board_line #(
  input wire signed [5:0] original_residual,
  input wire original_repaired=1'b0,
  input wire original_shallow=1'b0,
+ input wire [3:0] donor_repaired=4'b0000, // {t+2, t-2, t+1, t-1} donor-field dropout flags
  input wire scene_pair_good,
  input wire dup_prev=1'b0,
  input wire dup_next=1'b0,
- output wire cache_read,output wire [9:0] cache_x,
+ output wire cache_read,output wire donor_read,output wire [1:0] cache_micro,output wire [9:0] cache_x,
  output wire out_valid,input wire out_ready,
  output wire signed [25:0] out_y,output wire signed [24:0] out_c,
  output wire out_good,output wire [9:0] out_pixel,
@@ -205,9 +206,11 @@ module comb3d_board_line #(
 
  wire local_reset = reset || (start && ready);
  wire advance     = !out_reg_v || out_ready;
- assign ready     = !busy && !reset;
+ assign ready      = !busy && !reset;
  assign cache_read = feeding && advance && (micro == 2'd0) && (column < WIDTH);
- assign cache_x   = 10'(column);
+ assign donor_read = feeding && advance && (column < WIDTH);
+ assign cache_micro = micro;
+ assign cache_x    = 10'(column);
 
  assign out_valid               = out_reg_v;
  assign out_y                   = out_reg_y;
@@ -450,7 +453,8 @@ module comb3d_board_line #(
  logic signed [19:0] neg_c0_xp1_r;
  logic [21:0] b0_x_r, b5_x_r, b6_x_r, b0_x_nxt;
  logic [21:0] low0_x_r, low1_x_r, low2_x_r, low3_x_r, low4_x_r, low5_x_r, low6_x_r, low0_x_nxt;
- logic [26:0] orig_x_r, orig_x_nxt;
+ logic [26:0] orig_x_r, orig_x_nxt, orig_wr_lat;
+ logic [3:0]  drep_x_r, drep_x_nxt; // {t+2, t-2, t+1, t-1} donor repaired flags delay-matched to orig_x
  logic [56:0] mot_sm_hd_x_r, mot_sm_hd_x_nxt;
  logic [17:0] vlp_xp1_r, vlp_x_r;
  logic [12:0] ag_x_r;
@@ -466,8 +470,13 @@ module comb3d_board_line #(
  (* dont_retime *) logic doc_p_ok_next, doc_n_ok_next;
  (* dont_retime *) logic signed [19:0] doc_yp, doc_yn, doc_c_t2_r, doc_y_oth_r, doc_c_dn0_r;
  (* dont_retime *) logic signed [18:0] doc_cp, doc_cn;
- (* dont_retime *) logic doc_p_ok, doc_n_ok, doc_cpn_ok_r, doc_achrom_r, doc_c_t2_val_r, doc_oth_ok_r, doc_sh_ok_r, doc_1s_ok_r;
+ (* dont_retime *) logic doc_p_ok, doc_n_ok, doc_cpn_ok_r, doc_achrom_r, doc_c_t2_val_r, doc_oth_ok_r, doc_sh_ok_r, doc_1s_ok_r, doc_dup_ok_r;
  (* dont_retime *) logic [2:0] doc_w2_r, doc_wy_r, doc_wc_r;
+ // Co-sited t+-1 adjacent-field backup DOC pre-computed at t==8 & t==10 (zero t==11 timing impact!)
+ logic signed [19:0] doc_adj_y_r, doc_adj_c_r;
+ logic [20:0]        doc_adj_yd_r, doc_adj_cd_r;
+ logic [2:0]         doc_adj_w_r;
+ logic               doc_adj_cok_r;
  logic signed [19:0] ynr_ym1, ynr_yp1;
  logic signed [18:0] cnr_cm1, cnr_cp1;
  logic cnr_m1_ok, cnr_p1_ok;
@@ -1309,10 +1318,9 @@ module comb3d_board_line #(
    // Pre-registered 5-in-1 aux_mem address/data pipeline + aux_q capture & direct-load consumer regs!
    case (t)
     4'd0: begin
-     aux_wa_r   <= {3'd0, f_col_r[4:0]};
-     aux_wd_r   <= {13'd0, original_wr_data};
-     aux_ra_r   <= {5'd18, p2d_ptr};
-     p2d_s0_q_r <= aux_q[38:0];
+     orig_wr_lat <= original_wr_data;
+     aux_ra_r    <= {5'd18, p2d_ptr};
+     p2d_s0_q_r  <= aux_q[38:0];
     end
     4'd1: begin
      aux_wa_r     <= {5'd17, p2d_ptr};
@@ -1352,12 +1360,24 @@ module comb3d_board_line #(
      mot_sm_hd_x_nxt[39:0] <= aux_q;
     end
     4'd8: begin
+     logic signed [19:0] cm1_al, cp1_al;
+     logic signed [20:0] yd_s, cd_s;
      aux_ra_r               <= {3'd1, u5(next_x + 13'sd1)};
      mot_sm_hd_x_nxt[56:40] <= aux_q[16:0];
+     // N3 Stage 1 @ t==8: co-sited t+-1 (y-1 & y+1) average & agreement (ym1/yp1 registered since t==6!)
+     cm1_al = po_2_6_f ? -20'(cnr_cm1_next) : 20'(cnr_cm1_next);
+     cp1_al = po_2_9_f ? -20'(cnr_cp1_next) : 20'(cnr_cp1_next);
+     yd_s   = 21'(ynr_ym1_next) - 21'(ynr_yp1_next);
+     cd_s   = 21'(cm1_al) - 21'(cp1_al);
+     doc_adj_y_r  <= 20'((21'(ynr_ym1_next) + 21'(ynr_yp1_next) + 21'sd1) >>> 1);
+     doc_adj_c_r  <= 20'((21'(cm1_al) + 21'(cp1_al) + 21'sd1) >>> 1);
+     doc_adj_yd_r <= yd_s[20] ? 21'(-yd_s) : 21'(yd_s);
+     doc_adj_cd_r <= cd_s[20] ? 21'(-cd_s) : 21'(cd_s);
     end
     4'd9: begin
      aux_ra_r     <= {3'd1, u5(next_x)};
      orig_x_nxt   <= aux_q[26:0];
+     drep_x_nxt   <= aux_q[30:27];
      yc0_xp1_r    <= yc_q;
      neg_c0_xp1_r <= -20'($signed(yc_q[38:20]));
      b0_x_nxt     <= band_q;
@@ -1365,11 +1385,24 @@ module comb3d_board_line #(
      next_in_ap_r <= (next_x >= ACTIVE_START) && (next_x < ACTIVE_END);
     end
     4'd10: begin
+     logic [3:0] drep_wr;
+     // Write orig_wr_lat + delay-matched donor repaired flags {t+2, t-2, t+1, t-1} into aux_mem slot 0!
+     drep_wr   = f_col_in_w_r ? {donor_repaired[3] && row_valid_f[15], donor_repaired[2] && row_valid_f[12],
+                                 donor_repaired[1] && row_valid_f[9],  donor_repaired[0] && row_valid_f[6]} : 4'b0000;
+     aux_wa_r  <= {3'd0, f_col_r[4:0]};
+     aux_wd_r  <= {9'd0, drep_wr, orig_wr_lat};
      aux_ra_r  <= {5'd17, p2d_ptr};
      vlp_xp1_r <= aux_q[17:0];
      yc0_x_r   <= yc_q;
      b5_x_r    <= band_q;
      low5_x_r  <= low_q;
+     // N3 Stage 2 @ t==10: gate co-sited t+-1 backup weight on clean donors & tight agreement (<= 8 IRE)
+     if (!cnr_m1_ok_next || !cnr_p1_ok_next || drep_x_nxt[0] || drep_x_nxt[1]) doc_adj_w_r <= 3'd0;
+     else if (doc_adj_yd_r <= 21'd512)  doc_adj_w_r <= 3'd4;
+     else if (doc_adj_yd_r <= 21'd768)  doc_adj_w_r <= 3'd3;
+     else if (doc_adj_yd_r <= 21'd1024) doc_adj_w_r <= 3'd2;
+     else                               doc_adj_w_r <= 3'd0;
+     doc_adj_cok_r <= (po_2_6_f || ps_2_6_f) && (po_2_9_f || ps_2_9_f) && (doc_adj_cd_r <= 21'd1024);
     end
     4'd11: begin
      aux_wa_r      <= {3'd2, 5'(f_col_r - 12'd8)};
@@ -1385,39 +1418,54 @@ module comb3d_board_line #(
      low0_x_r      <= low0_x_nxt;
      low6_x_r      <= low_q;
      orig_x_r      <= orig_x_nxt;
+     drep_x_r      <= drep_x_nxt;
      mot_sm_hd_x_r <= mot_sm_hd_x_nxt;
      cur_in_ap_r   <= next_in_ap_r;
      cnr_cm1       <= cnr_cm1_next; cnr_cp1   <= cnr_cp1_next;
-     cnr_m1_ok     <= cnr_m1_ok_next; cnr_p1_ok <= cnr_p1_ok_next;
+     cnr_m1_ok     <= cnr_m1_ok_next && !drep_x_nxt[0];
+     cnr_p1_ok     <= cnr_p1_ok_next && !drep_x_nxt[1];
      ynr_ym1       <= ynr_ym1_next; ynr_yp1   <= ynr_yp1_next;
      doc_yp        <= doc_yp_next;  doc_yn    <= doc_yn_next;
      doc_cp        <= doc_cp_next;  doc_cn    <= doc_cn_next;
-     doc_p_ok      <= doc_p_ok_next; doc_n_ok <= doc_n_ok_next;
+     doc_p_ok      <= doc_p_ok_next && !drep_x_nxt[2];
+     doc_n_ok      <= doc_n_ok_next && !drep_x_nxt[3];
      begin
-      logic        use_1s_p, use_1s_n, cpn_ok;
+      logic        doc_p_eff, doc_n_eff, dup_p_ok, dup_n_ok, use_1s_p, use_1s_n, cpn_ok;
       logic [6:0]  doc_ag;
       logic [2:0]  w2, w1, wy, wc;
       logic signed [19:0] y_avg_n, c_t2_n, c_sp_n, y_sp_n, y_dn_n, c_dn_n;
+      doc_p_eff = doc_p_ok_next && !drep_x_nxt[2];
+      doc_n_eff = doc_n_ok_next && !drep_x_nxt[3];
+      dup_p_ok  = dup_prev_f && doc_p_eff;
+      dup_n_ok  = dup_next_f && doc_n_eff;
       y_avg_n = 20'((21'(doc_yp_next) + 21'(doc_yn_next) + 21'sd1) >>> 1);
       c_t2_n  = 20'(-((20'(doc_cp_next) + 20'(doc_cn_next) + 20'sd1) >>> 1));
       cpn_ok  = (doc_cp_next >= doc_cn_next)
                 ? ((20'(doc_cp_next) - 20'(doc_cn_next)) <= 20'sd1024)
                 : ((20'(doc_cn_next) - 20'(doc_cp_next)) <= 20'sd1024);
       doc_ag  = mot_sm_hd_x_nxt[19:13];
-      if (!doc_p_ok_next || !doc_n_ok_next || !doc_ag[6]) w2 = 3'd0;
-      else if (doc_ag[5:0] <= 6'd12)                      w2 = 3'd4;
-      else if (doc_ag[5:0] <= 6'd20)                      w2 = 3'd3;
-      else if (doc_ag[5:0] <= 6'd28)                      w2 = 3'd2;
-      else if (doc_ag[5:0] <= 6'd36)                      w2 = 3'd1;
-      else                                                w2 = 3'd0;
-      use_1s_p = doc_1s_d[3][4] && doc_p_ok_next;
-      use_1s_n = doc_1s_d[3][3] && doc_n_ok_next;
+      if (!doc_p_eff || !doc_n_eff || !doc_ag[6]) w2 = 3'd0;
+      else if (doc_ag[5:0] <= 6'd12)              w2 = 3'd4;
+      else if (doc_ag[5:0] <= 6'd20)              w2 = 3'd3;
+      else if (doc_ag[5:0] <= 6'd28)              w2 = 3'd2;
+      else if (doc_ag[5:0] <= 6'd36)              w2 = 3'd1;
+      else                                        w2 = 3'd0;
+      use_1s_p = doc_1s_d[3][4] && doc_p_eff;
+      use_1s_n = doc_1s_d[3][3] && doc_n_eff;
       w1       = doc_1s_d[3][2:0];
       c_sp_n   = next_in_ap_r ? 20'($signed(yc0_x_r[38:20])) : 20'sd0;
       y_sp_n   = 20'($signed(orig_x_nxt[23:5])) - c_sp_n;
       wy = 3'd0; wc = 3'd0;
       y_dn_n = y_sp_n; c_dn_n = c_sp_n;
-      if (w2 >= 3'd2) begin
+      if (dup_p_ok || dup_n_ok) begin
+       // N2: exact field-wide 2:3 film duplicate twin -> zero-motion full rescue even on moving scenes!
+       wy = 3'd4;
+       if (dup_p_ok) begin
+        wc = po_2_12_f ? 3'd4 : 3'd0; y_dn_n = doc_yp_next; c_dn_n = 20'(-20'(doc_cp_next));
+       end else begin
+        wc = po_2_15_f ? 3'd4 : 3'd0; y_dn_n = doc_yn_next; c_dn_n = 20'(-20'(doc_cn_next));
+       end
+      end else if (w2 >= 3'd2) begin
        wy = w2; wc = (po_2_12_f && po_2_15_f) ? w2 : 3'd0;
        y_dn_n = y_avg_n; c_dn_n = c_t2_n;
       end else if (doc_clean_cnt >= 4'd8 && (use_1s_p || use_1s_n) && (w1 != 3'd0)) begin
@@ -1427,16 +1475,21 @@ module comb3d_board_line #(
        end else begin
         wc = po_2_15_f ? w1 : 3'd0; y_dn_n = doc_yn_next; c_dn_n = 20'(-20'(doc_cn_next));
        end
+      end else if (orig_x_nxt[25] && (doc_adj_w_r != 3'd0)) begin
+       // N3: co-sited (t-1 + t+1)/2 adjacent-field backup for deep dropouts (24p middle fields & double-dropouts!)
+       wy = doc_adj_w_r; wc = doc_adj_cok_r ? doc_adj_w_r : 3'd0;
+       y_dn_n = doc_adj_y_r; c_dn_n = doc_adj_c_r;
       end else if (w2 != 3'd0) begin
        wy = w2; wc = (po_2_12_f && po_2_15_f) ? w2 : 3'd0;
        y_dn_n = y_avg_n; c_dn_n = c_t2_n;
       end
       doc_c_t2_r     <= c_t2_n;
       doc_cpn_ok_r   <= cpn_ok;
-      doc_c_t2_val_r <= doc_p_ok_next && doc_n_ok_next && po_2_12_f && po_2_15_f && cpn_ok;
+      doc_c_t2_val_r <= doc_p_eff && doc_n_eff && po_2_12_f && po_2_15_f && cpn_ok;
       doc_achrom_r   <= (doc_cp_next >= -19'sd768) && (doc_cp_next <= 19'sd768) &&
                         (doc_cn_next >= -19'sd768) && (doc_cn_next <= 19'sd768);
       doc_w2_r       <= w2;
+      doc_dup_ok_r   <= dup_p_ok || dup_n_ok;
       doc_1s_ok_r    <= (doc_clean_cnt >= 4'd8) && (use_1s_p || use_1s_n) && (w1 >= 3'd3);
       doc_wy_r       <= wy;
       doc_wc_r       <= wc;
@@ -1444,8 +1497,8 @@ module comb3d_board_line #(
       doc_csp_r      <= c_sp_n;
       doc_ydn_r      <= y_dn_n;
       doc_c_dn0_r    <= c_dn_n;
-      doc_y_oth_r    <= use_1s_p ? doc_yn_next : doc_yp_next;
-      doc_oth_ok_r   <= use_1s_p ? doc_n_ok_next : doc_p_ok_next;
+      doc_y_oth_r    <= (dup_p_ok || (!dup_n_ok && use_1s_p)) ? doc_yn_next : doc_yp_next;
+      doc_oth_ok_r   <= (dup_p_ok || (!dup_n_ok && use_1s_p)) ? doc_n_eff : doc_p_eff;
       doc_sh_ok_r    <= next_in_ap_r && orig_x_nxt[26] && !orig_x_nxt[25] && orig_x_nxt[24] &&
                         ((y_sp_n < 20'sd10880) || (y_dn_n < 20'sd10880));
      end
@@ -1480,7 +1533,7 @@ module comb3d_board_line #(
     v_corrob_snw  = v_same_sign && (vexc_abs_r > 8'd6)  && (vexc_abs_r >= y_err_half_q2);
     sh_boost      = doc_sh_ok_r && (doc_w2_r >= 3'd3);
     sh_click      = doc_sh_ok_r && v_corrob_clk && (y_err_abs > 21'd512) &&
-                    ((doc_w2_r >= 3'd2) || (doc_1s_ok_r && (!doc_oth_ok_r || y_oth_abs > 21'd512)));
+                    ((doc_w2_r >= 3'd2) || doc_dup_ok_r || (doc_1s_ok_r && (!doc_oth_ok_r || y_oth_abs > 21'd512)));
     c_err_s       = 21'(doc_csp_r) - 21'(doc_c_dn0_r);
     c_err_abs     = c_err_s[20] ? 21'(-c_err_s) : 21'(c_err_s);
     c_t2_err_s    = 21'(doc_csp_r) - 21'(doc_c_t2_r);
@@ -1516,7 +1569,8 @@ module comb3d_board_line #(
     supp6 = (cur_x >= 13'sd1 && cur_x < WIDTH - 1) && b6_x_r[21] && low6_x_r[21];
     supp0_r   <= supp0;
     pair_ok_r <= !d_act && in_ap && scene_pair_good_f && supp0 && supp5 && supp6 &&
-                 mot_sm_hd_x_r[12] && ag_x_r[12] && pair_phase_ok_f;
+                 mot_sm_hd_x_r[12] && ag_x_r[12] && pair_phase_ok_f &&
+                 !drep_x_r[2] && !drep_x_r[3];
 
     // Capture spatial_gated_r (from DSP #0 loaded at t=10 of prev pixel) for cur_x!
     begin
@@ -1697,7 +1751,7 @@ module comb3d_board_line #(
     logic [20:0] abs_c, abs_b;
     logic signed [21:0] sum_cb;
     logic [21:0] abs_sum, abs_tot;
-    logic suppk, low_flat, c_flat, h_ok, is_dup_k;
+    logic suppk, low_flat, c_flat, h_ok, is_dup_k, donor_rep_k;
     logic [19:0] dc_env_k;
 
     if (c1_k == 3'd3) low2_x_r <= low_q;
@@ -1764,7 +1818,15 @@ module comb3d_board_line #(
     h_ok    = (cb != 21'sd0) && (rb != 21'sd0) && (cb[20] != rb[20]) &&
               (abs_sum <= (abs_tot >> 2)) && (mot_sm_hd_x_r[37:33] >= 5'd8);
 
-    c2_single_ok <= !doc_active_r && c1_in_ap_x && c1_bounds && c1_phase && supp0_r && suppk &&
+    case (c1_k)
+     3'd4:    donor_rep_k = drep_x_r[0];
+     3'd5:    donor_rep_k = drep_x_r[1];
+     3'd6:    donor_rep_k = drep_x_r[2];
+     3'd7:    donor_rep_k = drep_x_r[3];
+     default: donor_rep_k = 1'b0;
+    endcase
+
+    c2_single_ok <= !doc_active_r && !donor_rep_k && c1_in_ap_x && c1_bounds && c1_phase && supp0_r && suppk &&
                     low_flat && c_flat && ((c1_k >= 3'd2) || h_ok);
    end
 
@@ -2033,7 +2095,7 @@ module comb3d_board_line #(
     if (t <= 4'd6) c2_ghist[t[2:0]] <= {c2_ghist[t[2:0]][2:0], se1_cur_c2[19]};
    end
    case (t)
-    4'd0:                                    aux_we_r <= 1'b1;
+    4'd10:                                   aux_we_r <= 1'b1;
     4'd1, 4'd2, 4'd3, 4'd4, 4'd5, 4'd11:     aux_we_r <= (f_col_r != 12'd0);
     4'd6:                                    aux_we_r <= (f_col_r >= 12'd2);
     default:                                 aux_we_r <= 1'b0;
@@ -2215,7 +2277,7 @@ module comb3d_board_line #(
       doc_cooldown <= 3'd4;
      end else if (doc_cooldown != 3'd0) begin
       doc_cooldown <= doc_cooldown - 3'd1;
-     end else if (low0_x_r[21] && low5_x_r[21] && low6_x_r[21]) begin
+     end else if (low0_x_r[21] && low5_x_r[21] && low6_x_r[21] && !drep_x_r[2] && !drep_x_r[3]) begin
       logic up, un;
       logic [7:0] bema, dp8, dn8;
       logic [2:0] w1n;

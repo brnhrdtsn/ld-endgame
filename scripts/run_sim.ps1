@@ -798,6 +798,7 @@ try {
                     '../../../fpga/rtl/comb3d_reuse_reader.sv',
                     '../../../fpga/rtl/comb3d_reuse_cache.sv',
                     '../../../fpga/rtl/comb3d_residual_cache.sv',
+                    '../../../fpga/rtl/comb3d_donor_flags_cache.sv',
                     '../../../fpga/rtl/comb3d_board_owner.sv',
                     '../../../fpga/rtl/comb3d_board_ingest.sv',
                     '../../../fpga/rtl/comb3d_ingest_scene_gate.sv',
@@ -844,6 +845,7 @@ try {
                     '../../../fpga/rtl/comb3d_reuse_reader.sv',
                     '../../../fpga/rtl/comb3d_reuse_cache.sv',
                     '../../../fpga/rtl/comb3d_residual_cache.sv',
+                    '../../../fpga/rtl/comb3d_donor_flags_cache.sv',
                     '../../../fpga/rtl/comb3d_board_owner.sv',
                     '../../../fpga/rtl/comb3d_board_ingest.sv',
                     '../../../fpga/rtl/comb3d_ingest_scene_gate.sv',
@@ -881,6 +883,7 @@ try {
                     '../../../fpga/rtl/comb3d_reuse_reader.sv',
                     '../../../fpga/rtl/comb3d_reuse_cache.sv',
                     '../../../fpga/rtl/comb3d_residual_cache.sv',
+                    '../../../fpga/rtl/comb3d_donor_flags_cache.sv',
                     '../../../fpga/rtl/comb3d_board_owner.sv',
                     '../../../fpga/rtl/comb3d_board_ingest.sv',
                     '../../../fpga/rtl/comb3d_ingest_scene_gate.sv',
@@ -900,6 +903,79 @@ try {
                 Top    = 'tb_pal_n2_opt1'
                 Args   = @('-L', 'tennm_ver', '-L', 'altera_mf_ver')
                 Marker = 'PASS PAL_N2_COMB MODE=1 (12/12 FIELDS + STATIC DIAG 0-RAINBOW + +-20 DEG ROT_PAIR + MOVING 0-GHOST + SCENE CUT + LIVE AXI CANCEL)!'
+            },
+            @{
+                Name   = 'pal_n2_doc'
+                Files  = @(
+                    '../../../fpga/rtl/rf_native_mac.v',
+                    '../../../fpga/rtl/comb3d_native_chain.v',
+                    '../../../fpga/rtl/fast_slots.sv',
+                    '../../../fpga/rtl/comb3d_ring.sv',
+                    '../../../fpga/rtl/comb3d_low_dsp.sv',
+                    '../../../fpga/rtl/comb3d_luma_correction.sv',
+                    '../../../fpga/rtl/comb3d_board_select.sv',
+                    '../../../fpga/rtl/comb3d_board_line.sv',
+                    '../../../fpga/rtl/comb3d_scene_blend.sv',
+                    '../../../fpga/rtl/comb3d_reuse_capture_ram.sv',
+                    '../../../fpga/rtl/comb3d_reuse_writer.sv',
+                    '../../../fpga/rtl/comb3d_reuse_reader.sv',
+                    '../../../fpga/rtl/comb3d_reuse_cache.sv',
+                    '../../../fpga/rtl/comb3d_residual_cache.sv',
+                    '../../../fpga/rtl/comb3d_donor_flags_cache.sv',
+                    '../../../fpga/rtl/comb3d_board_owner.sv',
+                    '../../../fpga/rtl/comb3d_board_ingest.sv',
+                    '../../../fpga/rtl/comb3d_ingest_scene_gate.sv',
+                    '../../../fpga/rtl/comb3d_board_worker.sv',
+                    '../../../fpga/rtl/pal_fft16_r4.sv',
+                    '../../../fpga/rtl/pal_t3d_xfft.sv',
+                    '../../../fpga/rtl/pal_t3d_fft_core.sv',
+                    '../../../fpga/rtl/pal_t3d_worker.sv',
+                    '../../../fpga/rtl/pal_n2_comb_worker.sv',
+                    '../../../fpga/rtl/comb3d_board_engine.sv',
+                    '../../../fpga/rtl/rgb_matrix_sum.sv',
+                    '../../../fpga/rtl/rgb_phase_filter_240.sv',
+                    '../../../fpga/rtl/rgb_shared_line.sv',
+                    '../../../sim/tb_pal_t3d_engine.sv',
+                    '../../../sim/tb_doc_v150_e2e.sv'
+                )
+                Top    = 'tb_pal_n2_doc'
+                Args   = @('-L', 'tennm_ver', '-L', 'altera_mf_ver')
+                Marker = 'PASS PAL_N2_DOC (2-SIDED +-20 DEG + DONOR QUARANTINE + DOUBLE-DROPOUT 1-SIDED + MOVING 0-GHOST + SHALLOW SPARK)!'
+            },
+            @{
+                Name   = 'ntsc_doc_e2e'
+                Files  = @(
+                    '../../../fpga/rtl/rf_native_mac.v',
+                    '../../../fpga/rtl/comb3d_native_chain.v',
+                    '../../../fpga/rtl/fast_slots.sv',
+                    '../../../fpga/rtl/comb3d_ring.sv',
+                    '../../../fpga/rtl/comb3d_low_dsp.sv',
+                    '../../../fpga/rtl/comb3d_luma_correction.sv',
+                    '../../../fpga/rtl/comb3d_board_select.sv',
+                    '../../../fpga/rtl/comb3d_board_line.sv',
+                    '../../../fpga/rtl/comb3d_scene_blend.sv',
+                    '../../../fpga/rtl/comb3d_reuse_capture_ram.sv',
+                    '../../../fpga/rtl/comb3d_reuse_writer.sv',
+                    '../../../fpga/rtl/comb3d_reuse_reader.sv',
+                    '../../../fpga/rtl/comb3d_reuse_cache.sv',
+                    '../../../fpga/rtl/comb3d_residual_cache.sv',
+                    '../../../fpga/rtl/comb3d_donor_flags_cache.sv',
+                    '../../../fpga/rtl/comb3d_board_owner.sv',
+                    '../../../fpga/rtl/comb3d_board_ingest.sv',
+                    '../../../fpga/rtl/comb3d_ingest_scene_gate.sv',
+                    '../../../fpga/rtl/comb3d_board_worker.sv',
+                    '../../../fpga/rtl/pal_fft16_r4.sv',
+                    '../../../fpga/rtl/pal_t3d_xfft.sv',
+                    '../../../fpga/rtl/pal_t3d_fft_core.sv',
+                    '../../../fpga/rtl/pal_t3d_worker.sv',
+                    '../../../fpga/rtl/pal_n2_comb_worker.sv',
+                    '../../../fpga/rtl/comb3d_board_engine.sv',
+                    '../../../sim/tb_pal_t3d_engine.sv',
+                    '../../../sim/tb_doc_v150_e2e.sv'
+                )
+                Top    = 'tb_ntsc_doc_e2e'
+                Args   = @('-L', 'tennm_ver', '-L', 'altera_mf_ver')
+                Marker = 'PASS NTSC_DOC_E2E (DDR DONOR_FLAGS_CACHE QUARANTINE + MULTI-FIELD DOC)!'
             },
             @{
                 Name   = 'pal_s2_uv_pq_928'

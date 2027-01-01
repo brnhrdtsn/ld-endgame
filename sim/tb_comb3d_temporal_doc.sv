@@ -25,12 +25,15 @@ module tb_comb3d_temporal_doc;
     logic signed [5:0] mem_res[0:WIDTH-1];
     logic mem_rep[0:WIDTH-1];
     logic mem_sh[0:WIDTH-1];
+    logic [3:0] mem_drep[0:WIDTH-1];
 
     logic [19:0] row_data[0:16];
     logic [19:0] cached_c2[0:6];
     logic signed [5:0] original_residual;
     logic original_repaired;
     logic original_shallow;
+    logic [3:0] donor_repaired;
+    logic dup_prev = 1'b0, dup_next = 1'b0;
     logic [16:0] row_valid = 17'h1ffff;
     logic [16:0] row_phase_good = 17'h1ffff;
     logic signed [15:0] row_phase[0:16];
@@ -43,6 +46,7 @@ module tb_comb3d_temporal_doc;
             original_residual <= mem_res[cache_x];
             original_repaired <= mem_rep[cache_x];
             original_shallow  <= mem_sh[cache_x];
+            donor_repaired    <= mem_drep[cache_x];
         end
     end
 
@@ -56,12 +60,13 @@ module tb_comb3d_temporal_doc;
         .fast_clk,
         .clk, .reset, .start, .ready,
         .row_data, .cached_c2, .row_valid, .row_phase_good, .row_phase,
-        .original_residual, .original_repaired, .original_shallow, .scene_pair_good,
-        .cache_read, .cache_x,
+        .original_residual, .original_repaired, .original_shallow, .donor_repaired, .scene_pair_good,
+        .dup_prev, .dup_next,
+        .cache_read, .donor_read(), .cache_micro(), .cache_x,
         .out_valid(line_valid), .out_ready(blend_ready),
         .out_y(line_y), .out_c(line_c), .out_good(line_good), .out_pixel(line_pixel),
         .done, .fault, .out_decision, .out_difference_previous, .out_difference_next,
-        .out_scene_region, .elapsed_clocks
+        .out_scene_region, .out_hd_delta(), .elapsed_clocks
     );
 
     comb3d_scene_blend blend (
@@ -87,7 +92,8 @@ module tb_comb3d_temporal_doc;
         input bit opp_prev, input bit opp_next
     );
         int x, r, s;
-        real ph_c, c_mod_c, c_mod_p, c_mod_n;
+        real ph_c, c_mod_c, c_mod_p, c_mod_n, y_m1, y_p1;
+        dup_prev = 1'b0; dup_next = 1'b0;
         for (r = 0; r < 17; r++) row_phase[r] = 16'sd0;
         // Centre=2 (phase 0), prev=12 (phase 180 if opp_prev), next=15 (phase 180 if opp_next)
         row_phase[12] = opp_prev ? -16'sd32768 : 16'sd0;
@@ -95,6 +101,9 @@ module tb_comb3d_temporal_doc;
         // Spatial neighbors y-1 (row 1) and y+1 (row 3) opposite phase
         row_phase[1] = -16'sd32768;
         row_phase[3] = -16'sd32768;
+        // Adjacent fields t-1 (row 6) and t+1 (row 9) follow linear motion trajectory (y_prev+y_curr)/2 & (y_curr+y_next)/2
+        y_m1 = 0.5 * (y_prev + y_curr);
+        y_p1 = 0.5 * (y_curr + y_next);
 
         for (x = 0; x < WIDTH; x++) begin
             // Modulate simple 4*fsc cosine chroma (+1, 0, -1, 0)
@@ -107,6 +116,8 @@ module tb_comb3d_temporal_doc;
             mem_row[2][x]  = pack_q7(y_curr + c_mod_c);
             mem_row[1][x]  = pack_q7(y_curr - c_mod_c);
             mem_row[3][x]  = pack_q7(y_curr - c_mod_c);
+            mem_row[6][x]  = pack_q7(y_m1);
+            mem_row[9][x]  = pack_q7(y_p1);
             mem_row[12][x] = pack_q7(y_prev + c_mod_p);
             mem_row[15][x] = pack_q7(y_next + c_mod_n);
 
@@ -117,9 +128,10 @@ module tb_comb3d_temporal_doc;
             mem_c2[5][x] = pack_q7(c_mod_p);
             mem_c2[6][x] = pack_q7(c_mod_n);
 
-            mem_res[x] = 6'sd0;
-            mem_rep[x] = 1'b0;
-            mem_sh[x]  = 1'b0;
+            mem_res[x]  = 6'sd0;
+            mem_rep[x]  = 1'b0;
+            mem_sh[x]   = 1'b0;
+            mem_drep[x] = 4'b0000;
         end
     endtask
 
@@ -324,6 +336,115 @@ module tb_comb3d_temporal_doc;
         if (err_y > 0.5 || err_c > 0.5)
             $fatal(1, "Test 9 moving saturated color attenuated! Y=%.2f (exp 48), C=%.2f (exp 25)", out_y_ire[312], out_c_ire[312]);
         $display("[PASS] Test 9: Moving saturated color with shallow flag preserved (Y=%.2f IRE, C=%.2f IRE)", out_y_ire[312], out_c_ire[312]);
+
+        // =====================================================================
+        // TEST 10 (N1): Donor quarantine on CLEAN cur pixel!
+        //         Static scene Y=70, C=15. t-2 has a huge dropout at x=300..324
+        //         (corrupted to Y=10, C=0, donor_repaired[2]=1). Clean cur MUST NOT
+        //         inherit any dropout ghost echo from t-2!
+        // =====================================================================
+        clear_rows(70.0, 15.0, 70.0, 15.0, 70.0, 15.0, 1'b1, 1'b1);
+        for (x = 300; x <= 324; x++) begin
+            mem_row[12][x] = pack_q7(10.0);
+            mem_c2[5][x]   = pack_q7(0.0);
+            mem_drep[x]    = 4'b0100; // t-2 repaired!
+        end
+        run_one_line(1'b1);
+        err_y = (out_y_ire[312] > 70.0) ? (out_y_ire[312] - 70.0) : (70.0 - out_y_ire[312]);
+        err_c = (out_c_ire[312] > 15.0) ? (out_c_ire[312] - 15.0) : (15.0 - out_c_ire[312]);
+        if (err_y > 0.5 || err_c > 0.5)
+            $fatal(1, "Test 10 donor quarantine on clean cur failed! Y=%.2f (exp 70), C=%.2f (exp 15)", out_y_ire[312], out_c_ire[312]);
+        $display("[PASS] Test 10 (N1): Donor quarantine blocked t-2 dropout ghost echo on clean cur (Y=%.2f, C=%.2f)",
+                 out_y_ire[312], out_c_ire[312]);
+
+        // =====================================================================
+        // TEST 11 (N1): Donor quarantine on DOUBLE-DROPOUT!
+        //         cur is repaired (bad spatial 20 IRE) AND t-2 is ALSO repaired (bad 5 IRE,
+        //         donor_repaired[2]=1), while t+2 is clean (70 IRE, C=15) and dup_next=1.
+        //         MUST block corrupted t-2 and rescue cur cleanly to Y=70, C=15!
+        // =====================================================================
+        clear_rows(70.0, 15.0, 5.0, 0.0, 70.0, 15.0, 1'b1, 1'b1);
+        dup_next = 1'b1;
+        for (x = 300; x <= 324; x++) begin
+            mem_row[2][x]  = pack_q7(20.0);
+            mem_c2[0][x]   = pack_q7(0.0);
+            mem_rep[x]     = 1'b1;
+            mem_drep[x]    = 4'b0100; // t-2 also repaired!
+        end
+        run_one_line(1'b1);
+        err_y = (out_y_ire[312] > 70.0) ? (out_y_ire[312] - 70.0) : (70.0 - out_y_ire[312]);
+        err_c = (out_c_ire[312] > 15.0) ? (out_c_ire[312] - 15.0) : (15.0 - out_c_ire[312]);
+        if (err_y > 0.5 || err_c > 0.5)
+            $fatal(1, "Test 11 double-dropout quarantine failed! Y=%.2f (exp 70), C=%.2f (exp 15)", out_y_ire[312], out_c_ire[312]);
+        $display("[PASS] Test 11 (N1): Double-dropout quarantined corrupted t-2 and restored clean Y=%.2f, C=%.2f",
+                 out_y_ire[312], out_c_ire[312]);
+
+        // =====================================================================
+        // TEST 12 (N2): Exact 2:3 film dup-twin DOC right at left active edge (x=140..156)!
+        //         Moving 24p scene: t-2==cur==75 IRE (C=20), t+2==15 IRE (C=0), dup_prev=1.
+        //         Dropout starts at x=140 (before 1-sided EMA can ever lock!).
+        //         MUST restore exact Y=75.0 IRE, C=20.0 IRE with zero ghosting!
+        // =====================================================================
+        clear_rows(75.0, 20.0, 75.0, 20.0, 15.0, 0.0, 1'b1, 1'b1);
+        dup_prev = 1'b1;
+        for (x = 140; x <= 160; x++) begin
+            mem_row[2][x] = pack_q7(25.0);
+            mem_c2[0][x]  = pack_q7(0.0);
+            mem_rep[x]    = 1'b1;
+        end
+        run_one_line(1'b0);
+        err_y = (out_y_ire[148] > 75.0) ? (out_y_ire[148] - 75.0) : (75.0 - out_y_ire[148]);
+        err_c = (out_c_ire[148] > 20.0) ? (out_c_ire[148] - 20.0) : (20.0 - out_c_ire[148]);
+        if (err_y > 0.5 || err_c > 0.5)
+            $fatal(1, "Test 12 N2 dup-twin moving film DOC failed! Y=%.2f (exp 75), C=%.2f (exp 20)", out_y_ire[148], out_c_ire[148]);
+        $display("[PASS] Test 12 (N2): Exact 2:3 dup-twin restored moving-film dropout at x=148 (Y=%.2f, C=%.2f)",
+                 out_y_ire[148], out_c_ire[148]);
+
+        // =====================================================================
+        // TEST 13 (N2): Exact 2:3 dup-twin shallow-fade click rescue on moving film!
+        //         Moving 24p: dup_prev=1, t-2==cur==40 IRE (y-1/y+1==40), t+2==80 IRE.
+        //         Shallow fade at x=150 injects +30 IRE spark (70 IRE) -> MUST heal to 40 IRE!
+        // =====================================================================
+        clear_rows(40.0, 0.0, 40.0, 0.0, 80.0, 0.0, 1'b1, 1'b1);
+        dup_prev = 1'b1;
+        mem_row[2][150] = pack_q7(70.0);
+        mem_sh[150]     = 1'b1;
+        run_one_line(1'b0);
+        err_y = (out_y_ire[150] > 40.0) ? (out_y_ire[150] - 40.0) : (40.0 - out_y_ire[150]);
+        if (err_y > 0.5)
+            $fatal(1, "Test 13 N2 dup-twin shallow click failed! Y=%.2f (exp 40)", out_y_ire[150]);
+        $display("[PASS] Test 13 (N2): Exact 2:3 dup-twin healed moving-film shallow click (70 -> %.2f IRE)", out_y_ire[150]);
+
+        // =====================================================================
+        // TEST 14 (N3): Co-sited t+-1 backup DOC on sandwiched 24p middle field B_o!
+        //         t-2=15 IRE (frame A), t+2=85 IRE (frame C), dup_prev=dup_next=0,
+        //         BUT t-1=55 IRE (C=-14 opp) and t+1=55 IRE (C=-14 opp) are BOTH frame B!
+        //         Deep multi-line scratch at x=300..324 has bad spatial 20 IRE, C=0.
+        //         N3 MUST restore exact Y=55.0 IRE, C=14.0 IRE!
+        // =====================================================================
+        clear_rows(55.0, 14.0, 15.0, 0.0, 85.0, 0.0, 1'b1, 1'b1);
+        row_phase[6] = -16'sd32768; // t-1 opposite phase
+        row_phase[9] = -16'sd32768; // t+1 opposite phase
+        for (x = 0; x < WIDTH; x++) begin
+            real ph_c;
+            ph_c = (x % 4 == 0) ? 1.0 : (x % 4 == 2) ? -1.0 : 0.0;
+            mem_row[6][x] = pack_q7(55.0 - 14.0 * ph_c);
+            mem_row[9][x] = pack_q7(55.0 - 14.0 * ph_c);
+            mem_c2[3][x]  = pack_q7(-14.0 * ph_c);
+            mem_c2[4][x]  = pack_q7(-14.0 * ph_c);
+        end
+        for (x = 300; x <= 324; x++) begin
+            mem_row[2][x] = pack_q7(20.0);
+            mem_c2[0][x]  = pack_q7(0.0);
+            mem_rep[x]    = 1'b1;
+        end
+        run_one_line(1'b0);
+        err_y = (out_y_ire[312] > 55.0) ? (out_y_ire[312] - 55.0) : (55.0 - out_y_ire[312]);
+        err_c = (out_c_ire[312] > 14.0) ? (out_c_ire[312] - 14.0) : (14.0 - out_c_ire[312]);
+        if (err_y > 0.5 || err_c > 0.5)
+            $fatal(1, "Test 14 N3 co-sited t+-1 backup DOC failed! Y=%.2f (exp 55), C=%.2f (exp 14)", out_y_ire[312], out_c_ire[312]);
+        $display("[PASS] Test 14 (N3): Co-sited t+-1 rescued 24p sandwiched-field scratch (Y=%.2f, C=%.2f)",
+                 out_y_ire[312], out_c_ire[312]);
 
         $display("PASS ALL COMB3D TEMPORAL DOC CHECKS");
         $finish;
