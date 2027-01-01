@@ -17,6 +17,8 @@ module comb3d_board_engine #(
  input wire [63:0] in_field,in_line,input wire [8:0] in_slot,input wire [9:0] in_pixel,
  input wire signed [18:0] in_c2,input wire in_c2_good,
  input wire desc_valid,desc_good,input wire desc_vswitch=1'b0,input wire signed [15:0] desc_phase,input wire [63:0] desc_line,
+ input wire [1:0] doc_mode=2'd1,
+ output wire [23:0] doc_temp_word,output wire [23:0] doc_spat_word,
  output wire out_valid,input wire out_ready,output wire signed [25:0] out_y,output wire signed [24:0] out_c,
  output wire out_good,output wire [9:0] out_pixel,output wire [8:0] out_slot,
  output wire out_parity,out_setup,output wire [63:0] out_field,out_line,
@@ -100,6 +102,7 @@ module comb3d_board_engine #(
    .job_valid(worker_job_valid), .job_ready(worker_job_ready),
    .job_bank, .lookup_bank, .lookup_field, .lookup_sequence, .job_epoch,
    .job_reference_valid, .job_3d_ok(sg_pair_good), .job_cancel,
+   .doc_mode, .doc_temp_word, .doc_spat_word,
    .job_done, .job_odd_active(p_parity),
    .idle(worker_idle), .fault(worker_fault),
    .out_valid, .out_ready, .out_y, .out_c, .out_good, .out_pixel, .out_slot,
@@ -139,6 +142,8 @@ module comb3d_board_engine #(
   assign fault      = capture_fault || worker_fault;
   assign out_cancel = source_restart || fault;
   assign drain_idle = capture_idle && worker_idle && scene_gate_idle && !fault;
+  assign doc_temp_word = {4'hC, 2'd0, doc_mode, 16'd0};
+  assign doc_spat_word = {4'h9, 20'd0};
  end else begin : gen_ntsc_comb
   wire p_valid,p_ready,p_good,p_setup,p_region,p_desc_valid,p_phase_good,p_vswitch,p_scene_good;
   wire [3:0] p_scene_gain;
@@ -153,6 +158,7 @@ module comb3d_board_engine #(
    .job_valid(worker_job_valid),.job_ready(worker_job_ready),
    .job_scene_pair_good(sg_pair_good),.job_scene_gain_even(sg_gain_even),.job_scene_gain_odd(sg_gain_odd),
    .job_dup_prev(sg_dup_prev),.job_dup_next(sg_dup_next),
+   .doc_mode,.doc_temp_word,.doc_spat_word,
    .idle(worker_idle),.fault(worker_fault),
    .out_valid(p_valid),.out_ready(p_ready),.out_y(p_y),.out_c(p_c),.out_good(p_good),
    .out_pixel(p_pixel),.out_slot(p_slot),.out_parity(p_parity),.out_setup(p_setup),.out_field(p_field),.out_line(p_line),

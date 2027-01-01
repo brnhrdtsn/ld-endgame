@@ -13,6 +13,8 @@ module comb3d_board_worker #(
  input wire [1:0] job_scene_pair_good,input wire [REF_CNT-1:0] job_reference_valid,input wire job_cancel,
  input wire [3:0] job_scene_gain_even=4'd8,input wire [3:0] job_scene_gain_odd=4'd8,
  input wire [1:0] job_dup_prev=2'b00,input wire [1:0] job_dup_next=2'b00,
+ input wire [1:0] doc_mode=2'd1,
+ output wire [23:0] doc_temp_word,output wire [23:0] doc_spat_word,
  output logic job_done,output wire idle,fault,
  output wire out_valid,input wire out_ready,
  output wire signed [25:0] out_y,output wire signed [24:0] out_c,
@@ -61,9 +63,16 @@ module comb3d_board_worker #(
  wire [19:0] row_data[0:16];wire [16:0] row_valid,row_phase_good,row_vswitch;wire signed [15:0] row_phase[0:16];
  logic [4:0] map[0:16];
  wire [2:0] donor_read_slot=(cache_micro==2'd0)?map[6][2:0]:(cache_micro==2'd1)?map[9][2:0]:(cache_micro==2'd2)?map[12][2:0]:map[15][2:0];
+ wire [2:0] res_read_slot=(cache_micro==2'd1)?map[1][2:0]:(cache_micro==2'd2)?map[3][2:0]:map[2][2:0];
  wire [1:0] donor_flag_word;
- logic df_m1_r,df_p1_r,df_m2_r;
+ logic df_m1_r,df_p1_r,df_m2_r,up_rep_r,dn_rep_r;
  wire [3:0] donor_repaired={donor_flag_word[0],df_m2_r,df_p1_r,df_m1_r};
+ wire [1:0] vert_repaired={dn_rep_r,up_rep_r};
+ logic [1:0] doc_mode_r;
+ logic [19:0] doc_temp_px,doc_spat_px;
+ wire line_doc_temp_hit,line_doc_spat_hit;
+ assign doc_temp_word={4'hC,doc_mode_r,doc_mode,doc_temp_px[19:4]};
+ assign doc_spat_word={4'h9,4'd0,doc_spat_px[19:4]};
  wire line_ready,line_done,line_fault;wire [31:0] elapsed_clocks;
  // In PAL_MODE, swapping 1 & 2 yields exact delta_k = -312 for t-1 (group 1) and +312 for t+1 (group 2):
  // 312 * 283.7516 = 88530.4992 turns (180 +- 0.288 deg) with SAME V-switch ((-1)^312 = +1)!
@@ -117,7 +126,7 @@ module comb3d_board_worker #(
   .fault(reader_fault),.idle(reader_idle),.*);
  comb3d_reuse_cache cache(.clk,.write(cache_write),.write_slot,.write_address,.write_data,.read(cache_read),.read_address(cache_x),.q(cache_q));
  comb3d_residual_cache residual(.clk,.write(cache_write&&write_slot<4),.write_slot(write_slot[2:0]),.write_address,
-  .write_data(residual_data),.read(cache_read),.read_slot(map[2][2:0]),.read_address(cache_x),.q(original_res_word));
+  .write_data(residual_data),.read(donor_read),.read_slot(res_read_slot),.read_address(cache_x),.q(original_res_word));
  comb3d_donor_flags_cache donor_flags(.clk,.write(cache_write&&write_slot>=5'd4&&write_slot<5'd12),.write_slot(write_slot[2:0]),.write_address,
   .write_data({residual_data[15:14],residual_data[7:6]}),.read(donor_read),.read_slot(donor_read_slot),.read_address(cache_x),.q(donor_flag_word));
  wire [19:0] cached_c2[0:6];
@@ -134,9 +143,9 @@ module comb3d_board_worker #(
   .ACTIVE_END(PAL_MODE ? 1012 : 894),
   .PAL_MODE(PAL_MODE)
  ) line_engine(.fast_clk,.clk,.reset(reset||job_cancel),.start(state==START_LINE&&line_ready&&!job_cancel),.ready(line_ready),
-  .cached_c2,.row_data,.row_valid,.row_phase_good,.row_vswitch,.row_phase,.original_residual,.original_repaired,.original_shallow,.donor_repaired,.scene_pair_good(scenes[parity]),
+  .cached_c2,.row_data,.row_valid,.row_phase_good,.row_vswitch,.row_phase,.original_residual,.original_repaired,.original_shallow,.donor_repaired,.vert_repaired,.doc_mode(doc_mode_r),.scene_pair_good(scenes[parity]),
   .dup_prev(dup_prev_r[parity]),.dup_next(dup_next_r[parity]),
-  .out_decision,.out_difference_previous,.out_difference_next,.out_scene_region,.out_hd_delta,
+  .out_decision,.out_difference_previous,.out_difference_next,.out_scene_region,.out_hd_delta,.out_doc_temp_hit(line_doc_temp_hit),.out_doc_spat_hit(line_doc_spat_hit),
   .cache_read,.donor_read,.cache_micro,.cache_x,.out_valid,.out_ready,.out_y,.out_c,.out_good,.out_pixel,.done(line_done),.fault(line_fault),.elapsed_clocks);
  assign out_slot=row;assign out_parity=parity;assign out_field=parity?centre_odd:centre_even;
  assign out_scene_good=scenes[parity];assign out_scene_gain=scene_gains[parity];
@@ -154,13 +163,18 @@ module comb3d_board_worker #(
    for(int j=0;j<5;j++)heads[j]<=0;
    for(int j=0;j<12;j++)slot_phase[j]<=0;
    for(int j=0;j<4;j++)slot_line[j]<=0;
-   df_m1_r<=1'b0;df_p1_r<=1'b0;df_m2_r<=1'b0;
+   df_m1_r<=1'b0;df_p1_r<=1'b0;df_m2_r<=1'b0;up_rep_r<=1'b0;dn_rep_r<=1'b0;
+   doc_mode_r<=2'd1;doc_temp_px<=20'd0;doc_spat_px<=20'd0;
   end else begin
    job_done<=0;
+   if(out_valid&&out_ready)begin
+    if(line_doc_temp_hit)doc_temp_px<=doc_temp_px+20'd1;
+    if(line_doc_spat_hit)doc_spat_px<=doc_spat_px+20'd1;
+   end
    if(donor_read)begin
     if(cache_micro==2'd1)df_m1_r<=donor_flag_word[0];
-    if(cache_micro==2'd2)df_p1_r<=donor_flag_word[0];
-    if(cache_micro==2'd3)df_m2_r<=donor_flag_word[0];
+    if(cache_micro==2'd2)begin df_p1_r<=donor_flag_word[0];up_rep_r<=original_res_word[6];end
+    if(cache_micro==2'd3)begin df_m2_r<=donor_flag_word[0];dn_rep_r<=original_res_word[6];end
    end
    lookup_loaded<=loading&&!load_finished;
    if(fetch_valid&&fetch_ready)begin waiting<=1;slot_good[target_slot]<=0;end
@@ -187,6 +201,7 @@ module comb3d_board_worker #(
     READ_EVEN:state<=READ_ODD;
     READ_ODD:begin loading<=1;load_mode<=0;load_index<=0;state<=INITIAL_ROWS;end
     START_LINE:if(line_ready)begin
+     doc_mode_r<=doc_mode;
      state<=RUN_LINE;line_finished<=0;prefetch_complete<=row==LAST_SLOT;
      if(row<LAST_SLOT)begin loading<=1;load_mode<=1;load_index<=0;end
     end

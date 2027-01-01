@@ -55,6 +55,7 @@ def format_osd_rows(
     status: Optional[Dict[str, Any]],
     dnr: Optional[Dict[str, Any]],
     cti: Optional[Dict[str, Any]],
+    doc: Optional[Dict[str, Any]] = None,
 ) -> List[List[Tuple[int, str]]]:
     """Return 2 formatted OSD rows as lists of (color, char) tuples (padded to equal pill width)."""
     # Row 0: Disc / VBI metadata
@@ -89,6 +90,15 @@ def format_osd_rows(
             _append_seg(r0, "  STOP", AMBER)
     else:
         _append_seg(r0, "NO VBI", WHITE if not (deint and deint.get("active")) else AMBER)
+
+    if doc is not None:
+        dm = int(doc.get("applied", doc.get("requested", 1)))
+        if dm == 0:
+            _append_seg(r0, "  DOC:OFF", AMBER)
+        elif dm == 2:
+            _append_seg(r0, "  DOC:HVY", AMBER)
+        else:
+            _append_seg(r0, "  DOC:NRM", GREEN)
 
     # Row 1: Deinterlacer + Audio + DNR summary
     r1: List[Tuple[int, str]] = [(WHITE, " ")]
@@ -169,6 +179,19 @@ def encode_osd_cells(
     return "\n".join(lines) + "\n"
 
 
+def format_notice_row(notice: Optional[str]) -> List[Tuple[int, str]]:
+    """Return an optional Row 2 status banner (e.g. Auto NTSC/PAL switch toast)."""
+    if not notice:
+        return []
+    clean = _sanitize_ascii(str(notice)).strip()
+    if not clean:
+        return []
+    row: List[Tuple[int, str]] = [(CYAN, " ")]
+    _append_seg(row, clean, CYAN)
+    row.append((CYAN, " "))
+    return row[:OSD_COLS]
+
+
 def render_osd_payload(
     vbi: Optional[Dict[str, Any]],
     deint: Optional[Dict[str, Any]],
@@ -176,11 +199,14 @@ def render_osd_payload(
     dnr: Optional[Dict[str, Any]],
     cti: Optional[Dict[str, Any]],
     web_address: Optional[str] = None,
+    doc: Optional[Dict[str, Any]] = None,
+    notice: Optional[str] = None,
 ) -> str:
-    """Build the complete 4-row video_osd_cells sysfs payload (rows 0..1 status, row 3 idle IP)."""
-    status_rows = format_osd_rows(vbi, deint, status, dnr, cti)
+    """Build the complete 4-row video_osd_cells sysfs payload (rows 0..2 status, row 3 idle IP)."""
+    status_rows = format_osd_rows(vbi, deint, status, dnr, cti, doc=doc)
+    notice_row = format_notice_row(notice)
     idle_row = format_idle_subtitle(web_address)
     return encode_osd_cells(
-        [status_rows[0], status_rows[1], [], idle_row],
-        row_bg_en=(True, True, False, False),
+        [status_rows[0], status_rows[1], notice_row, idle_row],
+        row_bg_en=(True, True, bool(notice_row), False),
     )

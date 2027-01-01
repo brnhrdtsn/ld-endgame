@@ -49,13 +49,14 @@ else
   echo "Skipping C++ UBSan tests: g++ not found."
 fi
 
-echo "=== 4. Native C shared libs (ethadc_packets.so, rf_live_pack.so) + Linux POSIX Python tests ==="
+echo "=== 4. Native C shared libs (ethadc_packets.so, rf_live_pack.so, librf_std_detect.so) + Linux POSIX Python tests ==="
 cc -O2 -Wall -Wextra -Werror -shared -fPIC "$root/hps/ethadc_packets.c" -o "$build/native/ethadc_packets.so"
 cc -O2 -Wall -Wextra -Werror -shared -fPIC "$root/hps/rf_live_pack.c" -o "$build/native/rf_live_pack.so"
+cc -std=c99 -O2 -Wall -Wextra -Werror -shared -fPIC "$root/hps/rf_standard_detect.c" -lm -o "$build/native/librf_std_detect.so"
 if command -v python3 >/dev/null 2>&1; then
   # Copy Python modules alongside the built native .so libs out-of-tree so wire/vector tests run without skips.
   cp "$root/hps/"*.py "$build/native/"
-  PYTHONPATH="$build/native:$root/host:$root" python3 -m unittest \
+  ENDGAME_NATIVE_DIR="$build/native" PYTHONPATH="$build/native:$root/host:$root" python3 -m unittest \
     test_rf_ethadc \
     test_rf_live_pack_vectors \
     hps.test_adc_video_probe \
@@ -63,6 +64,7 @@ if command -v python3 >/dev/null 2>&1; then
     hps.test_audio_selection \
     hps.test_audio_web \
     hps.test_rf_eq_solver \
+    hps.test_rf_standard_detect \
     hps.test_vbi_decoder \
     hps.test_cea608_decoder \
     hps.test_disc_health \

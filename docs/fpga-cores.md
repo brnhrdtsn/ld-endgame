@@ -31,24 +31,42 @@ Because `ld-endgame` boots HPS-first from QSPI flash (`*.hps.rbf` / `.jic`) and 
     └── pal.core.rbf              # PAL All-in-One: 720p50 (74.25 MHz) + live-switchable 576p50 / 1440x576i50 (27.000 MHz)
 ```
 
-## 3. Safe Cold-Boot Core Switching (Live DMA Safety)
+## 3. Zero-Reboot Live Core Switching (~3–4 s) & Cold-Boot Fallback
 
-**Never reconfigure FPGA fabric or unload DMA modules while Linux DMA rings (`endgame_rf_capture`, `endgame_analog_dma`, `endgame_rf_dma`) are pinned.**
+All four FPGA DMA / CSR Linux kernel modules (`endgame_audio_return.ko`, `endgame_analog_dma.ko`, `endgame_rf_dma.ko`, and `endgame_rf_capture.ko`) support **fail-closed hardware quiescence verification on unload** (`rmmod`). Video LPDDR4 (`emif_io96b_lpddr4_0`) is strictly FPGA-local and never touches HPS SDRAM; during reconfiguration, Agilex 5 EL3 ATF (`INTEL_SIP_SMC_FPGA_CONFIG_START` / `ISDONE`) cleanly freezes and releases the HPS↔FPGA bridges.
 
-Instead, FPGA core switching is strictly cold-boot atomic:
+### Live Zero-Reboot Switch Lifecycle (`/opt/endgame-boot/switch-core.sh`)
 
-1. Userspace selects an installed, SHA-256-verified FPGA core via the **Web Dashboard (`FPGA core` card -> `POST /api/fpga-core`)** or CLI:
-   ```bash
-   python3 -m hps.fpga_core --select direct480
-   ```
-   This verifies the target `.core.rbf` against `/lib/firmware/endgame-linux-trial-v1/SHA256SUMS` and atomically writes the core name to `/var/lib/ld-endgame/fpga-core` (`fsync` + `os.replace`).
-2. User clicks **Reboot & load core** in the Web Dashboard (`POST /api/reboot`, which blocks with `409` if an RF capture is active and auto-reconnects when the board comes back online) or runs a clean `systemctl reboot` / power cycle.
-3. On next boot, `endgame-fabric-trial.service` executes `load.sh` **before any DMA driver or userspace decoder starts**:
-   - Runs `sha256sum -c SHA256SUMS` (fail-closed).
-   - Reads `/var/lib/ld-endgame/fpga-core` (defaulting safely to `ntsc` if absent or uninstalled).
-   - Atomically updates the `playback.core.rbf` symlink to `cores/<core>.core.rbf`.
-   - Records the active core name in `/run/endgame-fpga-core` (exposed by `hps/fpga_core.py` and `/api/status`).
-   - Loads `playback.dtbo` via Linux `fpga_manager`.
+Triggered from the **Web Dashboard (`FPGA core` card → `Switch core (~3 s)`)**, CLI (`python3 -m hps.fpga_core --switch pal`), or **Automatic NTSC/PAL RF Detection**:
+
+1. **Pre-flight & Interlocks (`flock` serialized):**
+   - Verifies the target `cores/<core>.core.rbf` against `/lib/firmware/endgame-linux-trial-v1/SHA256SUMS` fail-closed.
+   - Refuses with exit `73` (`409 Conflict`) if an Ethernet RF replay stream (`endgame_rf_dma` refcnt > 0) or external RF recording (`endgame_rf_capture` refcnt > 0) is active.
+   - Pauses background web dashboard sysfs polling and drains any in-flight RF standard probe mutex while keeping `endgame-web.service` online so the browser stays connected with live step progress.
+2. **Fail-Closed DMA Quiesce & Unload:**
+   - Stops `endgame-adc.service` (and `endgame-ethadc.service` if active).
+   - Unloads `endgame_rf_capture`, `endgame_rf_dma`, `endgame_analog_dma`, and `endgame_audio_return` — each driver verifies hardware idle/quiescence before freeing DMA memory, and permanently pins itself (`__module_get`) if any DMA ring ever faulted.
+   - Performs an independent `/dev/mem` hardware CSR idle verification across `RF_CAP` (`0x20023018`), `ANALOG_DMA` (`0x20021004`/`0x20021030`), and `RFS1` (`0x20020004`).
+   - If any module refuses to unload or any DMA engine is not idle, `switch-core.sh` rolls back services cleanly, arms `/var/lib/ld-endgame/fpga-core` for the next boot, and returns exit `75` so the web UI offers the **Reboot & load core** fallback.
+3. **ConfigFS Overlay Swap (~2.3 s) & Rebind:**
+   - Removes `/sys/kernel/config/device-tree/overlays/endgame-playback`, atomically swaps the `playback.core.rbf -> cores/<core>.core.rbf` symlink, and applies `playback.dtbo`.
+   - Verifies `fpga0/state == operating`, bridge release registers (`0x10d1102c` / `0x10d1214c`), and fresh CSR signatures (`0x31545355`, `0x41435431`, `0x31454352`).
+   - Atomically updates `/var/lib/ld-endgame/fpga-core` and `/run/endgame-fpga-core`, re-loads all 4 kernel modules, restarts `endgame-adc.service`, and restores all saved video/OSD/subtitle settings (`~3.5–4.4 s` total wall time, zero web disconnects).
+
+### Physics-Based Automatic NTSC / PAL LaserDisc RF Detection (`hps/rf_standard_detect.c`)
+
+When both an NTSC core (`ntsc` / `direct480`) and a PAL core (`pal`) are installed and **Auto-detect NTSC / PAL** is enabled (default: on):
+
+- **Zero overhead during steady-state playback:** Never probes while the active FPGA core is locked (`video_active == True`), nor during RF recording, Ethernet RF replay, or ETHADC streaming.
+- **Fast 1-block RF snapshot (~7 ms idle / ~63 ms active on ARM64):** When unlocked, takes a non-blocking 1-block (~3.5 ms @ 40 MSPS) snapshot from `/dev/endgame-rf-capture` and classifies it via the native C99 library `librf_std_detect.so` using two orthogonal LaserDisc physical invariants:
+  - **FM Video Carrier Band Ratio & Demodulated Sync-Tip Floor:** NTSC LaserDisc video FM spans `7.60–9.30 MHz` (`f_p5 ≈ 7.63 MHz`, band ratio `+20..+27 dB`), whereas PAL spans `6.76–7.90 MHz` (`f_p5 ≈ 6.78 MHz`, band ratio `-12..-36 dB`) — an `850 kHz` / `32+ dB` physical separation that works cleanly even on 100% black or 100% white frames.
+  - **Analog FM Audio Carrier Pair Cross-Check:** NTSC `2.30 / 2.81 MHz` vs PAL `0.684 / 1.066 MHz`.
+- **Hysteresis & User Preference:** Requires 2 consecutive agreeing high-confidence (`≥ 0.70`) probes before triggering a live ~3–4 s core switch, remembers the user's preferred NTSC core (`ntsc` vs `direct480`) when switching back from PAL, and respects manual core selections until the next disc change (`none` / no-RF gap).
+
+### Cold-Boot Atomic Selection (Always Available)
+
+Users can also arm a core for the next cold boot (`python3 -m hps.fpga_core --select direct480` or `apply: "reboot"`). On boot, `endgame-fabric-trial.service` executes `load.sh` before any DMA driver starts:
+- Runs `sha256sum -c SHA256SUMS` (fail-closed), updates the `playback.core.rbf` symlink from `/var/lib/ld-endgame/fpga-core`, records `/run/endgame-fpga-core`, and loads `playback.dtbo` via Linux `fpga_manager`.
 
 ## 4. `direct480` FPGA Core Capabilities (`audio_video_board_direct480` Revision)
 

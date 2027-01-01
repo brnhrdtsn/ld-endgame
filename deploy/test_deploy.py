@@ -81,6 +81,8 @@ class DeployTests(unittest.TestCase):
                 with tarfile.open(fileobj=rt_f, mode="r:gz") as rtf:
                     rt_names = set(rtf.getnames())
             self.assertIn("endgame-analog-live/coeff_pal.bin", rt_names)
+            self.assertIn("endgame-ui/hps/rf_standard_detect.py", rt_names)
+            self.assertIn("endgame-ui/hps/librf_std_detect.so", rt_names)
             for expected in (
                 f"{prefix}/install.sh",
                 f"{prefix}/SHA256SUMS",
@@ -93,6 +95,7 @@ class DeployTests(unittest.TestCase):
                 f"{prefix}/ethadc/ethadc_packets.so",
                 f"{prefix}/systemd/endgame-adc.service",
                 f"{prefix}/scripts/prepare.sh",
+                f"{prefix}/scripts/switch-core.sh",
                 f"{prefix}/scripts/web.sh",
             ):
                 self.assertIn(expected, names)

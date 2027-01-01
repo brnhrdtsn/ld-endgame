@@ -4,7 +4,7 @@ import io
 import json
 import unittest
 
-from hps.disc_health import AutoIre0Controller, DiscHealthLogger, parse_video_health_sysfs
+from hps.disc_health import AutoIre0Controller, DiscHealthLogger, parse_video_doc_sysfs, parse_video_health_sysfs
 
 
 class ParseVideoHealthTests(unittest.TestCase):
@@ -170,6 +170,46 @@ class DiscHealthLoggerTests(unittest.TestCase):
         self.assertEqual(rep["samples"][0]["position"], "F12345")
         self.assertEqual(rep["chapters"][0]["first_position"], "F12345")
         self.assertIn("F12345", log.to_csv())
+
+    def test_video_doc_parsing_wrap_and_rescue_telemetry(self):
+        d0 = parse_video_doc_sysfs("1 1 65530 10\n")
+        self.assertEqual(d0, dict(requested=1, applied=1, temp_units=65530, spat_units=10))
+        self.assertEqual(parse_video_doc_sysfs("2 0 0 65535"), dict(requested=2, applied=0, temp_units=0, spat_units=65535))
+        for bad in ("", "1 1 0", "3 1 0 0", "1 3 0 0", "1 1 -1 0", "1 1 0 65536", "x y z w"):
+            self.assertIsNone(parse_video_doc_sysfs(bad), msg=f"Should reject {bad!r}")
+
+        log = DiscHealthLogger(max_samples=100)
+        log.reset(now=100.0, wall_time=1700000000.0)
+        # First sample establishes baseline (0 px/s)
+        log.observe(now=100.0, wall_time=1700000000.0, doc=parse_video_doc_sysfs("1 1 65530 10"))
+        # 16-bit wrap on temp (+10 units = 160 px), +5 units on spat (= 80 px) over 1.0 s -> 66.7% 3D
+        log.observe(now=101.0, wall_time=1700000001.0, doc=parse_video_doc_sysfs("1 1 4 15"))
+        s = log.summary()
+        self.assertEqual(s["doc_total_temp_px"], 160)
+        self.assertEqual(s["doc_total_spat_px"], 80)
+        self.assertAlmostEqual(s["doc_temp_px_per_sec"], 160.0)
+        self.assertAlmostEqual(s["doc_spat_px_per_sec"], 80.0)
+        self.assertAlmostEqual(s["doc_temp_pct"], 66.7)
+
+        # Pipeline reset clears counters (4 -> 1, 15 -> 2): must NOT wrap to 65533!
+        log.observe(now=102.0, wall_time=1700000002.0, doc=parse_video_doc_sysfs("1 1 1 2"))
+        s2 = log.summary()
+        self.assertEqual(s2["doc_total_temp_px"], 176)
+        self.assertEqual(s2["doc_total_spat_px"], 112)
+
+        # Idle pause resets DOC baseline cleanly
+        log.pause_idle(doc=parse_video_doc_sysfs("1 1 100 200"), now=103.0)
+        log.observe(now=104.0, wall_time=1700000004.0, doc=parse_video_doc_sysfs("1 1 102 201"))
+        s3 = log.summary()
+        self.assertEqual(s3["doc_total_temp_px"], 208)
+        self.assertEqual(s3["doc_total_spat_px"], 128)
+
+        # Verify CSV & JSON contain DOC columns
+        rows = list(csv.DictReader(io.StringIO(log.to_csv())))
+        self.assertEqual(rows[1]["doc_temp_px_per_sec"], "160.0")
+        self.assertEqual(rows[1]["doc_spat_px_per_sec"], "80.0")
+        rep = json.loads(log.to_json())
+        self.assertEqual(rep["summary"]["doc_total_temp_px"], 208)
 
 
 if __name__ == "__main__":

@@ -39,7 +39,7 @@ module tb_d1_wideband_iir_and_csr;
  logic [31:0] csr_wdata = 32'd0;
  wire [31:0] dnr_rdata, cti_rdata, vbi_rdata;
  wire cti_waitreq;
- wire [1:0] y_req, c_req, dh_req, cti_req;
+ wire [1:0] y_req, c_req, dh_req, cti_req, doc_req;
  wire mtf_req, ire0_req, deint_clr;
  wire [23:0] rf_eq_ctrl_bus;
  wire [8:0] p2_ctrl_bus;
@@ -54,11 +54,14 @@ module tb_d1_wideband_iir_and_csr;
   .cti_read, .cti_write, .cti_readdata(cti_rdata), .cti_waitrequest(cti_waitreq),
   .cti_requested(cti_req), .cti_applied(cti_req),
   .rf_eq_ctrl_bus(rf_eq_ctrl_bus),
-  .p2_ctrl_bus(p2_ctrl_bus)
+  .p2_ctrl_bus(p2_ctrl_bus),
+  .doc_mode_requested(doc_req)
  );
 
  logic [137:0] fake_tel = {1'b1, 1'b1, 16'h002A, 24'h123456, 24'h654321, 24'h0ABCDE, 24'h004800, 24'hFFD500};
  wire  [47:0]  fake_p2_tel = {24'hD12345, 4'h2, p2_ctrl_bus[0], p2_ctrl_bus[4], p2_ctrl_bus[3], p2_ctrl_bus[2], p2_ctrl_bus[1], 1'b1, 6'h3A, 8'h46};
+ wire  [23:0]  fake_doc_temp = {4'hC, doc_req, doc_req, 16'h1234};
+ wire  [23:0]  fake_doc_spat = 24'h90_ABCD;
  vbi_philips_csr dut_vbi (
   .bus_clk, .bus_reset, .core_clk(clk), .core_reset(reset),
   .read(vbi_read), .write(vbi_write), .writedata(csr_wdata), .byteenable(4'hF), .readdata(vbi_rdata),
@@ -67,7 +70,8 @@ module tb_d1_wideband_iir_and_csr;
   .valid_mask(6'd0), .field_seq(16'd0),
   .deint_status(24'd0), .deint_clear(deint_clr),
   .rf_eq_tel_bus(fake_tel), .rf_eq_req(rf_eq_ctrl_bus[16]), .fm_wb_req(rf_eq_ctrl_bus[17]),
-  .p2_tel_bus(fake_p2_tel)
+  .p2_tel_bus(fake_p2_tel),
+  .doc_temp_word(fake_doc_temp), .doc_spat_word(fake_doc_spat)
  );
 
  // Capture tap write and commit pulses in core_clk
@@ -133,10 +137,10 @@ module tb_d1_wideband_iir_and_csr;
   gain_db = 20.0 * $log10((peak_out + 1e-9) / 50.0);
  endtask
 
- task automatic vbi_read_sel(input logic [3:0] sel, input logic snap, output logic [23:0] val);
+ task automatic vbi_read_sel(input logic [4:0] sel, input logic snap, output logic [23:0] val);
   int g;
   @(negedge bus_clk);
-  csr_wdata = 32'h56420000 | ({26'd0, sel[3], 1'b0, snap, sel[2:0]});
+  csr_wdata = 32'h56420000 | ({25'd0, sel[4:3], 1'b0, snap, sel[2:0]});
   vbi_write = 1'b1; vbi_read = 1'b0;
   @(posedge bus_clk);
   @(negedge bus_clk);
@@ -244,11 +248,11 @@ module tb_d1_wideband_iir_and_csr;
   $display("PASS [2C] Idle ntsc_fm_iir_local wideband_applied follows wideband immediately (0->1->0)!");
 
   // Verify VBI CSR sel=8..13 atomic telemetry snapshot
-  vbi_read_sel(4'd8, 1'b1, rval);
+  vbi_read_sel(5'd8, 1'b1, rval);
   if (rval !== 24'h002A_EF) $fatal(1, "FAIL sel=8 got %h exp 002AEF", rval);
-  vbi_read_sel(4'd9, 1'b0, rval);
+  vbi_read_sel(5'd9, 1'b0, rval);
   if (rval !== 24'h123456) $fatal(1, "FAIL sel=9 got %h", rval);
-  vbi_read_sel(4'd13, 1'b0, rval);
+  vbi_read_sel(5'd13, 1'b0, rval);
   if (rval !== 24'hFFD500) $fatal(1, "FAIL sel=13 got %h", rval);
 
   // 3. Verify Phase 2 CSR CDC (0x5032 write + stability filter + VBI sel=14..15 telemetry)
@@ -264,13 +268,37 @@ module tb_d1_wideband_iir_and_csr;
    $fatal(1, "FAIL P2 CDC write: got %b exp 0111_11111", p2_ctrl_bus);
   if ((cti_rdata & 32'hfffffff0) !== 32'h43540000)
    $fatal(1, "FAIL CSR 0x4354 signature corrupted after 0x5032 write: %h", cti_rdata);
-  vbi_read_sel(4'd14, 1'b0, rval);
+  vbi_read_sel(5'd14, 1'b0, rval);
   if (rval !== {4'h2, 5'b11111, 1'b1, 6'h3A, 8'h46})
    $fatal(1, "FAIL sel=14 got %h", rval);
-  vbi_read_sel(4'd15, 1'b0, rval);
+  vbi_read_sel(5'd15, 1'b0, rval);
   if (rval !== 24'hD12345)
    $fatal(1, "FAIL sel=15 got %h", rval);
-  $display("PASS [2/2] A1/D1/P2 CSR CDC (0x4354 compat + 0x5245/0x525/0x5032 + VBI sel=8..15 telemetry)");
+
+  // 4. Verify v1.6.0 DOC mode CSR (0x444F0000 | 0..2, default 1, invalid 3 rejected) + VBI sel=22/23!
+  if (doc_req !== 2'd1)
+   $fatal(1, "FAIL DOC default reset value: got %0d exp 1", doc_req);
+  @(negedge bus_clk); csr_wdata = 32'h444F_0000; cti_write = 1'b1; @(posedge bus_clk);
+  @(negedge bus_clk); cti_write = 1'b0; repeat (15) @(posedge clk);
+  if (doc_req !== 2'd0) $fatal(1, "FAIL DOC write 0: got %0d", doc_req);
+  @(negedge bus_clk); csr_wdata = 32'h444F_0002; cti_write = 1'b1; @(posedge bus_clk);
+  @(negedge bus_clk); cti_write = 1'b0; repeat (15) @(posedge clk);
+  if (doc_req !== 2'd2) $fatal(1, "FAIL DOC write 2: got %0d", doc_req);
+  @(negedge bus_clk); csr_wdata = 32'h444F_0003; cti_write = 1'b1; @(posedge bus_clk);
+  @(negedge bus_clk); cti_write = 1'b0; repeat (15) @(posedge clk);
+  if (doc_req !== 2'd2) $fatal(1, "FAIL DOC invalid 3 not rejected: got %0d", doc_req);
+  if ((cti_rdata & 32'hfffffff0) !== 32'h43540000)
+   $fatal(1, "FAIL CSR 0x4354 signature corrupted after 0x444F write: %h", cti_rdata);
+  vbi_read_sel(5'd22, 1'b0, rval);
+  if (rval !== 24'hCA_1234) $fatal(1, "FAIL sel=22 got %h exp CA1234", rval);
+  vbi_read_sel(5'd23, 1'b0, rval);
+  if (rval !== 24'h90_ABCD) $fatal(1, "FAIL sel=23 got %h exp 90ABCD", rval);
+  @(negedge bus_clk); csr_wdata = 32'h444F_0001; cti_write = 1'b1; @(posedge bus_clk);
+  @(negedge bus_clk); cti_write = 1'b0; repeat (15) @(posedge clk);
+  if (doc_req !== 2'd1) $fatal(1, "FAIL DOC write 1: got %0d", doc_req);
+  vbi_read_sel(5'd22, 1'b0, rval);
+  if (rval !== 24'hC5_1234) $fatal(1, "FAIL sel=22 after mode=1 got %h exp C51234", rval);
+  $display("PASS [2/2] A1/D1/P2/DOC CSR CDC (0x4354 compat + 0x5245/0x525/0x5032/0x444F + VBI sel=8..15,22..23 telemetry)");
   $display("PASS ALL D1 WIDEBAND IIR + A1 CSR CHECKS");
   $finish;
  end

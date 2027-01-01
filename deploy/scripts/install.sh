@@ -154,7 +154,7 @@ echo "=== 5. Installing runtime bundle, ETHADC sender, and boot scripts ==="
 BOOT_DIR="/opt/endgame-boot"
 STATE_DIR="/var/lib/ld-endgame"
 mkdir -p "$BOOT_DIR/ethadc" "$STATE_DIR"
-install -m 755 scripts/prepare.sh scripts/web.sh scripts/bind-rf.sh "$BOOT_DIR/"
+install -m 755 scripts/prepare.sh scripts/web.sh scripts/bind-rf.sh scripts/switch-core.sh "$BOOT_DIR/"
 install -m 644 runtime/runtime.tar.gz "$BOOT_DIR/runtime.tar.gz.new"
 mv -f "$BOOT_DIR/runtime.tar.gz.new" "$BOOT_DIR/runtime.tar.gz"
 (cd "$BOOT_DIR" && sha256sum runtime.tar.gz > runtime.sha256)
@@ -179,7 +179,7 @@ systemctl enable endgame-ethadc.service >/dev/null 2>&1 || true
 echo "=== 7. Seeding persistent configuration (preserving existing settings) ==="
 if [ ! -f "$STATE_DIR/settings.json" ]; then
     cat > "$STATE_DIR/settings.json" <<'JSON'
-{"version": 1, "preference": "auto", "resampler": "best", "analog_resampler": "best", "ac3_output": "stereo", "dts_output": "stereo", "analog_cx": "auto", "dnr_y": 1, "dnr_c": 2, "dehalo": 3, "cti": 2, "rf_mtf": 0, "ire0": 0, "rf_eq": "auto", "fm_wb": 1, "rfsic": 1, "yc_align": 1, "asym_iq": 1, "cfl": 1, "b5_wiener": 1, "osd": false}
+{"version": 1, "preference": "auto", "resampler": "best", "analog_resampler": "best", "ac3_output": "stereo", "dts_output": "stereo", "analog_cx": "auto", "dnr_y": 1, "dnr_c": 2, "dehalo": 3, "cti": 2, "doc_mode": 1, "rf_mtf": 0, "ire0": 0, "rf_eq": "auto", "fm_wb": 1, "rfsic": 1, "yc_align": 1, "asym_iq": 1, "cfl": 1, "b5_wiener": 1, "osd": false}
 JSON
 fi
 if [ ! -f "$STATE_DIR/session-seed" ]; then

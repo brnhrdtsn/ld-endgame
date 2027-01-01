@@ -1664,7 +1664,7 @@ class WebTests(unittest.TestCase):
             snap_p.write_text("video_zoom=0 3 0 3\nvideo_deint=1 0 0 0 1\n")
             st480 = json.loads(self.request("GET", "/api/status")[1])
             self.assertEqual(st480["video_deint"]["mode"], "480i")
-            self.server.push_osd_cells(force=True, web_address="192.168.1.150:8080", idle_only=False)
+            self.server.push_osd_cells(force=True, web_address="192.0.2.50:8080", idle_only=False)
             osd_rows = format_osd_rows(None, st480["video_deint"], None, None, None)
             r1_txt = "".join(ch for _, ch in osd_rows[1])
             self.assertIn("480i RAW", r1_txt)
@@ -1749,7 +1749,7 @@ class WebTests(unittest.TestCase):
         st = json.loads(self.request("GET", "/api/status")[1])
         self.assertEqual(st["fpga_core"]["active"], "pal")
         self.assertTrue(st["fpga_core"]["is_pal"])
-        self.assertEqual(st["fpga_core"]["active_label"], "PAL 720p50 HD")
+        self.assertEqual(st["fpga_core"]["active_label"], "PAL All-in-One (720p50 / 576p / 576i)")
         self.assertEqual(st["video_zoom"]["vstart_min"], 0)
         self.assertEqual(st["video_zoom"]["vstart_max"], 72)
         self.assertEqual(st["video_zoom"]["vstart_default"], 36)
@@ -2009,7 +2009,7 @@ class WebTests(unittest.TestCase):
             st576 = json.loads(self.request("GET", "/api/status")[1])
             self.assertEqual(st576["video_deint"]["mode"], "576i")
             self.assertEqual(st576["video_zoom"]["pal_output_applied"], "576i")
-            self.server.push_osd_cells(force=True, web_address="192.168.1.150:8080", idle_only=False)
+            self.server.push_osd_cells(force=True, web_address="192.0.2.50:8080", idle_only=False)
             self.assertIn("576i RAW", "".join(ch for _, ch in format_osd_rows(None, st576["video_deint"], None, None, None)[1]))
             self.assertIn("576i RAW", osd_cells_p.read_text().splitlines()[1][1::2])
             snap_p.unlink()
@@ -2043,5 +2043,250 @@ class WebTests(unittest.TestCase):
             self.assertIn(b'id="pal-output"', html)
             self.assertIn(b'/api/pal-output', js)
             self.assertIn(b'576i Native Interlaced (1:1)', js)
+
+    def test_live_core_switch_and_auto_standard_detection(self):
+        import time
+        from hps import fpga_core
+
+        tmp = Path(self.tmp.name)
+        fw = tmp / "fw_live"
+        cdir = fw / "cores"
+        cdir.mkdir(parents=True)
+        for cname, payload in (("ntsc", b"NTSC-RBF"), ("direct480", b"D480-RBF"), ("pal", b"PAL-RBF")):
+            (cdir / f"{cname}.core.rbf").write_bytes(payload)
+        (fw / "SHA256SUMS").write_text(
+            "".join(f"{fpga_core.sha256_file(cdir / f'{n}.core.rbf')}  cores/{n}.core.rbf\n" for n in ("ntsc", "direct480", "pal")),
+            encoding="utf-8",
+        )
+        cfile = tmp / "live_sel"
+        afile = tmp / "live_act"
+        afile.write_text("ntsc\n", encoding="utf-8")
+
+        switches = []
+        steps_seen = []
+        def fake_switch(target, *, on_step=None):
+            switches.append(target)
+            if on_step:
+                on_step("Programming FPGA fabric…")
+                steps_seen.append(target)
+            afile.write_text(f"{target}\n", encoding="utf-8")
+            cfile.write_text(f"{target}\n", encoding="utf-8")
+
+        self.server.core_firmware_dir = fw
+        self.server.core_file = cfile
+        self.server.core_active_file = afile
+        self.server.switch_core_fn = fake_switch
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": self.server.token}
+
+        # 1. Live switch to direct480 updates active core and remembers preferred_ntsc_core='direct480'
+        code, body = self.request("POST", "/api/fpga-core", '{"core":"direct480","apply":"live","sync":true}', headers)
+        self.assertEqual(code, 200, body)
+        st = json.loads(body)
+        self.assertEqual(st["active"], "direct480")
+        self.assertTrue(st["live_switch_supported"])
+        self.assertTrue(st["dual_standard_installed"])
+        self.assertEqual(st["preferred_ntsc_core"], "direct480")
+        self.assertEqual(switches, ["direct480"])
+
+        # 2. Live switch to pal keeps preferred_ntsc_core='direct480'
+        code, body = self.request("POST", "/api/fpga-core", '{"core":"pal","apply":"live","sync":true}', headers)
+        self.assertEqual(code, 200, body)
+        st = json.loads(body)
+        self.assertEqual(st["active"], "pal")
+        self.assertTrue(st["is_pal"])
+        self.assertEqual(st["preferred_ntsc_core"], "direct480")
+
+        # 3. Toggle /api/fpga-auto-standard validates bool and persists
+        self.assertEqual(self.request("POST", "/api/fpga-auto-standard", '{"auto_detect_standard":1}', headers)[0], 400)
+        code, body = self.request("POST", "/api/fpga-auto-standard", '{"auto_detect_standard":false}', headers)
+        self.assertEqual(code, 200)
+        self.assertFalse(json.loads(body)["auto_detect_standard"])
+        self.assertFalse(self.settings.auto_detect_standard)
+
+        # 4. Auto-detect probes only when enabled, and switches PAL -> preferred_ntsc_core ('direct480') after 2 agreeing hits
+        deint_p = self.sysfs_dir / "video_deint"
+        deint_p.write_text("0 0 0 0 0\n")  # unlocked (video_active=False)
+        ntsc_obs = {"standard": "ntsc", "confidence": 0.99, "f_p5_mhz": 7.64, "band_ratio_db": 24.0}
+        self.server.rf_probe_fn = lambda: ntsc_obs
+        self.server.auto_std_ctrl.probe_interval_s = 0.0
+        self.server.auto_std_ctrl.cooldown_s = 0.0
+
+        # Disabled -> no switch
+        self.assertIsNone(self.server.poll_auto_standard())
+        self.assertEqual(switches, ["direct480", "pal"])
+
+        # Re-enable -> 1st probe builds candidate, 2nd probe triggers switch back to direct480!
+        self.request("POST", "/api/fpga-auto-standard", '{"auto_detect_standard":true}', headers)
+        self.assertIsNone(self.server.poll_auto_standard())
+        triggered = self.server.poll_auto_standard()
+        self.assertEqual(triggered, "direct480")
+        # Wait briefly for async switch worker thread
+        deadline = time.monotonic() + 3.0
+        while self.server.fpga_core_info()["switching"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.server.fpga_core_info()["active"], "direct480")
+
+        # 5. Busy error leaves selected core untouched (no false pending_reboot); reboot_required arms core_file
+        def fail_busy(target, *, on_step=None):
+            raise fpga_core.LiveSwitchError("RF capture recording is active", busy=True)
+        self.server.switch_core_fn = fail_busy
+        code, body = self.request("POST", "/api/fpga-core", '{"core":"pal","apply":"live","sync":true}', headers)
+        self.assertEqual(code, 409)
+        self.assertFalse(json.loads(body)["reboot_required"])
+        self.assertFalse(self.server.fpga_core_info()["pending_reboot"])
+
+        def fail_reboot(target, *, on_step=None):
+            raise fpga_core.LiveSwitchError("DMA quarantined", reboot_required=True)
+        self.server.switch_core_fn = fail_reboot
+        code, body = self.request("POST", "/api/fpga-core", '{"core":"pal","apply":"live","sync":true}', headers)
+        self.assertEqual(code, 409)
+        err = json.loads(body)
+        self.assertTrue(err["reboot_required"])
+        self.assertEqual(cfile.read_text(encoding="utf-8").strip(), "pal")
+
+        html = self.request("GET", "/")[1]
+        js = self.request("GET", "/app.js")[1]
+        self.assertIn(b'id="core-switch-btn"', html)
+        self.assertIn(b'id="core-auto-std"', html)
+        self.assertIn(b'/api/fpga-auto-standard', js)
+
+    def test_rf_diagnostics_workbench_endpoint_and_interlocks(self):
+        calls = []
+        fake_payload = {
+            "available": True, "active_std": "ntsc", "lines_aligned": 16, "line_us": 63.556,
+            "spec_max_mhz": 18.0, "elapsed_ms": 48.2,
+            "metrics": {"rms": 160.0, "video_cnr_db": 62.0, "rf_mtf_tilt_db": -16.5, "efm_snr_db": 40.0,
+                        "aud_l_db": 35.0, "aud_r_db": 34.0, "ac3_snr_db": 18.0, "sync_tip_ire": -40.5,
+                        "blank_ire": 0.0, "pedestal_ire": 7.5, "white_peak_ire": 95.0, "burst_pp_ire": 38.0,
+                        "chroma_peak_pct": 85.0, "dropout_pct": 0.02, "pal_v_balance_deg": 0.0, "burst_locked": True},
+            "spec_db": [-60.0] * 256, "wave_min": [0.0] * 320, "wave_mean": [0.0] * 320, "wave_max": [0.0] * 320,
+            "vec_grid_size": 64, "vec_range_ire": 65.0, "vec_max": 12, "vec_pts": [[32, 32, 12]],
+        }
+        def fake_diag(hint):
+            calls.append(hint)
+            return fake_payload
+        self.server.rf_diag_fn = fake_diag
+
+        # 1. Clean snapshot returns 200 with expected scope arrays and standard hint
+        code, body = self.request("GET", "/api/rf-diag")
+        self.assertEqual(code, 200, body)
+        res = json.loads(body)
+        self.assertEqual(res["active_std"], "ntsc")
+        self.assertEqual(calls, ["ntsc"])
+
+        # 2. Core switching and PC replay interlocks return 409 busy without invoking probe
+        self.server._core_switching_event.set()
+        try:
+            code, body = self.request("GET", "/api/rf-diag")
+            self.assertEqual(code, 409)
+            self.assertTrue(json.loads(body)["busy"])
+            self.assertEqual(len(calls), 1)
+        finally:
+            self.server._core_switching_event.clear()
+
+        with patch.object(self.settings, "status", return_value=dict(selected="digital", rf_source=None, state="Running")):
+            code, body = self.request("GET", "/api/rf-diag")
+            self.assertEqual(code, 409)
+            self.assertTrue(json.loads(body)["busy"])
+            self.assertEqual(len(calls), 1)
+
+        # 3. Verify UI includes collapsible Workbench canvases (collapsed by default) & /api/rf-diag wiring
+        html = self.request("GET", "/")[1]
+        js = self.request("GET", "/app.js")[1]
+        self.assertIn(b'id="rf-diag-details"', html)
+        self.assertIn(b'id="cv-spectrum"', html)
+        self.assertIn(b'id="cv-waveform"', html)
+        self.assertIn(b'id="cv-vector"', html)
+        self.assertIn(b'id="rf-diag-ref"', html)
+        self.assertIn(b'id="rf-diag-png"', html)
+        self.assertIn(b'id="rf-adc-span"', html)
+        self.assertIn(b'/api/rf-diag', js)
+        self.assertIn(b'drawAdcAndAdvisor', js)
+
+    def test_video_doc_endpoint_presets_snapshot_and_ui(self):
+        headers = {"Content-Type": "application/json", "X-Endgame-Token": self.server.token}
+        # 1. Unavailable when video_doc sysfs file does not exist
+        self.assertEqual(self.request("POST", "/api/video-doc", '{"doc_mode":2}', headers)[0], 409)
+
+        doc_p = self.sysfs_dir / "video_doc"
+        dnr_p = self.sysfs_dir / "video_dnr"
+        cti_p = self.sysfs_dir / "video_cti"
+        fmwb_p = self.sysfs_dir / "video_fm_wb"
+        doc_p.write_text("1 1 12 4\n")
+        dnr_p.write_text("0 0 0 0 0 0 0 0 0 0\n")
+        cti_p.write_text("0 0\n")
+        fmwb_p.write_text("0 0\n")
+
+        # Validation rejects invalid doc_mode values, bools, and extra keys
+        for bad in ('{"doc_mode":3}', '{"doc_mode":-1}', '{"doc_mode":true}', '{"doc_mode":"1"}', '{}', '{"doc_mode":1,"x":0}'):
+            self.assertEqual(self.request("POST", "/api/video-doc", bad, headers)[0], 400, bad)
+
+        orig_w = Path.write_text
+        def fake_hw_w(p, txt, *a, **kw):
+            if p == doc_p:
+                m = int(txt.strip())
+                return orig_w(p, f"{m} {m} 25 7\n", *a, **kw)
+            if p == dnr_p:
+                y, c, dh, mtf, ire0 = [int(x) for x in txt.strip().split()]
+                return orig_w(p, f"{y} {c} {y} {c} {dh} {dh} {mtf} {mtf} {ire0} {ire0}\n", *a, **kw)
+            if p in (cti_p, fmwb_p):
+                v = int(txt.strip())
+                return orig_w(p, f"{v} {v}\n", *a, **kw)
+            return orig_w(p, txt, *a, **kw)
+
+        with patch.object(Path, "write_text", fake_hw_w):
+            # 2. Direct /api/video-doc switches to Heavy Rot (2) and persists across Settings reload
+            code, body = self.request("POST", "/api/video-doc", '{"doc_mode":2}', headers)
+            self.assertEqual(code, 200, body)
+            st = json.loads(body)
+            self.assertEqual(st, dict(requested=2, applied=2, temp_units=25, spat_units=7))
+            self.assertEqual(self.settings.doc_mode, 2)
+            self.assertEqual(Settings(self.path).doc_mode, 2)
+
+            # 3. Preset mapping: raw -> 0, default -> 1, noisy_clv -> 2, animation -> 1
+            for preset_name, expected_doc in (("raw", 0), ("default", 1), ("noisy_clv", 2), ("animation", 1)):
+                code, pbody = self.request("POST", "/api/video-preset", json.dumps({"preset": preset_name}), headers)
+                self.assertEqual(code, 200, pbody)
+                pres = json.loads(pbody)
+                self.assertEqual(pres["video_doc"]["requested"], expected_doc)
+                self.assertEqual(pres["video_doc"]["applied"], expected_doc)
+                self.assertEqual(self.settings.doc_mode, expected_doc)
+
+            # 4. restore_video_doc restores saved mode after core switch / boot
+            self.settings.save(doc_mode=2)
+            orig_w(doc_p, "1 1 0 0\n")
+            self.server.restore_video_doc()
+            self.assertEqual(doc_p.read_text().strip(), "2 2 25 7")
+
+        # 5. Batched video_snapshot includes video_doc in /api/status
+        snap_p = self.sysfs_dir / "video_snapshot"
+        snap_p.write_text("video_doc=2 2 100 40\nvideo_deint=1 0 0 0 0\n")
+        try:
+            api_st = json.loads(self.request("GET", "/api/status")[1])
+            self.assertEqual(api_st["video_doc"], dict(requested=2, applied=2, temp_units=100, spat_units=40))
+        finally:
+            snap_p.unlink()
+
+        # 6. Verify HTML & JS include DOC selector, health card, and /api/video-doc
+        html = self.request("GET", "/")[1]
+        js = self.request("GET", "/app.js")[1]
+        self.assertIn(b'id="dnr-doc"', html)
+        self.assertIn(b'id="h-doc-card"', html)
+        self.assertIn(b'/api/video-doc', js)
+        self.assertIn(b'showDoc', js)
+
+        # 7. Verify HDMI OSD renders DOC mode badge + Auto-Switch Row 2 notice banner cleanly
+        from hps.osd_renderer import format_osd_rows, render_osd_payload
+        r_nrm = "".join(ch for _, ch in format_osd_rows(None, None, None, None, None, doc={"applied": 1})[0])
+        r_hvy = "".join(ch for _, ch in format_osd_rows(None, None, None, None, None, doc={"applied": 2})[0])
+        r_off = "".join(ch for _, ch in format_osd_rows(None, None, None, None, None, doc={"applied": 0})[0])
+        self.assertIn("DOC:NRM", r_nrm)
+        self.assertIn("DOC:HVY", r_hvy)
+        self.assertIn("DOC:OFF", r_off)
+        osd_p = render_osd_payload(None, None, None, None, None, doc={"applied": 2}, notice="AUTO-SWITCH -> PAL 720p/576p")
+        osd_lines = osd_p.splitlines()
+        self.assertIn("DOC:HVY", osd_lines[0][1::2])
+        self.assertIn("AUTO-SWITCH -> PAL 720p/576p", osd_lines[2][1::2])
+        self.assertTrue(osd_lines[2].startswith("7 "))  # bg_en=1 + CYAN=3 -> '7'
 
 if __name__ == "__main__": unittest.main()

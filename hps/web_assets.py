@@ -67,9 +67,33 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 .audio-pill{padding:.12rem .5rem;border-radius:999px;background:#131d27;border:1px solid #2b3c4b;color:var(--text)}
 .audio-pill.ok{border-color:#3b7a6c;color:var(--accent)}
 .audio-pill.warn{border-color:#8a6630;color:#f2b866}
+.audio-pill.crit{border-color:#9e3c3c;color:#ff8484;background:#261315}
+.adc-bar-wrap{margin-top:.7rem;padding:.6rem .75rem;background:#0c131a;border:1px solid #2b3c4b;border-radius:10px}
+.adc-bar-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.4rem;font-size:.8rem;color:var(--muted);margin-bottom:.4rem}
+.adc-bar-head span:last-child{color:var(--text);font-variant-numeric:tabular-nums;font-weight:600}
+.adc-track{position:relative;height:12px;background:#070c11;border:1px solid #253646;border-radius:999px;overflow:hidden}
+.adc-sweet{position:absolute;top:0;bottom:0;left:7.5%;right:7.5%;border-left:1px dashed rgba(152,226,210,.35);border-right:1px dashed rgba(152,226,210,.35);pointer-events:none}
+.adc-span{position:absolute;top:1px;bottom:1px;left:50%;width:0%;border-radius:999px;background:#4ee094;transition:left .15s,width .15s,background .15s}
+.adc-span.warn{background:#f2b866}.adc-span.crit{background:#ef6c6c}
 .reboot-box{margin-top:.75rem;padding:.7rem .8rem;background:#261e13;border:1px solid #8a6630;border-radius:8px}
 .reboot-box p{color:#f2b866;font-size:.88rem;margin:0 0 .55rem}
 .btn-warn{background:#f2b866;color:#231707}
+.diag-full{grid-column:1/-1}
+#rf-diag-details{border-top:none;margin-top:0;padding-top:0}
+.diag-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.6rem;list-style:none}
+.diag-head::-webkit-details-marker{display:none}
+.diag-head h2{margin:0}
+.diag-head h2::before{content:"▸";display:inline-block;margin-right:.45rem;color:var(--accent);font-size:.92em;transition:transform .15s}
+#rf-diag-details[open] .diag-head h2::before{transform:rotate(90deg)}
+.diag-controls{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem}
+.diag-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:.85rem;margin-top:.9rem}
+.scope-box{padding:.7rem;background:#0c131a;border:1px solid #2b3c4b;border-radius:10px;min-width:0}
+.scope-title{display:flex;align-items:center;justify-content:space-between;gap:.4rem;font-size:.84rem;font-weight:650;color:var(--text);margin-bottom:.45rem}
+.scope-title span:last-child{font-weight:500;color:var(--muted);font-variant-numeric:tabular-nums;font-size:.78rem}
+.scope-cv{display:block;width:100%;height:185px;background:#070c11;border:1px solid #1e2d3b;border-radius:6px}
+.scope-cv-sq{display:block;width:100%;max-width:250px;aspect-ratio:1/1;margin:0 auto;background:#070c11;border:1px solid #1e2d3b;border-radius:6px}
+.scope-pills{display:flex;flex-wrap:wrap;gap:.35rem;margin-top:.5rem;font-size:.76rem}
+@media(min-width:56rem){.diag-grid{grid-template-columns:minmax(0,1.25fr) minmax(0,1.25fr) minmax(0,.9fr)}}
 @media(min-width:48rem){.layout{grid-template-columns:minmax(0,1.25fr) minmax(0,1fr)}}
 @media(max-width:30rem){.control select,.control input[type=text]{flex:1 1 10rem}.setting select{width:100%}}
 </style><main><h1>ld-endgame</h1><div class="layout">
@@ -91,6 +115,7 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <div class="health-card"><div class="health-lbl">Y/C alignment</div><div id="h-yc" class="health-val">—</div><div id="h-yc-sub" class="health-sub muted">Waiting</div></div>
 <div class="health-card"><div class="health-lbl">RF audio cancel</div><div id="h-rfsic" class="health-val">—</div><div id="h-rfsic-sub" class="health-sub muted">Waiting</div></div>
 <div class="health-card" id="h-do-card" hidden><div class="health-lbl">RF dropouts</div><div id="h-do" class="health-val">—</div><div id="h-do-sub" class="health-sub muted">Waiting</div></div>
+<div class="health-card" id="h-doc-card" hidden><div class="health-lbl">DOC rescued</div><div id="h-doc" class="health-val">—</div><div id="h-doc-sub" class="health-sub muted">Waiting</div></div>
 <div class="health-card" id="h-ped-card" hidden><div class="health-lbl">Black floor · AVI</div><div id="h-ped" class="health-val">—</div><div id="h-ped-sub" class="health-sub muted">Waiting</div></div>
 </div>
 <div class="spark-wrap"><div class="spark-head"><span class="spark-legend"><span><i class="dot dot-noise"></i>Noise (IRE)</span><span><i class="dot dot-rho"></i>|RF tilt| (dB)</span></span><span id="h-range">60s window</span></div>
@@ -146,6 +171,9 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <div class="setting"><label for="dnr-dehalo">De-Halo (edge ringing)</label>
 <select id="dnr-dehalo" disabled><option value="0">Off</option><option value="1">Low</option>
 <option value="2">Medium</option><option value="3">High</option></select></div>
+<div class="setting" id="doc-setting" hidden><label for="dnr-doc">Dropout concealment (3D + Spatial ELA)</label>
+<select id="dnr-doc" disabled><option value="0">Off (Bypass)</option><option value="1">Normal (3D + Spatial ELA, Default)</option><option value="2">Heavy Rot (Wide 3D + Shallow ELA)</option></select>
+<p id="doc-status" class="feedback" role="status"></p></div>
 <div class="setting"><label for="dnr-rf-mtf">RF MTF profile</label>
 <select id="dnr-rf-mtf" disabled><option value="0">Balanced (Default)</option><option value="1">Outer CLV</option></select></div>
 <div class="setting" id="rf-eq-setting" hidden><label for="dnr-rf-eq">RF dispersion EQ (burst 3-tone)</label>
@@ -172,8 +200,14 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <label for="core-select" style="margin-top:.75rem">Selected FPGA core</label>
 <select id="core-select" disabled><option value="ntsc">NTSC 720p HD (Default)</option></select>
 <p id="core-summary" class="hint"></p>
+<div id="core-switch-wrap" class="setting" hidden style="margin-top:.6rem">
+<button type="button" id="core-switch-btn" disabled>Switch core (~3 s)</button>
+<p id="core-switch-msg" class="hint" style="margin:.45rem 0 0"></p></div>
 <div id="core-reboot-wrap" class="reboot-box" hidden><p id="core-reboot-msg">Cold reboot required to load selected FPGA core safely before DMA drivers bind.</p>
 <button type="button" id="core-reboot-btn" class="btn-warn" disabled>Reboot &amp; load core</button></div>
+<div id="core-auto-wrap" class="setting" hidden style="margin-top:.75rem">
+<label class="check"><input type="checkbox" id="core-auto-std" disabled>Auto-detect NTSC / PAL LaserDisc</label>
+<p id="core-auto-status" class="hint" style="margin:.35rem 0 0"></p></div>
 <p id="core-status" class="feedback" role="status"></p></section>
 <section id="video-section" hidden><h2>HDMI output</h2>
 <div id="rate-setting" hidden><label for="video-rate">Frame rate</label><select id="video-rate" disabled>
@@ -255,7 +289,32 @@ input[type=checkbox]{width:1.2rem;height:1.2rem;accent-color:var(--accent)}
 <label for="ethadc-ip">Receiver IPv4 address</label>
 <div class="control"><input id="ethadc-ip" type="text" spellcheck="false" autocomplete="off" placeholder="192.168.1.100">
 <button id="ethadc-save" disabled>Apply</button></div></form>
-<p id="ethadc-status" class="feedback" role="status"></p><p class="hint">Live ADC RF uses UDP port 5000.</p></section></div></div></main>
+<p id="ethadc-status" class="feedback" role="status"></p><p class="hint">Live ADC RF uses UDP port 5000.</p></section></div>
+<section id="rf-diag-section" class="diag-full">
+<details id="rf-diag-details"><summary class="diag-head"><h2>RF Diagnostics Workbench (Spectrum · Waveform · Vectorscope)</h2><span id="rf-diag-badge" class="preset-tag">Paused</span></summary>
+<div class="diag-controls" style="margin-top:.75rem">
+<button type="button" id="rf-diag-snap" class="btn-compact">Single Snapshot</button>
+<button type="button" id="rf-diag-live" class="btn-compact">Start Live (2 Hz)</button>
+<button type="button" id="rf-diag-ref" class="btn-compact" disabled>Hold Ref</button>
+<button type="button" id="rf-diag-png" class="btn-compact" disabled>Save Scope PNG</button>
+<span id="rf-diag-status" class="hint" style="margin:0">Paused — zero CPU &amp; zero RF capture overhead when closed.</span>
+</div>
+<div class="adc-bar-wrap" id="rf-adc-wrap" hidden>
+<div class="adc-bar-head"><span>Domesday 10-bit ADC Headroom (0–1023)</span><span id="rf-adc-meta">—</span></div>
+<div class="adc-track"><div class="adc-sweet" title="Recommended 55–85% full-scale RF swing"></div><div id="rf-adc-span" class="adc-span"></div></div>
+<div id="rf-diag-advisor" class="scope-pills"></div>
+</div>
+<div class="diag-grid">
+<div class="scope-box"><div class="scope-title"><span>RF Spectrum (0–18 MHz)</span><span id="sc-spec-meta">—</span></div>
+<canvas id="cv-spectrum" class="scope-cv" width="420" height="185"></canvas>
+<div class="scope-pills" id="sc-spec-pills"></div></div>
+<div class="scope-box"><div class="scope-title"><span>Horizontal Line Waveform (IRE)</span><span id="sc-wave-meta">—</span></div>
+<canvas id="cv-waveform" class="scope-cv" width="420" height="185"></canvas>
+<div class="scope-pills" id="sc-wave-pills"></div></div>
+<div class="scope-box"><div class="scope-title"><span>Chroma Vectorscope</span><span id="sc-vec-meta">—</span></div>
+<canvas id="cv-vector" class="scope-cv-sq" width="240" height="240"></canvas>
+<div class="scope-pills" id="sc-vec-pills"></div></div>
+</div></details></section></div></main>
 <script src="/app.js"></script></html>"""
 JS = """let token, sourceDirty=false, savingSource=false, refreshVersion=0;
 const el=id=>document.getElementById(id);
@@ -311,22 +370,23 @@ el('rf-correction').addEventListener('change',async()=>{
   finally{correctionRevision++;correctionBusy=false;box.disabled=!token;}
 });
 let dnrBusy=false, dnrRevision=0, lastIre0Auto=false, lastHealth=null;
-let lastDnr=null, lastCti=null, lastRfEq=null, lastFmWb=null, lastPhase2=null;
+let lastDnr=null, lastCti=null, lastDoc=null, lastRfEq=null, lastFmWb=null, lastPhase2=null;
 let presetBusy=false;
 const PRESETS={
-  default:{label:'Default',dnr_y:1,dnr_c:2,dehalo:3,cti:2,rf_mtf:0,rf_eq:'auto',fm_wb:1,rfsic:1,yc_align:1,asym_iq:1,cfl:1,b5_wiener:1},
-  noisy_clv:{label:'Noisy CLV',dnr_y:2,dnr_c:3,dehalo:3,cti:2,rf_mtf:1,rf_eq:'auto',fm_wb:0,rfsic:1,yc_align:1,asym_iq:1,cfl:1,b5_wiener:1},
-  animation:{label:'Animation',dnr_y:1,dnr_c:2,dehalo:2,cti:3,rf_mtf:0,rf_eq:'auto',fm_wb:1,rfsic:1,yc_align:1,asym_iq:1,cfl:1,b5_wiener:1},
-  raw:{label:'Pure Raw',dnr_y:0,dnr_c:0,dehalo:0,cti:0,rf_mtf:0,rf_eq:'off',fm_wb:1,rfsic:0,yc_align:0,asym_iq:0,cfl:0,b5_wiener:0}
+  default:{label:'Default',dnr_y:1,dnr_c:2,dehalo:3,cti:2,doc_mode:1,rf_mtf:0,rf_eq:'auto',fm_wb:1,rfsic:1,yc_align:1,asym_iq:1,cfl:1,b5_wiener:1},
+  noisy_clv:{label:'Noisy CLV',dnr_y:2,dnr_c:3,dehalo:3,cti:2,doc_mode:2,rf_mtf:1,rf_eq:'auto',fm_wb:0,rfsic:1,yc_align:1,asym_iq:1,cfl:1,b5_wiener:1},
+  animation:{label:'Animation',dnr_y:1,dnr_c:2,dehalo:2,cti:3,doc_mode:1,rf_mtf:0,rf_eq:'auto',fm_wb:1,rfsic:1,yc_align:1,asym_iq:1,cfl:1,b5_wiener:1},
+  raw:{label:'Pure Raw',dnr_y:0,dnr_c:0,dehalo:0,cti:0,doc_mode:0,rf_mtf:0,rf_eq:'off',fm_wb:1,rfsic:0,yc_align:0,asym_iq:0,cfl:0,b5_wiener:0}
 };
 const presetIds=['preset-default','preset-noisy_clv','preset-animation','preset-raw'];
 function updatePresetHighlight(){
-  const enabled=Boolean(lastDnr)&&Boolean(token)&&!presetBusy&&!dnrBusy&&!ctiBusy&&!rfEqBusy&&!fmWbBusy&&!p2Busy;
+  const enabled=Boolean(lastDnr)&&Boolean(token)&&!presetBusy&&!dnrBusy&&!ctiBusy&&!docBusy&&!rfEqBusy&&!fmWbBusy&&!p2Busy;
   let matched=null;
   if(lastDnr){
     for(const [k,p] of Object.entries(PRESETS)){
       if(lastDnr.y_requested!==p.dnr_y||lastDnr.c_requested!==p.dnr_c||(lastDnr.dehalo_requested||0)!==p.dehalo||(lastDnr.rf_mtf_requested||0)!==p.rf_mtf)continue;
       if(lastCti&&lastCti.requested!==p.cti)continue;
+      if(lastDoc&&lastDoc.requested!==p.doc_mode)continue;
       if(lastRfEq&&(lastRfEq.mode||'off')!==p.rf_eq)continue;
       if(lastFmWb&&lastFmWb.requested!==p.fm_wb)continue;
       if(lastPhase2&&((!isPalCore(activeCore)&&lastPhase2.rfsic!==p.rfsic)||lastPhase2.yc_align!==p.yc_align||lastPhase2.asym_iq!==p.asym_iq||lastPhase2.cfl!==p.cfl||lastPhase2.b5_wiener!==p.b5_wiener))continue;
@@ -342,7 +402,7 @@ function updatePresetHighlight(){
   el('preset-active').textContent=matched?PRESETS[matched].label:'Custom';
 }
 async function applyPreset(name){
-  presetBusy=true;dnrRevision++;ctiRevision++;rfEqRevision++;fmWbRevision++;p2Revision++;
+  presetBusy=true;dnrRevision++;ctiRevision++;docRevision++;rfEqRevision++;fmWbRevision++;p2Revision++;
   updatePresetHighlight();
   el('preset-status').textContent='Applying '+PRESETS[name].label+'…';
   let res=null;
@@ -355,15 +415,16 @@ async function applyPreset(name){
     el('preset-status').textContent=PRESETS[name].label+' preset applied.';
   }catch(e){el('preset-status').textContent='Could not apply picture preset.';}
   finally{
-    presetBusy=false;dnrRevision++;ctiRevision++;rfEqRevision++;fmWbRevision++;p2Revision++;
+    presetBusy=false;dnrRevision++;ctiRevision++;docRevision++;rfEqRevision++;fmWbRevision++;p2Revision++;
     if(res){
       if(res.video_dnr)lastDnr=res.video_dnr;
       if(res.video_cti)lastCti=res.video_cti;
+      if(res.video_doc)lastDoc=res.video_doc;
       if(res.video_rf_eq)lastRfEq=res.video_rf_eq;
       if(res.video_fm_wb)lastFmWb=res.video_fm_wb;
       if(res.video_phase2)lastPhase2=res.video_phase2;
     }
-    showDnr(lastDnr);showCti(lastCti);showRfEq(lastRfEq);showFmWb(lastFmWb);showPhase2(lastPhase2);
+    showDnr(lastDnr);showCti(lastCti);showDoc(lastDoc);showRfEq(lastRfEq);showFmWb(lastFmWb);showPhase2(lastPhase2);
   }
 }
 for(const id of presetIds)el(id).addEventListener('click',()=>applyPreset(el(id).dataset.preset));
@@ -457,6 +518,30 @@ el('dnr-cti').addEventListener('change',async()=>{
     showCti(await r.json());
   }catch(e){el('cti-status').textContent='Could not apply chroma edge setting.';}
   finally{ctiRevision++;ctiBusy=false;sel.disabled=!token;updatePresetHighlight();}
+});
+let docBusy=false, docRevision=0;
+function showDoc(state){
+  lastDoc=state;
+  el('doc-setting').hidden=!state;
+  const sel=el('dnr-doc');
+  sel.disabled=!state||!token||docBusy||presetBusy;
+  if(!state){updatePresetHighlight();return;}
+  sel.value=String(state.requested);
+  const lbl=['Off (Bypass)','Normal (3D + Spatial ELA)','Heavy Rot (Wide 3D + Shallow ELA)'];
+  el('doc-status').textContent=state.requested!==state.applied?'Switching at the next field boundary…':(lbl[state.applied]||'Active');
+  updatePresetHighlight();
+}
+el('dnr-doc').addEventListener('change',async()=>{
+  const sel=el('dnr-doc');
+  docRevision++;docBusy=true;el('preset-status').textContent='';sel.disabled=true;
+  try{
+    const r=await fetch('/api/video-doc',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({doc_mode:Number(sel.value)})});
+    if(!r.ok)throw Error();
+    showDoc(await r.json());
+  }catch(e){el('doc-status').textContent='Could not apply dropout concealment mode.';}
+  finally{docRevision++;docBusy=false;sel.disabled=!token;updatePresetHighlight();}
 });
 let rfEqBusy=false, rfEqRevision=0;
 function showRfEq(state){
@@ -590,10 +675,10 @@ function drawSparkline(){
   el('h-range').textContent=`0–${maxNoise.toFixed(1)} IRE · 0–${maxRho.toFixed(0)} dB`;
 }
 function showSignalHealth(s){
-  const eq=s.video_rf_eq, p2=s.video_phase2, vh=s.video_health, dh=s.disc_health;
+  const eq=s.video_rf_eq, p2=s.video_phase2, vh=s.video_health, dh=s.disc_health, vd=s.video_doc;
   lastHealth=vh||null;
-  el('health-section').hidden=!eq&&!p2&&!vh;
-  if(!eq&&!p2&&!vh)return;
+  el('health-section').hidden=!eq&&!p2&&!vh&&!vd;
+  if(!eq&&!p2&&!vh&&!vd)return;
   const nVal=el('h-noise'), nSub=el('h-noise-sub');
   if(p2){
     const yOn=Boolean(s.video_dnr&&s.video_dnr.y_requested!==0);
@@ -646,6 +731,28 @@ function showSignalHealth(s){
       dSub.className='health-sub muted';
     }
   }else{doCard.hidden=true;}
+  const docCard=el('h-doc-card');
+  if(vd){
+    docCard.hidden=false;
+    const rVal=el('h-doc'), rSub=el('h-doc-sub');
+    const modeName=['Off','Normal','Heavy Rot'][vd.applied]||'Normal';
+    if(vd.applied===0){
+      rVal.textContent='Bypass (Off)';
+      rSub.textContent='3D + Spatial ELA disabled';
+      rSub.className='health-sub muted';
+    }else if(dh&&dh.samples>0){
+      const tp=Number(dh.doc_temp_px_per_sec||0), sp=Number(dh.doc_spat_px_per_sec||0);
+      rVal.textContent=`${Math.round(tp)} T · ${Math.round(sp)} S px/s`;
+      const pct=(dh.doc_temp_pct!==null&&dh.doc_temp_pct!==undefined)?`${dh.doc_temp_pct.toFixed(0)}% 3D`:'0 rescued';
+      const tot=(dh.doc_total_temp_px||0)+(dh.doc_total_spat_px||0);
+      rSub.textContent=`${modeName} · ${pct} · ${tot} px total`;
+      rSub.className='health-sub'+(sp>500?' warn':tot>0?'':' muted');
+    }else{
+      rVal.textContent=`${vd.temp_units*16} T · ${vd.spat_units*16} S px`;
+      rSub.textContent=`${modeName} · Collecting…`;
+      rSub.className='health-sub muted';
+    }
+  }else{docCard.hidden=true;}
   if(vh){
     pedCard.hidden=false;
     const pVal=el('h-ped'), pSub=el('h-ped-sub');
@@ -846,7 +953,7 @@ function showLipSync(s,rev){
   st.textContent=ms===0?'Default A/V sync (0 ms).':'Audio shifted '+(ms>0?'+'+ms+' ms later':ms+' ms earlier')+' (live).';
 }
 let zoomBusy=false, zoomRevision=0, zoomError='', zoomDragging=false;
-let activeCore='ntsc', coreBusy=false, coreRevision=0, coreError='', rebootWaitingTarget='';
+let activeCore='ntsc', coreBusy=false, coreRevision=0, coreError='', rebootWaitingTarget='', coreDraft='', coreLiveSupported=false, coreLiveFastPoll=null;
 function isPalCore(n){return n==='pal'||n==='pal_direct576'||(typeof n==='string'&&n.startsWith('pal_'));}
 function applyCoreLabels(){
   const isPal=isPalCore(activeCore);
@@ -861,12 +968,16 @@ function applyCoreLabels(){
 }
 function showCore(c){
   const sec=el('core-section');
-  if(!c||!Array.isArray(c.installed)||(c.installed.length<=1&&!c.pending_reboot&&c.active==='ntsc'&&!rebootWaitingTarget)){sec.hidden=true;activeCore=(c&&c.active)||'ntsc';applyCoreLabels();return;}
+  if(!c||!Array.isArray(c.installed)||(c.installed.length<=1&&!c.pending_reboot&&c.active==='ntsc'&&!rebootWaitingTarget&&!c.switching)){sec.hidden=true;activeCore=(c&&c.active)||'ntsc';applyCoreLabels();return;}
   sec.hidden=false;
+  const prevActive=activeCore;
   activeCore=c.active||'ntsc';
   applyCoreLabels();
   if(rebootWaitingTarget&&c.active===rebootWaitingTarget){rebootWaitingTarget='';coreError='';}
-  el('core-active-tag').textContent=c.active_label||c.active;
+  if(c.switching&&!coreLiveFastPoll){coreLiveFastPoll=setInterval(refresh,500);}
+  else if(!c.switching&&coreLiveFastPoll){clearInterval(coreLiveFastPoll);coreLiveFastPoll=null;}
+  if(prevActive!==activeCore&&!c.switching){coreDraft='';}
+  el('core-active-tag').textContent=c.switching?('Switching → '+(c.switching_target||'')+'…'):(c.active_label||c.active);
   const sel=el('core-select'), list=Array.isArray(c.cores)?c.cores:[];
   const sig=list.map(x=>x.name+':'+(x.label||x.name)).join('|');
   if(sel.dataset.sig!==sig){
@@ -878,33 +989,96 @@ function showCore(c){
       sel.appendChild(o);
     }
   }
-  sel.value=c.selected||c.active;
-  sel.disabled=!token||coreBusy||Boolean(rebootWaitingTarget);
+  const liveOk=Boolean(c.live_switch_supported);
+  coreLiveSupported=liveOk;
+  const desiredVal=coreDraft||(c.switching&&c.switching_target)||c.selected||c.active;
+  sel.value=list.some(x=>x.name===desiredVal)?desiredVal:activeCore;
+  sel.disabled=!token||coreBusy||Boolean(c.switching)||Boolean(rebootWaitingTarget);
   const chosen=list.find(x=>x.name===sel.value);
   el('core-summary').textContent=(chosen&&chosen.summary)||'';
+  const wantDiff=sel.value&&sel.value!==activeCore;
+  const sWrap=el('core-switch-wrap'), sBtn=el('core-switch-btn'), sMsg=el('core-switch-msg');
   const rWrap=el('core-reboot-wrap'), rBtn=el('core-reboot-btn');
-  rWrap.hidden=!c.pending_reboot&&!rebootWaitingTarget;
-  rBtn.disabled=!token||coreBusy||Boolean(rebootWaitingTarget);
+  const needReboot=Boolean(rebootWaitingTarget)||Boolean(c.reboot_required)||(!liveOk&&Boolean(c.pending_reboot));
+  sWrap.hidden=!(liveOk&&!needReboot&&(wantDiff||Boolean(c.switching)));
+  sBtn.disabled=!token||coreBusy||Boolean(c.switching)||!wantDiff;
+  sBtn.textContent=c.switching?'Switching live…':'Switch core (~3 s)';
+  sMsg.textContent=c.switching?(c.switching_step||'Reconfiguring FPGA fabric…'):(wantDiff?('Live switch to '+(chosen&&chosen.label||sel.value)+' without rebooting (~3 s).'):'');
+  rWrap.hidden=!needReboot;
+  rBtn.disabled=!token||coreBusy||Boolean(c.switching)||Boolean(rebootWaitingTarget);
   if(rebootWaitingTarget){
     el('core-reboot-msg').textContent='Rebooting DE25-Nano (~20 s)… waiting for '+rebootWaitingTarget+' core to come online.';
-  }else if(c.pending_reboot){
-    el('core-reboot-msg').textContent='Armed '+(c.selected_label||c.selected)+' for next cold boot. Active core remains '+(c.active_label||c.active)+' until reboot.';
+  }else if(needReboot){
+    el('core-reboot-msg').textContent=c.switch_error?(c.switch_error+' Cold reboot required.'):('Armed '+(c.selected_label||c.selected)+' for next cold boot. Active core remains '+(c.active_label||c.active)+' until reboot.');
   }
-  el('core-status').textContent=coreError||(rebootWaitingTarget?'Reconnecting automatically…':(c.pending_reboot?'':'Active FPGA core: '+(c.active_label||c.active)+'.'));
+  const aWrap=el('core-auto-wrap'), aChk=el('core-auto-std'), aSt=el('core-auto-status');
+  aWrap.hidden=!(c.dual_standard_installed&&liveOk);
+  if(!aWrap.hidden){
+    aChk.checked=Boolean(c.auto_detect_standard);
+    aChk.disabled=!token||coreBusy||Boolean(c.switching)||Boolean(rebootWaitingTarget);
+    const prefN=c.preferred_ntsc_core==='direct480'?'Direct 480p/480i':'NTSC 720p HD';
+    let aTxt='NTSC target: '+prefN+'. ';
+    if(!c.auto_detect_standard){aTxt+='Auto-detection paused.';}
+    else if(c.last_detected_standard){
+      const p=c.last_probe;
+      aTxt+='Detected: '+c.last_detected_standard.toUpperCase()+(p&&p.f_p5_mhz?(' ('+p.f_p5_mhz.toFixed(2)+' MHz sync)'):'')+'.';
+    }else{aTxt+='Watching for NTSC / PAL disc changes.';}
+    if(c.last_auto_message){aTxt+=' '+c.last_auto_message+'.';}
+    aSt.textContent=aTxt;
+  }
+  const stErr=coreError||c.switch_error||'';
+  el('core-status').textContent=stErr||(c.switching?(c.switching_step||'Switching FPGA core…'):(rebootWaitingTarget?'Reconnecting automatically…':(wantDiff?'':'Active FPGA core: '+(c.active_label||c.active)+'.')));
 }
 el('core-select').addEventListener('change',async()=>{
   const want=el('core-select').value;
+  coreDraft=want;coreError='';
+  // If live switch is available, wait for the confirmation button so mobile taps never interrupt playback;
+  // otherwise arm immediately for cold boot as before.
+  if(!coreLiveSupported){
+    coreRevision++;coreBusy=true;
+    el('core-select').disabled=true;el('core-status').textContent='Verifying SHA-256 & arming FPGA core…';
+    try{
+      const r=await fetch('/api/fpga-core',{method:'POST',
+        headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+        body:JSON.stringify({core:want})});
+      const body=await r.json().catch(()=>({}));
+      if(!r.ok)throw Error(body.error||'Could not select FPGA core.');
+      coreDraft='';showCore(body);
+    }catch(e){coreError=e.message||'Could not select FPGA core.';el('core-status').textContent=coreError;}
+    finally{coreRevision++;coreBusy=false;el('core-select').disabled=!token||Boolean(rebootWaitingTarget);}
+    return;
+  }
+  refresh();
+});
+el('core-switch-btn').addEventListener('click',async()=>{
+  const want=el('core-select').value;
+  if(!want||want===activeCore)return;
   coreRevision++;coreBusy=true;coreError='';
-  el('core-select').disabled=true;el('core-status').textContent='Verifying SHA-256 & arming FPGA core…';
+  el('core-switch-btn').disabled=true;el('core-select').disabled=true;
+  el('core-status').textContent='Starting live FPGA switch to '+want+'…';
   try{
     const r=await fetch('/api/fpga-core',{method:'POST',
       headers:{'Content-Type':'application/json','X-Endgame-Token':token},
-      body:JSON.stringify({core:want})});
+      body:JSON.stringify({core:want,apply:'live'})});
     const body=await r.json().catch(()=>({}));
-    if(!r.ok)throw Error(body.error||'Could not select FPGA core.');
+    if(!r.ok)throw Error(body.error||'Could not start live FPGA switch.');
+    coreDraft='';showCore(body);
+    setTimeout(refresh,400);
+  }catch(e){coreError=e.message||'Could not switch FPGA core.';el('core-status').textContent=coreError;refresh();}
+  finally{coreRevision++;coreBusy=false;}
+});
+el('core-auto-std').addEventListener('change',async()=>{
+  const want=el('core-auto-std').checked;
+  coreRevision++;coreBusy=true;coreError='';el('core-auto-std').disabled=true;
+  try{
+    const r=await fetch('/api/fpga-auto-standard',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Endgame-Token':token},
+      body:JSON.stringify({auto_detect_standard:want})});
+    const body=await r.json().catch(()=>({}));
+    if(!r.ok)throw Error(body.error||'Could not update auto-detect setting.');
     showCore(body);
-  }catch(e){coreError=e.message||'Could not select FPGA core.';el('core-status').textContent=coreError;}
-  finally{coreRevision++;coreBusy=false;el('core-select').disabled=!token||Boolean(rebootWaitingTarget);}
+  }catch(e){coreError=e.message||'Could not update auto-detect setting.';el('core-status').textContent=coreError;}
+  finally{coreRevision++;coreBusy=false;el('core-auto-std').disabled=!token;}
 });
 el('core-reboot-btn').addEventListener('click',async()=>{
   if(!confirm('Reboot DE25-Nano now to load the selected FPGA core?'))return;
@@ -1228,7 +1402,7 @@ el('reset-bwdif').addEventListener('click',async()=>{
   }catch(e){el('notice').textContent='Could not reset BWDIF fallback counter.';}
   finally{deintRevision++;deintBusy=false;btn.disabled=!token;}
 });
-async function refresh(){const request=++refreshVersion,versions=controls.map(c=>c.revision()),revision=correctionRevision,dnrRev=dnrRevision,ctiRev=ctiRevision,rfEqRev=rfEqRevision,fmWbRev=fmWbRevision,p2Rev=p2Revision,ac3Rev=ac3OutRevision,dtsRev=dtsOutRevision,cxRev=cxRevision,chRev=chRevision,lsRev=lsRevision,zRev=zoomRevision,cRev=coreRevision,deintRev=deintRevision,osdRev=osdRevision,ccRev=ccRevision,emRev=edgeMaskRevision,wssRev=wssRevision;try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error();
+async function refresh(){const request=++refreshVersion,versions=controls.map(c=>c.revision()),revision=correctionRevision,dnrRev=dnrRevision,ctiRev=ctiRevision,docRev=docRevision,rfEqRev=rfEqRevision,fmWbRev=fmWbRevision,p2Rev=p2Revision,ac3Rev=ac3OutRevision,dtsRev=dtsOutRevision,cxRev=cxRevision,chRev=chRevision,lsRev=lsRevision,zRev=zoomRevision,cRev=coreRevision,deintRev=deintRevision,osdRev=osdRevision,ccRev=ccRevision,emRev=edgeMaskRevision,wssRev=wssRevision;try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error();
 const s=await r.json();if(request!==refreshVersion)return;token=s.token;showCpu(s.cpu_percent);
 if(!coreBusy&&cRev===coreRevision)showCore(s.fpga_core);
 controls.forEach((c,i)=>c.show(s,versions[i]));
@@ -1246,6 +1420,7 @@ showAudioTelemetry(s.audio_telemetry);
 if(!correctionBusy&&revision===correctionRevision)showCorrection(s.rf_correction);
 if(!presetBusy&&!dnrBusy&&dnrRev===dnrRevision)showDnr(s.video_dnr,s.ire0_auto);
 if(!presetBusy&&!ctiBusy&&ctiRev===ctiRevision)showCti(s.video_cti);
+if(!presetBusy&&!docBusy&&docRev===docRevision)showDoc(s.video_doc);
 if(!presetBusy&&!rfEqBusy&&rfEqRev===rfEqRevision)showRfEq(s.video_rf_eq);
 if(!presetBusy&&!fmWbBusy&&fmWbRev===fmWbRevision)showFmWb(s.video_fm_wb);
 if(!presetBusy&&!p2Busy&&p2Rev===p2Revision)showPhase2(s.video_phase2);
@@ -1261,8 +1436,8 @@ el('selected').textContent=s.selected?(s.selected==='digital'?'Digital':s.select
 el('vbi').textContent=s.vbi?s.vbi.summary:'Unavailable';
 el('state').textContent=s.state;for(const k of ['analog','digital','ac3','dts'])el(k).textContent=(s.sources[k]&&s.sources[k].reason)||'Unknown';
 el('notice').textContent=s.switching_available?s.message:'Playback status is unavailable. Audio preferences can still be saved.';}catch(e){if(request!==refreshVersion)return;token=null;showCpu({});
-for(const id of ['preference','save','ac3-output','dts-output','analog-cx','analog-channel','lip-sync','lip-sync-reset','resampler','analog-resampler','ethadc-save','core-select','core-reboot-btn','video-rate','video-zoom','zoom-vshift','zoom-vshift-reset','d480-scan','d480-hmode','d480-aspect','video-auto-squeeze','video-edge-mask','rf-correction','preset-default','preset-noisy_clv','preset-animation','preset-raw','dnr-y','dnr-c','dnr-cti','dnr-dehalo','dnr-rf-mtf','dnr-rf-eq','dnr-fm-wb','p2-rfsic','p2-yc-align','p2-asym-iq','p2-cfl','p2-b5-wiener','dnr-ire0','reset-bwdif','reset-health','video-osd','video-cc'])el(id).disabled=true;
-for(const id of ['ac3-output-status','dts-output-status','analog-cx-status','analog-channel-status','lip-sync-status','resampler-status','analog-resampler-status','video-status','zoom-status','wss-status','edge-mask-status','ethadc-status','correction-status','preset-status','dnr-status','cti-status','rf-eq-status','fm-wb-status','phase2-status','osd-status','cc-status'])el(id).textContent='Status unavailable.';
+for(const id of ['preference','save','ac3-output','dts-output','analog-cx','analog-channel','lip-sync','lip-sync-reset','resampler','analog-resampler','ethadc-save','core-select','core-switch-btn','core-reboot-btn','core-auto-std','video-rate','video-zoom','zoom-vshift','zoom-vshift-reset','d480-scan','d480-hmode','d480-aspect','video-auto-squeeze','video-edge-mask','rf-correction','preset-default','preset-noisy_clv','preset-animation','preset-raw','dnr-y','dnr-c','dnr-cti','dnr-dehalo','dnr-doc','dnr-rf-mtf','dnr-rf-eq','dnr-fm-wb','p2-rfsic','p2-yc-align','p2-asym-iq','p2-cfl','p2-b5-wiener','dnr-ire0','reset-bwdif','reset-health','video-osd','video-cc'])el(id).disabled=true;
+for(const id of ['ac3-output-status','dts-output-status','analog-cx-status','analog-channel-status','lip-sync-status','resampler-status','analog-resampler-status','video-status','zoom-status','wss-status','edge-mask-status','ethadc-status','correction-status','preset-status','dnr-status','cti-status','doc-status','rf-eq-status','fm-wb-status','phase2-status','osd-status','cc-status'])el(id).textContent='Status unavailable.';
 el('state').textContent=rebootWaitingTarget?'Rebooting…':'Disconnected';el('rf-source').textContent='Unknown';el('selected').textContent='Unknown';el('vbi').textContent='Unknown';el('deint').textContent='Unknown';el('bwdif-fallbacks').textContent='—';for(const k of ['analog','digital','ac3','dts'])el(k).textContent='Unknown';
 el('notice').textContent=rebootWaitingTarget?('Rebooting into '+rebootWaitingTarget+' FPGA core… reconnecting automatically.'):'Cannot reach the device. Status is unavailable.';}}
 el('preference').addEventListener('change',()=>{sourceDirty=true;el('save').disabled=!token;el('source-feedback').textContent='Unsaved change.';});
@@ -1272,4 +1447,275 @@ body:JSON.stringify({preference:el('preference').value})});if(!r.ok)throw Error(
 el('source-feedback').textContent='Audio source preference saved.';}
 catch(e){el('source-feedback').textContent='Could not save the audio source. Try again.';}
 finally{savingSource=false;await refresh();}});
+// --- Live RF Diagnostics Workbench (On-demand only; 0 overhead while closed/paused) ---
+let rfDiagLive=false, rfDiagBusy=false, rfDiagTimer=null, lastRfDiag=null, refRfDiag=null;
+function pillHtml(items){
+  return items.map(([k,v,cls])=>`<span class="audio-pill${cls?' '+cls:''}">${k}: <b>${v}</b></span>`).join('');
+}
+function drawAdcAndAdvisor(d){
+  const wrap=el('rf-adc-wrap'); if(!wrap)return;
+  const mt=d.metrics||{};
+  if(mt.adc_max===undefined){wrap.hidden=true;return;}
+  wrap.hidden=false;
+  const mn=Math.max(0,Math.min(1023,Number(mt.adc_min||0)));
+  const mx=Math.max(mn,Math.min(1023,Number(mt.adc_max||0)));
+  const fill=Number(mt.adc_fill_pct||0), clip=Number(mt.adc_clip_pct||0);
+  const leftPct=(mn/1023)*100, widthPct=Math.max(0.8,((mx-mn)/1023)*100);
+  const span=el('rf-adc-span');
+  span.style.left=leftPct.toFixed(2)+'%';
+  span.style.width=widthPct.toFixed(2)+'%';
+  const cls=clip>=0.05?'crit':(fill<25||fill>92)?'warn':'';
+  span.className='adc-span'+(cls?' '+cls:'');
+  el('rf-adc-meta').textContent=`${mn}–${mx} (${fill.toFixed(1)}% FS · clip ${clip.toFixed(2)}%)`;
+  const adv=Array.isArray(d.advisor)?d.advisor:[];
+  el('rf-diag-advisor').innerHTML=adv.map(a=>`<span class="audio-pill${a.level&&a.level!=='muted'?' '+a.level:''}">${a.text}</span>`).join('');
+}
+function drawSpectrum(d){
+  const cv=el('cv-spectrum'); if(!cv)return;
+  const ctx=cv.getContext('2d'), W=cv.width, H=cv.height;
+  const pL=34, pR=8, pT=12, pB=20, gW=W-pL-pR, gH=H-pT-pB;
+  ctx.fillStyle='#070c11'; ctx.fillRect(0,0,W,H);
+  const maxM=d.spec_max_mhz||18, minDb=-90, maxDb=0;
+  const fx=m=>pL+(m/maxM)*gW, fy=db=>pT+((maxDb-Math.max(minDb,Math.min(maxDb,db)))/(maxDb-minDb))*gH;
+  const isPal=d.active_std==='pal';
+  // Annotated LaserDisc RF bands
+  const bands=isPal?[
+    [0.2,1.6,'rgba(88,166,255,.10)','EFM'],
+    [6.4,8.2,'rgba(152,226,210,.11)','PAL FM']
+  ]:[
+    [0.2,1.6,'rgba(88,166,255,.10)','EFM'],
+    [7.4,9.6,'rgba(152,226,210,.11)','NTSC FM']
+  ];
+  ctx.font='10px system-ui,sans-serif';
+  for(const [a,b,col,lbl] of bands){
+    ctx.fillStyle=col; ctx.fillRect(fx(a),pT,fx(b)-fx(a),gH);
+    ctx.fillStyle='#7fa1b5'; ctx.fillText(lbl,fx(a)+3,pT+10);
+  }
+  // Grid lines
+  ctx.strokeStyle='#1c2b38'; ctx.lineWidth=1;
+  for(let db=-80;db<=0;db+=20){
+    const y=fy(db); ctx.beginPath(); ctx.moveTo(pL,y); ctx.lineTo(W-pR,y); ctx.stroke();
+    ctx.fillStyle='#6d8596'; ctx.fillText(String(db),4,y+3);
+  }
+  for(let m=0;m<=maxM;m+=2){
+    const x=fx(m); ctx.beginPath(); ctx.moveTo(x,pT); ctx.lineTo(x,pT+gH); ctx.stroke();
+    if(m%4===0){ctx.fillStyle='#6d8596'; ctx.fillText(m+'M',x-8,H-5);}
+  }
+  // Carrier markers (Audio L/R, AC-3)
+  const marks=isPal?[[0.684,'L'],[1.066,'R']]:[[2.30,'L'],[2.81,'R'],[2.88,'AC3']];
+  ctx.strokeStyle='rgba(242,184,102,.55)'; ctx.setLineDash([2,3]);
+  for(const [m,lbl] of marks){
+    const x=fx(m); ctx.beginPath(); ctx.moveTo(x,pT); ctx.lineTo(x,pT+gH); ctx.stroke();
+    ctx.fillStyle='#f2b866'; ctx.fillText(lbl,x-4,pT+gH-4);
+  }
+  ctx.setLineDash([]);
+  // Ghost Reference Spectrum overlay (when Hold Ref is active)
+  const rsp=(refRfDiag&&refRfDiag.spec_db)||[];
+  if(rsp.length>1){
+    ctx.beginPath();
+    for(let i=0;i<rsp.length;i++){
+      const x=pL+(i/(rsp.length-1))*gW, y=fy(rsp[i]);
+      if(i===0)ctx.moveTo(x,y); else ctx.lineTo(x,y);
+    }
+    ctx.strokeStyle='rgba(242,184,102,.85)'; ctx.lineWidth=1.2; ctx.setLineDash([4,3]); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  // Spectrum curve
+  const sp=d.spec_db||[];
+  if(sp.length>1){
+    ctx.beginPath();
+    for(let i=0;i<sp.length;i++){
+      const x=pL+(i/(sp.length-1))*gW, y=fy(sp[i]);
+      if(i===0)ctx.moveTo(x,y); else ctx.lineTo(x,y);
+    }
+    ctx.strokeStyle='#98e2d2'; ctx.lineWidth=1.5; ctx.stroke();
+    ctx.lineTo(pL+gW,pT+gH); ctx.lineTo(pL,pT+gH); ctx.closePath();
+    ctx.fillStyle='rgba(152,226,210,.14)'; ctx.fill();
+  }
+  const mt=d.metrics||{};
+  el('sc-spec-meta').textContent=(d.active_std||'none').toUpperCase()+' · '+d.elapsed_ms+' ms'+(refRfDiag?' · vs Ref':'');
+  const pills=[
+    ['CNR',mt.video_cnr_db+' dB',mt.video_cnr_db>=38?'ok':'warn'],
+    ['RF MTF',mt.rf_mtf_tilt_db+' dB',''],
+    ['EFM',mt.efm_snr_db+' dB',mt.efm_snr_db>=12?'ok':''],
+    ['Aud L/R',mt.aud_l_db+'/'+mt.aud_r_db+' dB','']
+  ];
+  if(!isPal)pills.push(['AC-3',mt.ac3_snr_db+' dB',mt.ac3_snr_db>=8?'ok':'']);
+  el('sc-spec-pills').innerHTML=pillHtml(pills);
+}
+function drawWaveform(d){
+  const cv=el('cv-waveform'); if(!cv)return;
+  const ctx=cv.getContext('2d'), W=cv.width, H=cv.height;
+  const pL=34, pR=8, pT=12, pB=20, gW=W-pL-pR, gH=H-pT-pB;
+  ctx.fillStyle='#070c11'; ctx.fillRect(0,0,W,H);
+  const minI=-55, maxI=120;
+  const fy=v=>pT+((maxI-Math.max(minI,Math.min(maxI,v)))/(maxI-minI))*gH;
+  ctx.font='10px system-ui,sans-serif';
+  for(const [ire,col,lbl] of [[100,'#3b566b','100'],[7.5,'#2a3d4d','7.5'],[0,'#46667c','0'],[-40,'#3b566b','-40']]){
+    const y=fy(ire); ctx.strokeStyle=col; ctx.lineWidth=(ire===0)?1.2:1;
+    ctx.setLineDash(ire===7.5?[3,3]:[]);
+    ctx.beginPath(); ctx.moveTo(pL,y); ctx.lineTo(W-pR,y); ctx.stroke();
+    ctx.fillStyle='#6d8596'; ctx.fillText(lbl,4,y+3);
+  }
+  ctx.setLineDash([]);
+  // Ghost Reference Waveform overlay (when Hold Ref is active)
+  const rwm=(refRfDiag&&refRfDiag.lines_aligned>0&&refRfDiag.wave_mean)||[];
+  if(rwm.length>1){
+    ctx.beginPath();
+    for(let i=0;i<rwm.length;i++){
+      const x=pL+(i/(rwm.length-1))*gW, y=fy(rwm[i]);
+      if(i===0)ctx.moveTo(x,y); else ctx.lineTo(x,y);
+    }
+    ctx.strokeStyle='rgba(242,184,102,.85)'; ctx.lineWidth=1.2; ctx.setLineDash([4,3]); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  const wmin=d.wave_min||[], wmean=d.wave_mean||[], wmax=d.wave_max||[];
+  if(d.lines_aligned>0&&wmean.length>1){
+    const n=wmean.length;
+    ctx.beginPath();
+    for(let i=0;i<n;i++){
+      const x=pL+(i/(n-1))*gW, y=fy(wmax[i]);
+      if(i===0)ctx.moveTo(x,y); else ctx.lineTo(x,y);
+    }
+    for(let i=n-1;i>=0;i--){
+      const x=pL+(i/(n-1))*gW, y=fy(wmin[i]);
+      ctx.lineTo(x,y);
+    }
+    ctx.closePath(); ctx.fillStyle='rgba(78,224,148,.28)'; ctx.fill();
+    ctx.beginPath();
+    for(let i=0;i<n;i++){
+      const x=pL+(i/(n-1))*gW, y=fy(wmean[i]);
+      if(i===0)ctx.moveTo(x,y); else ctx.lineTo(x,y);
+    }
+    ctx.strokeStyle='#6ef5b2'; ctx.lineWidth=1.4; ctx.stroke();
+  }else{
+    ctx.fillStyle='#6d8596'; ctx.fillText('No active H-sync locked',pL+16,pT+gH/2);
+  }
+  const mt=d.metrics||{};
+  el('sc-wave-meta').textContent=d.lines_aligned+' lines · '+(d.line_us||63.56).toFixed(1)+' µs';
+  el('sc-wave-pills').innerHTML=pillHtml([
+    ['Sync',mt.sync_tip_ire+' IRE',''],
+    ['Ped',mt.pedestal_ire+' IRE',''],
+    ['White',mt.white_peak_ire+' IRE',''],
+    ['Burst',mt.burst_pp_ire+' IRE',mt.burst_locked?'ok':'warn'],
+    ['Drop',mt.dropout_pct+'%',mt.dropout_pct>0.5?'warn':'ok']
+  ]);
+}
+function drawVectorscope(d){
+  const cv=el('cv-vector'); if(!cv)return;
+  const ctx=cv.getContext('2d'), W=cv.width, H=cv.height;
+  const cx=W/2, cy=H/2, R=Math.min(W,H)/2-14, range=d.vec_range_ire||65;
+  const toX=u=>cx+(u/range)*R, toY=v=>cy-(v/range)*R;
+  ctx.fillStyle='#070c11'; ctx.fillRect(0,0,W,H);
+  // Circular graticule & axes
+  ctx.strokeStyle='#1f3242'; ctx.lineWidth=1;
+  for(const frac of [0.35,0.7,1.0]){ctx.beginPath();ctx.arc(cx,cy,R*frac,0,Math.PI*2);ctx.stroke();}
+  ctx.beginPath(); ctx.moveTo(cx-R,cy); ctx.lineTo(cx+R,cy); ctx.moveTo(cx,cy-R); ctx.lineTo(cx,cy+R); ctx.stroke();
+  // Burst phase target line(s)
+  const isPal=d.active_std==='pal';
+  ctx.strokeStyle='rgba(242,184,102,.55)'; ctx.setLineDash([3,3]);
+  if(isPal){
+    for(const sy of [-1,1]){ctx.beginPath();ctx.moveTo(cx,cy);ctx.lineTo(toX(-15),toY(sy*15));ctx.stroke();}
+  }else{
+    ctx.beginPath();ctx.moveTo(cx,cy);ctx.lineTo(toX(-20),toY(0));ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  // 75% SMPTE / EBU Color Bar Target Boxes (R, Mg, B, Cy, G, Yl)
+  const A=isPal?75.0:69.375;
+  const tgts=[
+    ['R',-0.147*A,0.615*A,'#ef6c6c'],['Mg',0.289*A,0.515*A,'#e57cd8'],
+    ['B',0.436*A,-0.100*A,'#6aa8ff'],['Cy',0.147*A,-0.615*A,'#66e0e0'],
+    ['G',-0.289*A,-0.515*A,'#6ee88a'],['Yl',-0.436*A,0.100*A,'#f2dc66']
+  ];
+  ctx.font='9px system-ui,sans-serif';
+  for(const [lbl,u,v,col] of tgts){
+    const x=toX(u), y=toY(v);
+    ctx.strokeStyle=col; ctx.lineWidth=1; ctx.strokeRect(x-5,y-5,10,10);
+    ctx.fillStyle=col; ctx.fillText(lbl,x+7,y+3);
+  }
+  // Phosphor density scatter
+  const pts=d.vec_pts||[], vmax=Math.max(1,d.vec_max||1), gsz=d.vec_grid_size||64;
+  const cellW=(2*R)/gsz;
+  for(const [gx,gy,cnt] of pts){
+    const norm=Math.min(1,Math.log1p(cnt)/Math.log1p(vmax));
+    const px=cx-R+gx*cellW, py=cy-R+gy*cellW;
+    ctx.fillStyle=`rgba(120,248,188,${(0.18+0.82*norm).toFixed(2)})`;
+    ctx.fillRect(px,py,Math.max(2,cellW),Math.max(2,cellW));
+  }
+  const mt=d.metrics||{};
+  el('sc-vec-meta').textContent=mt.burst_locked?'Burst locked':'Unlocked';
+  const vp=[['Peak sat',mt.chroma_peak_pct+'%','']];
+  if(isPal)vp.push(['V-bal',mt.pal_v_balance_deg+'°',mt.pal_v_balance_deg<=6?'ok':'warn']);
+  el('sc-vec-pills').innerHTML=pillHtml(vp);
+}
+function stopRfDiagLive(msg){
+  rfDiagLive=false;
+  if(rfDiagTimer){clearTimeout(rfDiagTimer);rfDiagTimer=null;}
+  el('rf-diag-live').textContent='Start Live (2 Hz)';
+  el('rf-diag-badge').textContent='Paused';
+  if(msg)el('rf-diag-status').textContent=msg;
+}
+async function fetchRfDiag(){
+  if(rfDiagBusy)return;
+  rfDiagBusy=true;
+  el('rf-diag-snap').disabled=true;
+  try{
+    const r=await fetch('/api/rf-diag',{cache:'no-store'});
+    const d=await r.json().catch(()=>({}));
+    if(r.status===409){stopRfDiagLive(d.error||'Paused while RF capture or core switch is active.');return;}
+    if(!r.ok)throw Error(d.error||'RF diagnostics unavailable.');
+    lastRfDiag=d;
+    drawAdcAndAdvisor(d); drawSpectrum(d); drawWaveform(d); drawVectorscope(d);
+    el('rf-diag-ref').disabled=false; el('rf-diag-png').disabled=false;
+    el('rf-diag-badge').textContent=rfDiagLive?'Live (2 Hz)':'Snapshot';
+    el('rf-diag-status').textContent=(d.active_std==='none'?'No LaserDisc RF carrier detected (RMS '+d.metrics.rms+').':'Updated · '+d.lines_aligned+' lines · '+d.elapsed_ms+' ms');
+  }catch(e){
+    stopRfDiagLive(e.message||'RF diagnostics failed.');
+  }finally{
+    rfDiagBusy=false; el('rf-diag-snap').disabled=false;
+    if(rfDiagLive&&el('rf-diag-details').open){rfDiagTimer=setTimeout(fetchRfDiag,500);}
+  }
+}
+el('rf-diag-ref').addEventListener('click',()=>{
+  if(refRfDiag){
+    refRfDiag=null; el('rf-diag-ref').textContent='Hold Ref';
+  }else if(lastRfDiag){
+    refRfDiag=JSON.parse(JSON.stringify(lastRfDiag)); el('rf-diag-ref').textContent='Clear Ref';
+  }
+  if(lastRfDiag){drawSpectrum(lastRfDiag);drawWaveform(lastRfDiag);}
+});
+el('rf-diag-png').addEventListener('click',()=>{
+  if(!lastRfDiag)return;
+  const sp=el('cv-spectrum'), wv=el('cv-waveform'), vc=el('cv-vector');
+  const out=document.createElement('canvas'); out.width=1140; out.height=330;
+  const ctx=out.getContext('2d');
+  ctx.fillStyle='#111820'; ctx.fillRect(0,0,out.width,out.height);
+  const mt=lastRfDiag.metrics||{};
+  ctx.fillStyle='#edf3f6'; ctx.font='bold 15px system-ui,sans-serif';
+  ctx.fillText('ld-endgame RF Diagnostics Workbench · '+(lastRfDiag.active_std||'none').toUpperCase(),16,26);
+  ctx.fillStyle='#98e2d2'; ctx.font='12px system-ui,sans-serif';
+  const hdr=`CNR ${mt.video_cnr_db} dB · MTF ${mt.rf_mtf_tilt_db} dB · ADC ${mt.adc_min}–${mt.adc_max} (${mt.adc_fill_pct}% FS, clip ${mt.adc_clip_pct}%) · Burst ${mt.burst_pp_ire} IRE · Drop ${mt.dropout_pct}%`;
+  ctx.fillText(hdr,16,46);
+  ctx.fillStyle='#bbcad4'; ctx.font='12px system-ui,sans-serif';
+  ctx.fillText('RF Spectrum (0–18 MHz)'+(refRfDiag?' · vs Ref':''),16,70);
+  ctx.fillText('Horizontal Line Waveform (IRE)'+(refRfDiag?' · vs Ref':''),452,70);
+  ctx.fillText('Chroma Vectorscope',888,70);
+  if(sp)ctx.drawImage(sp,16,78,420,185);
+  if(wv)ctx.drawImage(wv,452,78,420,185);
+  if(vc)ctx.drawImage(vc,888,78,236,236);
+  const adv=(lastRfDiag.advisor||[]).map(a=>a.text).join('  |  ');
+  ctx.fillStyle='#bbcad4'; ctx.font='11px system-ui,sans-serif';
+  ctx.fillText(adv.slice(0,145),16,292);
+  ctx.fillStyle='#6d8596'; ctx.fillText(new Date().toISOString(),16,314);
+  const a=document.createElement('a'); a.download='ld-endgame-rf-scopes.png'; a.href=out.toDataURL('image/png'); a.click();
+});
+el('rf-diag-snap').addEventListener('click',()=>{stopRfDiagLive('');fetchRfDiag();});
+el('rf-diag-live').addEventListener('click',()=>{
+  if(rfDiagLive){stopRfDiagLive('Live scope paused.');return;}
+  rfDiagLive=true; el('rf-diag-live').textContent='Pause Live'; el('rf-diag-badge').textContent='Live (2 Hz)';
+  fetchRfDiag();
+});
+el('rf-diag-details').addEventListener('toggle',()=>{
+  if(!el('rf-diag-details').open){stopRfDiagLive('Paused — zero CPU & zero RF capture overhead when closed.');}
+});
 refresh();pollStream();pollAudioMeters();setInterval(refresh,2000);"""

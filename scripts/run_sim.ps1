@@ -978,6 +978,79 @@ try {
                 Marker = 'PASS NTSC_DOC_E2E (DDR DONOR_FLAGS_CACHE QUARANTINE + MULTI-FIELD DOC)!'
             },
             @{
+                Name   = 'pal_v160_doc'
+                Files  = @(
+                    '../../../fpga/rtl/rf_native_mac.v',
+                    '../../../fpga/rtl/comb3d_native_chain.v',
+                    '../../../fpga/rtl/fast_slots.sv',
+                    '../../../fpga/rtl/comb3d_ring.sv',
+                    '../../../fpga/rtl/comb3d_low_dsp.sv',
+                    '../../../fpga/rtl/comb3d_luma_correction.sv',
+                    '../../../fpga/rtl/comb3d_board_select.sv',
+                    '../../../fpga/rtl/comb3d_board_line.sv',
+                    '../../../fpga/rtl/comb3d_scene_blend.sv',
+                    '../../../fpga/rtl/comb3d_reuse_capture_ram.sv',
+                    '../../../fpga/rtl/comb3d_reuse_writer.sv',
+                    '../../../fpga/rtl/comb3d_reuse_reader.sv',
+                    '../../../fpga/rtl/comb3d_reuse_cache.sv',
+                    '../../../fpga/rtl/comb3d_residual_cache.sv',
+                    '../../../fpga/rtl/comb3d_donor_flags_cache.sv',
+                    '../../../fpga/rtl/comb3d_board_owner.sv',
+                    '../../../fpga/rtl/comb3d_board_ingest.sv',
+                    '../../../fpga/rtl/comb3d_ingest_scene_gate.sv',
+                    '../../../fpga/rtl/comb3d_board_worker.sv',
+                    '../../../fpga/rtl/pal_fft16_r4.sv',
+                    '../../../fpga/rtl/pal_t3d_xfft.sv',
+                    '../../../fpga/rtl/pal_t3d_fft_core.sv',
+                    '../../../fpga/rtl/pal_t3d_worker.sv',
+                    '../../../fpga/rtl/pal_n2_comb_worker.sv',
+                    '../../../fpga/rtl/comb3d_board_engine.sv',
+                    '../../../fpga/rtl/rgb_matrix_sum.sv',
+                    '../../../fpga/rtl/rgb_phase_filter_240.sv',
+                    '../../../fpga/rtl/rgb_shared_line.sv',
+                    '../../../sim/tb_pal_t3d_engine.sv',
+                    '../../../sim/tb_v160_spatial_doc.sv'
+                )
+                Top    = 'tb_pal_v160_doc'
+                Args   = @('-L', 'tennm_ver', '-L', 'altera_mf_ver')
+                Marker = 'PASS PAL_V160_DOC (PAL +-45 DEG ELA + EXACT COLOR PHASE + MULTI-LINE ROT + DOC_MODE 0/1/2 + 0-LSB CLEAN + COUNTERS)!'
+            },
+            @{
+                Name   = 'ntsc_v160_worker_doc'
+                Files  = @(
+                    '../../../fpga/rtl/rf_native_mac.v',
+                    '../../../fpga/rtl/comb3d_native_chain.v',
+                    '../../../fpga/rtl/fast_slots.sv',
+                    '../../../fpga/rtl/comb3d_ring.sv',
+                    '../../../fpga/rtl/comb3d_low_dsp.sv',
+                    '../../../fpga/rtl/comb3d_luma_correction.sv',
+                    '../../../fpga/rtl/comb3d_board_select.sv',
+                    '../../../fpga/rtl/comb3d_board_line.sv',
+                    '../../../fpga/rtl/comb3d_scene_blend.sv',
+                    '../../../fpga/rtl/comb3d_reuse_capture_ram.sv',
+                    '../../../fpga/rtl/comb3d_reuse_writer.sv',
+                    '../../../fpga/rtl/comb3d_reuse_reader.sv',
+                    '../../../fpga/rtl/comb3d_reuse_cache.sv',
+                    '../../../fpga/rtl/comb3d_residual_cache.sv',
+                    '../../../fpga/rtl/comb3d_donor_flags_cache.sv',
+                    '../../../fpga/rtl/comb3d_board_owner.sv',
+                    '../../../fpga/rtl/comb3d_board_ingest.sv',
+                    '../../../fpga/rtl/comb3d_ingest_scene_gate.sv',
+                    '../../../fpga/rtl/comb3d_board_worker.sv',
+                    '../../../fpga/rtl/pal_fft16_r4.sv',
+                    '../../../fpga/rtl/pal_t3d_xfft.sv',
+                    '../../../fpga/rtl/pal_t3d_fft_core.sv',
+                    '../../../fpga/rtl/pal_t3d_worker.sv',
+                    '../../../fpga/rtl/pal_n2_comb_worker.sv',
+                    '../../../fpga/rtl/comb3d_board_engine.sv',
+                    '../../../sim/tb_pal_t3d_engine.sv',
+                    '../../../sim/tb_v160_spatial_doc.sv'
+                )
+                Top    = 'tb_ntsc_v160_worker_doc'
+                Args   = @('-L', 'tennm_ver', '-L', 'altera_mf_ver')
+                Marker = 'PASS NTSC_V160_WORKER_DOC (DDR RESIDUAL_CACHE VERT_REPAIRED + ELA + DOC_MODE 0/1/2 + COUNTERS)!'
+            },
+            @{
                 Name   = 'pal_s2_uv_pq_928'
                 Files  = @(
                     '../../../fpga/rtl/rf_native_mac.v',

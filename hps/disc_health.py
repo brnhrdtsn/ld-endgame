@@ -42,6 +42,25 @@ def parse_video_health_sysfs(text):
     )
 
 
+def parse_video_doc_sysfs(text):
+    """Parse sysfs `video_doc`: `<mode_req> <mode_app> <temp_units> <spat_units>`."""
+    try:
+        parts = list(map(int, text.split()))
+    except (ValueError, AttributeError):
+        return None
+    if len(parts) != 4:
+        return None
+    req, app, temp_u, spat_u = parts
+    if req not in (0, 1, 2) or app not in (0, 1, 2) or not (0 <= temp_u <= 65535) or not (0 <= spat_u <= 65535):
+        return None
+    return dict(
+        requested=req,
+        applied=app,
+        temp_units=temp_u,
+        spat_units=spat_u,
+    )
+
+
 class AutoIre0Controller:
     """Hysteresis controller for automatic 7.5 IRE (US NTSC) vs 0 IRE (Japan NTSC-J) setup.
 
@@ -143,6 +162,8 @@ class DiscHealthLogger:
         "yc_shift_px",
         "ped_min_ire",
         "bwdif_fallbacks",
+        "doc_temp_px_per_sec",
+        "doc_spat_px_per_sec",
         "audio_source",
         "audio_errors",
     )
@@ -162,9 +183,15 @@ class DiscHealthLogger:
             self._active_duration_s = 0.0
             self._was_idle = False
             self._last_do_runs = None
+            self._last_doc_temp_u = None
+            self._last_doc_spat_u = None
             self._samples = deque(maxlen=self.max_samples)
             self._chapters = {}
             self._total_dropouts = 0
+            self._total_doc_temp_px = 0
+            self._total_doc_spat_px = 0
+            self._last_doc_temp_rate = 0.0
+            self._last_doc_spat_rate = 0.0
             self._total_samples = 0
             self._last_do_rate = 0.0
             self._peak_do_rate = 0.0
@@ -178,8 +205,17 @@ class DiscHealthLogger:
             self._max_rho_abs = None
             self._last_health = None
 
+    @staticmethod
+    def _wrap_delta_16(cur, prev):
+        if cur >= prev:
+            return cur - prev
+        if prev >= 60000 and cur < 5536:
+            return (cur - prev) & 0xFFFF
+        # Hardware video pipeline reset cleared counter back to 0.
+        return cur
+
     def observe(self, *, now=None, wall_time=None, health=None, phase2=None,
-                rf_eq=None, vbi=None, deint=None, audio=None):
+                rf_eq=None, vbi=None, deint=None, audio=None, doc=None):
         now = time.monotonic() if now is None else float(now)
         wall_time = time.time() if wall_time is None else float(wall_time)
         with self.lock:
@@ -224,6 +260,30 @@ class DiscHealthLogger:
                 else:
                     self._last_do_rate = 0.0
                 self._last_do_runs = cur_runs
+            doc_temp_rate = None
+            doc_spat_rate = None
+            if doc is not None:
+                cur_tu = int(doc["temp_units"]) & 0xFFFF
+                cur_su = int(doc["spat_units"]) & 0xFFFF
+                if self._last_doc_temp_u is not None and self._last_mono is not None:
+                    dt = max(0.1, step_dt if step_dt > 0.0 else (now - self._last_mono))
+                    tu_d = self._wrap_delta_16(cur_tu, self._last_doc_temp_u)
+                    su_d = self._wrap_delta_16(cur_su, self._last_doc_spat_u)
+                    tp_px = tu_d * 16
+                    sp_px = su_d * 16
+                    self._total_doc_temp_px += tp_px
+                    self._total_doc_spat_px += sp_px
+                    doc_temp_rate = round(tp_px / dt, 1)
+                    doc_spat_rate = round(sp_px / dt, 1)
+                    self._last_doc_temp_rate = doc_temp_rate
+                    self._last_doc_spat_rate = doc_spat_rate
+                else:
+                    doc_temp_rate = 0.0
+                    doc_spat_rate = 0.0
+                    self._last_doc_temp_rate = 0.0
+                    self._last_doc_spat_rate = 0.0
+                self._last_doc_temp_u = cur_tu
+                self._last_doc_spat_u = cur_su
             self._last_mono = now
             self._was_idle = False
 
@@ -272,6 +332,8 @@ class DiscHealthLogger:
                 yc_shift_px=yc_shift,
                 ped_min_ire=ped_ire,
                 bwdif_fallbacks=bwdif,
+                doc_temp_px_per_sec=doc_temp_rate,
+                doc_spat_px_per_sec=doc_spat_rate,
                 audio_source=audio_src,
                 audio_errors=audio_err,
             )
@@ -315,7 +377,7 @@ class DiscHealthLogger:
                 ch["last_position"] = position
             return sample
 
-    def pause_idle(self, health=None, *, now=None):
+    def pause_idle(self, health=None, *, now=None, doc=None):
         """Hold logging while video is idle and resync the hardware dropout baseline."""
         now = time.monotonic() if now is None else float(now)
         with self.lock:
@@ -323,6 +385,14 @@ class DiscHealthLogger:
             self._last_do_rate = 0.0
             self._last_do_sev = 0
             self._last_do_runs = (int(health["do_runs"]) & 0xFFFF) if health is not None else None
+            self._last_doc_temp_rate = 0.0
+            self._last_doc_spat_rate = 0.0
+            if doc is not None:
+                self._last_doc_temp_u = int(doc["temp_units"]) & 0xFFFF
+                self._last_doc_spat_u = int(doc["spat_units"]) & 0xFFFF
+            else:
+                self._last_doc_temp_u = None
+                self._last_doc_spat_u = None
             self._last_mono = now
             self._was_idle = True
 
@@ -347,6 +417,14 @@ class DiscHealthLogger:
             max_noise_ire=round(self._max_noise, 2) if self._max_noise is not None else None,
             avg_rho_abs_db=avg_rho,
             max_rho_abs_db=round(self._max_rho_abs, 2) if self._max_rho_abs is not None else None,
+            doc_temp_px_per_sec=self._last_doc_temp_rate,
+            doc_spat_px_per_sec=self._last_doc_spat_rate,
+            doc_total_temp_px=self._total_doc_temp_px,
+            doc_total_spat_px=self._total_doc_spat_px,
+            doc_temp_pct=(
+                round(100.0 * self._total_doc_temp_px / (self._total_doc_temp_px + self._total_doc_spat_px), 1)
+                if (self._total_doc_temp_px + self._total_doc_spat_px) > 0 else None
+            ),
             chapters_logged=len(self._chapters),
             grade=_disc_grade(avg_do, avg_noise),
         )

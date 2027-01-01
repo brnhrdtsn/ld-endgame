@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 from hps.cea608_decoder import parse_video_cc_sysfs
-from hps.disc_health import parse_video_health_sysfs
+from hps.disc_health import parse_video_doc_sysfs, parse_video_health_sysfs
 from hps.fpga_core import is_pal_core
 from hps.osd_renderer import render_osd_payload
 from hps.rf_eq_solver import parse_video_rf_eq_sysfs, rho_db_to_b5_slope
@@ -32,6 +32,7 @@ DIRECT480_HMODES = (0, 1)
 DIRECT480_ASPECT_MODES = (0, 2)
 EDGE_MASK_MODES = (0, 1, 2, 3)
 DNR_MODES = (0, 1, 2, 3)
+DOC_MODES = (0, 1, 2)
 
 
 def detect_local_ipv4():
@@ -216,6 +217,10 @@ def parse_cti_text(text):
     return None
 
 
+def parse_doc_text(text):
+    return parse_video_doc_sysfs(text) if text is not None else None
+
+
 class VideoHardwareMixin:
     """Hardware restore, background polling, and batched telemetry methods for Server."""
 
@@ -362,6 +367,14 @@ class VideoHardwareMixin:
         endgame_audio_return.ko driver, falling back transparently to individual
         sysfs attributes on older driver builds or unit-test mocks.
         """
+        if getattr(self, "_core_switching_event", None) is not None and self._core_switching_event.is_set():
+            return dict(
+                video_rate=None, rf_correction=None, video_dnr=None, video_cti=None,
+                video_rf_eq=None, video_fm_wb=None, video_phase2=None, video_zoom=None,
+                audio_telemetry=None, audio_mode=None, vbi=None, video_deint=None,
+                video_osd=None, video_cc=None, video_edge_mask=None, video_wss=None,
+                video_health=None, video_doc=None, disc_health=self.disc_health.summary(),
+            )
         is_d480 = self.is_direct480_active()
         is_pal = self.is_pal_active()
         snap = self.read_video_snapshot()
@@ -387,6 +400,7 @@ class VideoHardwareMixin:
                 video_edge_mask=self.video_edge_mask(),
                 video_wss=self.video_wss(video_active=video_active),
                 video_health=self.video_health(video_active=video_active),
+                video_doc=self.video_doc(),
                 disc_health=self.disc_health_summary(),
             )
 
@@ -427,6 +441,7 @@ class VideoHardwareMixin:
             video_edge_mask=parse_edge_mask_text(snap.get("video_edge_mask")),
             video_wss=wss,
             video_health=health,
+            video_doc=parse_doc_text(snap.get("video_doc")),
             disc_health=self.disc_health_summary(snap=snap),
         )
 
@@ -461,6 +476,8 @@ class VideoHardwareMixin:
 
     def _rf_eq_loop(self):
         while not self._rf_eq_stop.wait(0.5):
+            if getattr(self, "_core_switching_event", None) is not None and self._core_switching_event.is_set():
+                continue
             want_eq = self.settings.rf_eq == "auto"
             want_b5 = self.settings.b5_wiener == 1
             if not want_eq and not want_b5:
@@ -560,16 +577,25 @@ class VideoHardwareMixin:
                 vbi = self._mask_vbi_if_idle(parse_vbi_sysfs(snap["vbi"]) if "vbi" in snap else None, video_active)
                 dnr = parse_dnr_text(snap.get("video_dnr"))
                 cti = parse_cti_text(snap.get("video_cti"))
+                doc = parse_doc_text(snap.get("video_doc"))
             else:
                 deint = self.video_deint()
                 video_active = (deint is None) or bool(deint.get("active", True))
                 vbi = self._mask_vbi_if_idle(self.vbi(), video_active)
                 dnr = self.video_dnr()
                 cti = self.video_cti()
+                doc = self.video_doc()
+            notice = (
+                getattr(self, "_osd_notice_text", None)
+                if getattr(self, "_osd_notice_until", 0.0) > time.monotonic()
+                else None
+            )
             payload = render_osd_payload(
                 vbi, deint, self.settings.status(),
                 dnr, cti,
                 web_address=web_address,
+                doc=doc,
+                notice=notice,
             )
         if not force and payload == self._osd_last_payload:
             self._osd_last_web_addr = web_address
@@ -778,6 +804,7 @@ class VideoHardwareMixin:
         snap = self.read_video_snapshot()
         if snap is not None:
             health = parse_video_health_sysfs(snap["video_health"]) if "video_health" in snap else None
+            doc = parse_doc_text(snap.get("video_doc"))
             deint = self._annotate_deint_for_core(
                 parse_deint_text(snap.get("video_deint")),
                 parse_zoom_text(snap.get("video_zoom")),
@@ -789,6 +816,7 @@ class VideoHardwareMixin:
                 health = parse_video_health_sysfs(self.video_health_path.read_text())
             except OSError:
                 health = None
+            doc = self.video_doc()
             deint = self.video_deint()
         video_active = (deint is None) or bool(deint.get("active", True))
         if health is not None:
@@ -813,7 +841,7 @@ class VideoHardwareMixin:
                                     pass
         if log_sample:
             if not video_active or (health is not None and not health["ped_valid"]):
-                self.disc_health.pause_idle(health)
+                self.disc_health.pause_idle(health, doc=doc)
             else:
                 if snap is not None:
                     phase2 = parse_phase2_text(snap.get("video_phase2"))
@@ -829,7 +857,7 @@ class VideoHardwareMixin:
                     phase2 = self.video_phase2()
                     rf_eq = self.video_rf_eq()
                     vbi = self.vbi()
-                if health is not None or phase2 is not None or rf_eq is not None:
+                if health is not None or phase2 is not None or rf_eq is not None or doc is not None:
                     self.disc_health.observe(
                         health=health,
                         phase2=phase2,
@@ -837,11 +865,45 @@ class VideoHardwareMixin:
                         vbi=vbi,
                         deint=deint,
                         audio=self.audio_telemetry(),
+                        doc=doc,
                     )
+
+    def restore_all_video_after_core_switch(self):
+        """Reset cached OSD/CC/WSS/health state and re-apply saved video settings to a newly loaded core."""
+        self._osd_last_payload = None
+        self._osd_last_web_addr = None
+        self._cc_last_payload = None
+        self._video_health_last = None
+        self._wss_squeeze_hits = 0
+        self._wss_clear_hits = 0
+        self._wss_auto_engaged = False
+        self._wss_manual_override = False
+        self._wss_saved_zoom_mode = None
+        self._wss_last = None
+        self.cc_decoder.reset()
+        self.ttx_decoder.reset()
+        self.rf_eq_ctrl.reset()
+        self.auto_ire0_ctrl.reset()
+        self.disc_health.reset()
+        self.restore_video_dnr()
+        self.restore_video_cti()
+        self.restore_video_doc()
+        self.restore_video_fm_wb()
+        self.restore_video_rf_eq()
+        self.restore_video_phase2()
+        self.restore_video_zoom()
+        self.restore_video_osd()
+        self.restore_video_cc()
+        self.restore_video_edge_mask()
+        self.restore_video_wss()
+        self.restore_video_health()
+        self.write_audio_ctrl()
 
     def _osd_loop(self):
         tick = 0
         while not self._osd_stop.wait(0.10):
+            if getattr(self, "_core_switching_event", None) is not None and self._core_switching_event.is_set():
+                continue
             tick += 1
             # Drain Line 21 CC / PAL WST Teletext FIFO at 10 Hz when enabled (or probe presence at 2 Hz)
             if self._active_subtitle_mode() != "off" or (tick % 5 == 0):
@@ -852,6 +914,9 @@ class VideoHardwareMixin:
             # Poll video_health at 2 Hz for Auto-IRE0 and log Disc Health timeline at 1 Hz
             if tick % 5 == 0:
                 self.poll_video_health(log_sample=(tick % 10 == 0))
+            # Check non-intrusive RF NTSC/PAL auto-standard detector every 1.5 s (zero-probe when steady locked)
+            if tick % 15 == 0 and hasattr(self, "poll_auto_standard"):
+                self.poll_auto_standard()
             # Refresh top status OSD at ~3.3 Hz when enabled, or Row 3 idle IP every 2 s when off
             if self.settings.osd:
                 if tick % 3 == 0:
@@ -873,6 +938,16 @@ class VideoHardwareMixin:
                 return
             try:
                 self.video_cti_path.write_text(f"{self.settings.cti}\n")
+            except OSError:
+                pass
+
+    def restore_video_doc(self):
+        with self.video_doc_lock:
+            state = self.doc_state(self.video_doc_path)
+            if state is None or state["requested"] == self.settings.doc_mode:
+                return
+            try:
+                self.video_doc_path.write_text(f"{self.settings.doc_mode}\n")
             except OSError:
                 pass
 
@@ -902,6 +977,9 @@ class VideoHardwareMixin:
 
     def video_cti(self):
         return self.cti_state(self.video_cti_path)
+
+    def video_doc(self):
+        return self.doc_state(self.video_doc_path)
 
     def video_fm_wb(self):
         return self.switch_state(self.video_fm_wb_path)
@@ -1066,6 +1144,13 @@ class VideoHardwareMixin:
     def cti_state(path):
         try:
             return parse_cti_text(path.read_text())
+        except OSError:
+            return None
+
+    @staticmethod
+    def doc_state(path):
+        try:
+            return parse_doc_text(path.read_text())
         except OSError:
             return None
 

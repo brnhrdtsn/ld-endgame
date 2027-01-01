@@ -19,6 +19,8 @@ module comb3d_board_line #(
  input wire original_repaired=1'b0,
  input wire original_shallow=1'b0,
  input wire [3:0] donor_repaired=4'b0000, // {t+2, t-2, t+1, t-1} donor-field dropout flags
+ input wire [1:0] vert_repaired=2'b00,    // {y+1, y-1} same-field vertical neighbor dropout flags
+ input wire [1:0] doc_mode=2'd1,          // 0=Off, 1=Normal (Temporal+Spatial ELA), 2=Heavy Rot
  input wire scene_pair_good,
  input wire dup_prev=1'b0,
  input wire dup_next=1'b0,
@@ -30,6 +32,7 @@ module comb3d_board_line #(
  output wire [84:0] out_decision,output wire [23:0] out_difference_previous,out_difference_next,
  output wire out_scene_region,
  output wire signed [6:0] out_hd_delta,
+ output wire out_doc_temp_hit,output wire out_doc_spat_hit,
  output logic [31:0] elapsed_clocks
 );
  localparam integer CENTRE[0:6]='{2,1,3,6,9,12,15};
@@ -90,6 +93,13 @@ module comb3d_board_line #(
  endfunction
  function automatic logic [11:0] abs12_s(input logic signed [11:0] v);
   return v[11] ? 12'(-v) : 12'(v);
+ endfunction
+ function automatic logic signed [11:0] clamp12_q4(input logic signed [19:0] v);
+  logic signed [16:0] s;
+  s = 17'((v + 20'sd4) >>> 3);
+  if (s > 17'sd2047)       return  12'sd2047;
+  else if (s < -17'sd2048) return -12'sd2048;
+  else                     return s[11:0];
  endfunction
  function automatic logic [12:0] abs13_s(input logic signed [12:0] v);
   return v[12] ? 13'(-v) : 13'(v);
@@ -190,6 +200,7 @@ module comb3d_board_line #(
  logic [9:0]  out_reg_pixel;
  logic [84:0] out_reg_dec;
  logic signed [6:0] out_reg_hd;
+ logic out_reg_doc_temp, out_reg_doc_spat;
 
  // Registered 80 MHz -> 240 MHz step command.
  logic f_clear, f_en;
@@ -203,6 +214,7 @@ module comb3d_board_line #(
  logic [6:0] ref_phase_s;
  logic [16:0] row_valid_r;
  logic scene_pair_good_r, dup_prev_r, dup_next_r;
+ logic [1:0] doc_mode_r;
 
  wire local_reset = reset || (start && ready);
  wire advance     = !out_reg_v || out_ready;
@@ -219,6 +231,8 @@ module comb3d_board_line #(
  assign out_pixel               = out_reg_pixel;
  assign out_decision            = out_reg_dec;
  assign out_hd_delta            = out_reg_hd;
+ assign out_doc_temp_hit        = out_reg_doc_temp;
+ assign out_doc_spat_hit        = out_reg_doc_spat;
  assign out_difference_previous = 24'd0;
  assign out_difference_next     = 24'd0;
  assign out_scene_region        = 1'b0;
@@ -236,6 +250,7 @@ module comb3d_board_line #(
  logic ps_2_6_f, ps_2_9_f, ps_2_12_f, ps_2_15_f;
  logic po_12_11_f, po_12_13_f, po_15_14_f, po_15_16_f;
  logic pair_phase_ok_f, scene_pair_good_f, dup_prev_f, dup_next_f;
+ logic [1:0] doc_mode_f;
  logic [6:0] ref_phase_s_f;
  logic [16:0] row_valid_f;
 
@@ -266,6 +281,7 @@ module comb3d_board_line #(
    scene_pair_good_f <= scene_pair_good_r;
    dup_prev_f        <= dup_prev_r;
    dup_next_f        <= dup_next_r;
+   doc_mode_f        <= doc_mode_r;
   end else if (f_en_r && (t == 4'd11)) begin
    f_col_r      <= f_col_r + 12'd1;
    f_col_in_w_r <= (f_col_r < 12'(WIDTH - 1));
@@ -280,6 +296,7 @@ module comb3d_board_line #(
  logic [9:0]  out_pixel_f;
  logic [84:0] out_dec_f;
  logic signed [6:0] out_hd_f;
+ logic out_doc_temp_f, out_doc_spat_f;
 
  // ==========================================================================
  // 240 MHz Storage: 9 Compact M20Ks in Clean Reset-Free Dedicated RAM Blocks
@@ -455,6 +472,20 @@ module comb3d_board_line #(
  logic [21:0] low0_x_r, low1_x_r, low2_x_r, low3_x_r, low4_x_r, low5_x_r, low6_x_r, low0_x_nxt;
  logic [26:0] orig_x_r, orig_x_nxt, orig_wr_lat;
  logic [3:0]  drep_x_r, drep_x_nxt; // {t+2, t-2, t+1, t-1} donor repaired flags delay-matched to orig_x
+ logic [1:0]  vrep_x_nxt;           // {y+1, y-1} vertical neighbor repaired flags delay-matched to next_x
+ // 3-Direction Moving-Scene Edge-Directed Spatial DOC (ELA: -45, 0, +45 deg, 0 extra M20Ks, 0 DSPs!)
+ logic signed [11:0] sp_up_y [0:2], sp_dn_y [0:2]; // Q4 luma at {next_x+1, next_x, next_x-1}
+ logic signed [11:0] sp_up_c [0:1], sp_dn_c [0:1]; // Q4 chroma at {next_x+1, next_x}
+ logic [2:0]         sp_up_ok, sp_dn_ok;
+ logic [12:0]        ela_d0_r, ela_dp_r, ela_dm_r;
+ logic signed [11:0] ela_yv_r, ela_yp_r, ela_ym_r;
+ logic signed [11:0] ela_y_both_r, ela_c_both_r, ela_y_up_r, ela_c_up_r, ela_y_dn_r, ela_c_dn_r;
+ logic               ela_ok_up_r, ela_ok_dn_r;
+ logic signed [19:0] doc_yspat_nxt, doc_cspat_nxt, doc_yspat_r, doc_cspat_r;
+ logic               doc_spat_ok_nxt, doc_spat_cok_nxt, doc_spat_ok_r, doc_spat_cok_r;
+ logic signed [19:0] doc_ybase_r, doc_cbase_r;
+ logic               doc_temp_hit_r, doc_spat_hit_r;
+ logic               p1_doc_temp_r, p1_doc_spat_r, p2_doc_temp_r, p2_doc_spat_r;
  logic [56:0] mot_sm_hd_x_r, mot_sm_hd_x_nxt;
  logic [17:0] vlp_xp1_r, vlp_x_r;
  logic [12:0] ag_x_r;
@@ -620,12 +651,12 @@ module comb3d_board_line #(
     low_rd_addr  = {3'd5, u5(next_x)};
    end
    4'd10: begin
-    yc_rd_addr   = 8'd0;
+    yc_rd_addr   = {3'd1, u5(next_x + 13'sd2)}; // y-1 at next_x+2 (arrives t=11 for ELA shift reg!)
     band_rd_addr = {3'd6, u5(next_x)};
     low_rd_addr  = {3'd6, u5(next_x)};
    end
    default: begin
-    yc_rd_addr   = 8'd0;
+    yc_rd_addr   = {3'd2, u5(next_x + 13'sd2)}; // y+1 at next_x+2 (arrives next pixel t=0!)
     band_rd_addr = 8'd0;
     low_rd_addr  = {3'd1, u5(next_x)};
    end
@@ -1321,6 +1352,9 @@ module comb3d_board_line #(
      orig_wr_lat <= original_wr_data;
      aux_ra_r    <= {5'd18, p2d_ptr};
      p2d_s0_q_r  <= aux_q[38:0];
+     // Capture y+1 (s=2) at next_x+1 (issued at prev pixel t=11 -> arrived now!)
+     sp_dn_y[2]  <= sp_dn_y[1]; sp_dn_y[1] <= sp_dn_y[0]; sp_dn_y[0] <= clamp12_q4($signed(yc_q[19:0]));
+     sp_dn_c[1]  <= sp_dn_c[0]; sp_dn_c[0] <= clamp12_q4(20'($signed(yc_q[38:20])));
     end
     4'd1: begin
      aux_wa_r     <= {5'd17, p2d_ptr};
@@ -1333,12 +1367,38 @@ module comb3d_board_line #(
      aux_wd_r      <= {2'd0, p2d_yhf_lat, p2d_oh_lat, p2d_ov_lat};
      aux_ra_r      <= 8'hFF;
      p2d_yhf_old_r <= aux_q[37:30];
+     // Spatial ELA Stage 1 @ t=2 (12-bit Q4 gradients & averages for next_x, zero critical path!)
+     ela_d0_r <= abs13_s(13'(sp_up_y[1]) - 13'(sp_dn_y[1]));
+     ela_dp_r <= abs13_s(13'(sp_up_y[0]) - 13'(sp_dn_y[2]));
+     ela_dm_r <= abs13_s(13'(sp_up_y[2]) - 13'(sp_dn_y[0]));
+     ela_yv_r <= 12'((13'(sp_up_y[1]) + 13'(sp_dn_y[1]) + 13'sd1) >>> 1);
+     ela_yp_r <= 12'((13'(sp_up_y[0]) + 13'(sp_dn_y[2]) + 13'sd1) >>> 1);
+     ela_ym_r <= 12'((13'(sp_up_y[2]) + 13'(sp_dn_y[0]) + 13'sd1) >>> 1);
     end
     4'd3: begin
      aux_wa_r         <= {5'd19, p2d_ptr};
      aux_wd_r         <= {p2d_dot_lat[9:0], p2d_sh_lat, p2d_sv_lat};
      aux_ra_r         <= 8'hFF;
      p2d_dot_lo_old_r <= aux_q[39:30];
+     // Spatial ELA Stage 2 @ t=3: min-gradient direction with +2.0 IRE (+32 Q4) vertical bias
+     begin
+      logic        p_wins, diag_ok, use_diag;
+      logic [12:0] best_dd;
+      logic signed [11:0] best_dy;
+      p_wins   = (ela_dp_r <= ela_dm_r);
+      best_dd  = p_wins ? ela_dp_r : ela_dm_r;
+      best_dy  = p_wins ? ela_yp_r : ela_ym_r;
+      diag_ok  = p_wins ? (sp_up_ok[0] && sp_dn_ok[2]) : (sp_up_ok[2] && sp_dn_ok[0]);
+      use_diag = diag_ok && ((best_dd + 13'd32) < ela_d0_r);
+      ela_y_both_r <= use_diag ? best_dy : ela_yv_r;
+      ela_c_both_r <= -12'((13'(sp_up_c[1]) + 13'(sp_dn_c[1]) + 13'sd1) >>> 1);
+      ela_y_up_r   <= sp_up_y[1];
+      ela_c_up_r   <= -sp_up_c[1];
+      ela_y_dn_r   <= sp_dn_y[1];
+      ela_c_dn_r   <= -sp_dn_c[1];
+      ela_ok_up_r  <= sp_up_ok[1];
+      ela_ok_dn_r  <= sp_dn_ok[1];
+     end
     end
     4'd4: begin
      aux_wa_r <= {5'd16, sm_ptr};
@@ -1378,6 +1438,7 @@ module comb3d_board_line #(
      aux_ra_r     <= {3'd1, u5(next_x)};
      orig_x_nxt   <= aux_q[26:0];
      drep_x_nxt   <= aux_q[30:27];
+     vrep_x_nxt   <= aux_q[32:31];
      yc0_xp1_r    <= yc_q;
      neg_c0_xp1_r <= -20'($signed(yc_q[38:20]));
      b0_x_nxt     <= band_q;
@@ -1386,22 +1447,51 @@ module comb3d_board_line #(
     end
     4'd10: begin
      logic [3:0] drep_wr;
-     // Write orig_wr_lat + delay-matched donor repaired flags {t+2, t-2, t+1, t-1} into aux_mem slot 0!
+     logic [1:0] vrep_wr;
+     logic up_cln, dn_cln, up_cok, dn_cok;
+     // Write orig_wr_lat + delay-matched donor & vertical repaired flags into aux_mem slot 0!
      drep_wr   = f_col_in_w_r ? {donor_repaired[3] && row_valid_f[15], donor_repaired[2] && row_valid_f[12],
                                  donor_repaired[1] && row_valid_f[9],  donor_repaired[0] && row_valid_f[6]} : 4'b0000;
+     vrep_wr   = f_col_in_w_r ? {vert_repaired[1] && row_valid_f[3], vert_repaired[0] && row_valid_f[1]} : 2'b00;
      aux_wa_r  <= {3'd0, f_col_r[4:0]};
-     aux_wd_r  <= {9'd0, drep_wr, orig_wr_lat};
+     aux_wd_r  <= {7'd0, vrep_wr, drep_wr, orig_wr_lat};
      aux_ra_r  <= {5'd17, p2d_ptr};
      vlp_xp1_r <= aux_q[17:0];
      yc0_x_r   <= yc_q;
      b5_x_r    <= band_q;
      low5_x_r  <= low_q;
-     // N3 Stage 2 @ t==10: gate co-sited t+-1 backup weight on clean donors & tight agreement (<= 8 IRE)
+     // Spatial ELA Stage 3 @ t==10: multi-line rot clean-neighbor gating using vrep_x_nxt
+     up_cln = ela_ok_up_r && row_valid_f[1] && !vrep_x_nxt[0];
+     dn_cln = ela_ok_dn_r && row_valid_f[3] && !vrep_x_nxt[1];
+     up_cok = up_cln && po_2_1_f;
+     dn_cok = dn_cln && po_2_3_f;
+     if (up_cln && dn_cln) begin
+      doc_yspat_nxt    <= 20'(ela_y_both_r) <<< 3;
+      doc_cspat_nxt    <= 20'((up_cok && dn_cok) ? ela_c_both_r : (up_cok ? ela_c_up_r : ela_c_dn_r)) <<< 3;
+      doc_spat_ok_nxt  <= 1'b1;
+      doc_spat_cok_nxt <= up_cok || dn_cok;
+     end else if (up_cln) begin
+      doc_yspat_nxt    <= 20'(ela_y_up_r) <<< 3;
+      doc_cspat_nxt    <= 20'(ela_c_up_r) <<< 3;
+      doc_spat_ok_nxt  <= 1'b1;
+      doc_spat_cok_nxt <= up_cok;
+     end else if (dn_cln) begin
+      doc_yspat_nxt    <= 20'(ela_y_dn_r) <<< 3;
+      doc_cspat_nxt    <= 20'(ela_c_dn_r) <<< 3;
+      doc_spat_ok_nxt  <= 1'b1;
+      doc_spat_cok_nxt <= dn_cok;
+     end else begin
+      doc_yspat_nxt    <= 20'sd0;
+      doc_cspat_nxt    <= 20'sd0;
+      doc_spat_ok_nxt  <= 1'b0;
+      doc_spat_cok_nxt <= 1'b0;
+     end
+     // N3 Stage 2 @ t==10: gate co-sited t+-1 backup weight on clean donors & tight agreement
      if (!cnr_m1_ok_next || !cnr_p1_ok_next || drep_x_nxt[0] || drep_x_nxt[1]) doc_adj_w_r <= 3'd0;
-     else if (doc_adj_yd_r <= 21'd512)  doc_adj_w_r <= 3'd4;
-     else if (doc_adj_yd_r <= 21'd768)  doc_adj_w_r <= 3'd3;
-     else if (doc_adj_yd_r <= 21'd1024) doc_adj_w_r <= 3'd2;
-     else                               doc_adj_w_r <= 3'd0;
+     else if (doc_adj_yd_r <= ((doc_mode_f == 2'd2) ? 21'd768  : 21'd512))  doc_adj_w_r <= 3'd4;
+     else if (doc_adj_yd_r <= ((doc_mode_f == 2'd2) ? 21'd1024 : 21'd768))  doc_adj_w_r <= 3'd3;
+     else if (doc_adj_yd_r <= ((doc_mode_f == 2'd2) ? 21'd1408 : 21'd1024)) doc_adj_w_r <= 3'd2;
+     else                                                                    doc_adj_w_r <= 3'd0;
      doc_adj_cok_r <= (po_2_6_f || ps_2_6_f) && (po_2_9_f || ps_2_9_f) && (doc_adj_cd_r <= 21'd1024);
     end
     4'd11: begin
@@ -1409,6 +1499,13 @@ module comb3d_board_line #(
      aux_wd_r      <= mot_wdata[39:0];
      mot_hi_lat    <= mot_wdata[56:40];
      aux_ra_r      <= {5'd16, sm_ptr};
+     // Capture y-1 (s=1) at next_x+2 (issued at t=10 -> arrived now for next pixel's ELA!)
+     sp_up_y[2]  <= sp_up_y[1]; sp_up_y[1] <= sp_up_y[0]; sp_up_y[0] <= clamp12_q4($signed(yc_q[19:0]));
+     sp_up_c[1]  <= sp_up_c[0]; sp_up_c[0] <= clamp12_q4(20'($signed(yc_q[38:20])));
+     doc_yspat_r    <= doc_yspat_nxt;
+     doc_cspat_r    <= doc_cspat_nxt;
+     doc_spat_ok_r  <= doc_spat_ok_nxt;
+     doc_spat_cok_r <= doc_spat_cok_nxt;
      vlp_x_r       <= aux_q[17:0];
      ag_x_r        <= aux_q[30:18];
      vexc_x_r      <= $signed(aux_q[39:31]);
@@ -1444,12 +1541,12 @@ module comb3d_board_line #(
                 ? ((20'(doc_cp_next) - 20'(doc_cn_next)) <= 20'sd1024)
                 : ((20'(doc_cn_next) - 20'(doc_cp_next)) <= 20'sd1024);
       doc_ag  = mot_sm_hd_x_nxt[19:13];
-      if (!doc_p_eff || !doc_n_eff || !doc_ag[6]) w2 = 3'd0;
-      else if (doc_ag[5:0] <= 6'd12)              w2 = 3'd4;
-      else if (doc_ag[5:0] <= 6'd20)              w2 = 3'd3;
-      else if (doc_ag[5:0] <= 6'd28)              w2 = 3'd2;
-      else if (doc_ag[5:0] <= 6'd36)              w2 = 3'd1;
-      else                                        w2 = 3'd0;
+      if (!doc_p_eff || !doc_n_eff || !doc_ag[6])                         w2 = 3'd0;
+      else if (doc_ag[5:0] <= ((doc_mode_f == 2'd2) ? 6'd16 : 6'd12))     w2 = 3'd4;
+      else if (doc_ag[5:0] <= ((doc_mode_f == 2'd2) ? 6'd24 : 6'd20))     w2 = 3'd3;
+      else if (doc_ag[5:0] <= ((doc_mode_f == 2'd2) ? 6'd34 : 6'd28))     w2 = 3'd2;
+      else if (doc_ag[5:0] <= ((doc_mode_f == 2'd2) ? 6'd44 : 6'd36))     w2 = 3'd1;
+      else                                                                w2 = 3'd0;
       use_1s_p = doc_1s_d[3][4] && doc_p_eff;
       use_1s_n = doc_1s_d[3][3] && doc_n_eff;
       w1       = doc_1s_d[3][2:0];
@@ -1509,7 +1606,7 @@ module comb3d_board_line #(
 
    // --- DOC Stage 0 @ t == 0 (lightweight decision + supp0_r / pair_ok_r; NO blend4_20!) ---
    if (t == 4'd0) begin
-    logic in_ap, sh_boost, sh_click, sh_c_click, rep_c_click, sh_snow, d_act;
+    logic in_ap, doc_on, heavy_rot, sh_boost, sh_click, sh_c_click, rep_c_click, sh_snow, sh_spat_clk, use_spat_deep, d_act;
     logic signed [21:0] sp_pay;
     logic signed [20:0] y_err_s, y_oth_s, c_err_s, c_t2_err_s;
     logic [20:0] y_err_abs, y_oth_abs, c_err_abs, c_t2_err_abs;
@@ -1517,8 +1614,10 @@ module comb3d_board_line #(
     logic v_same_sign, v_corrob_clk, v_corrob_snw;
     logic supp0, supp5, supp6;
 
-    in_ap  = cur_in_ap_r;
-    sp_pay = 22'(doc_csp_r) <<< 2;
+    in_ap     = cur_in_ap_r;
+    doc_on    = (doc_mode_f != 2'd0);
+    heavy_rot = (doc_mode_f == 2'd2);
+    sp_pay    = 22'(doc_csp_r) <<< 2;
 
     y_err_s       = 21'(doc_ysp_r) - 21'(doc_ydn_r);
     y_err_abs     = y_err_s[20] ? 21'(-y_err_s) : 21'(y_err_s);
@@ -1531,8 +1630,8 @@ module comb3d_board_line #(
     v_same_sign   = (vexc_x_r != 9'sd0) && (vexc_x_r[8] == y_err_s[20]);
     v_corrob_clk  = v_same_sign && (vexc_abs_r > 8'd16) && (vexc_abs_r >= y_err_half_q2);
     v_corrob_snw  = v_same_sign && (vexc_abs_r > 8'd6)  && (vexc_abs_r >= y_err_half_q2);
-    sh_boost      = doc_sh_ok_r && (doc_w2_r >= 3'd3);
-    sh_click      = doc_sh_ok_r && v_corrob_clk && (y_err_abs > 21'd512) &&
+    sh_boost      = doc_on && doc_sh_ok_r && (doc_w2_r >= 3'd3);
+    sh_click      = doc_on && doc_sh_ok_r && v_corrob_clk && (y_err_abs > 21'd512) &&
                     ((doc_w2_r >= 3'd2) || doc_dup_ok_r || (doc_1s_ok_r && (!doc_oth_ok_r || y_oth_abs > 21'd512)));
     c_err_s       = 21'(doc_csp_r) - 21'(doc_c_dn0_r);
     c_err_abs     = c_err_s[20] ? 21'(-c_err_s) : 21'(c_err_s);
@@ -1541,28 +1640,53 @@ module comb3d_board_line #(
     // Shallow-fade chroma click: RF power dipped (< 19/32), both t+-2 donors are phase-opposite
     // and agree in luma (w2 >= 3) and chroma (|doc_cp - doc_cn| <= 8 IRE), yet spatial chroma
     // jumped by > 12 IRE (1536 Q7). Replaces corrupt chroma cleanly while preserving luma.
-    sh_c_click    = in_ap && orig_x_r[26] && !orig_x_r[25] && orig_x_r[24] &&
+    sh_c_click    = doc_on && in_ap && orig_x_r[26] && !orig_x_r[25] && orig_x_r[24] &&
                     (doc_w2_r >= 3'd3) && po_2_12_f && po_2_15_f &&
                     doc_cpn_ok_r && (c_err_abs > 21'd1536);
     // Moving-dropout chroma click:
-    //  - Deep dropout / 1-fsc bridged pixel (orig_x_r[25]==1) where motion left wc < 4, yet t+-2
-    //    donors agree in chroma (<= 8 IRE) while spatial chroma jumped > 12 IRE (1536 Q7).
-    //  - Moving shallow fade (orig_x_r[26]==1, w2 < 3) where t+-2 donors are near-achromatic
-    //    (|doc_cp|, |doc_cn| <= 6 IRE) while spatial chroma jumped > 16 IRE (2048 Q7).
-    // Replaces only corrupt chroma with c_t2_q7 (luma weight wy untouched -> zero motion ghosting).
-    rep_c_click   = in_ap && orig_x_r[24] && doc_c_t2_val_r && (
+    rep_c_click   = doc_on && in_ap && orig_x_r[24] && doc_c_t2_val_r && (
                     (orig_x_r[25] && (doc_wc_r < 3'd4) && (c_t2_err_abs > 21'd1536)) ||
                     (orig_x_r[26] && !orig_x_r[25] && (doc_w2_r < 3'd3) && doc_achrom_r && (c_t2_err_abs > 21'd2048)));
     sh_snow       = sh_boost && v_corrob_snw && (y_err_abs > 21'd192) && !sh_click;
-    d_act     = in_ap && orig_x_r[24] && ((orig_x_r[25] && (doc_wy_r != 3'd0)) || sh_click || sh_snow || sh_c_click || rep_c_click);
+    // Moving-scene 3-direction Spatial ELA fallback:
+    //  - Normal & Heavy Rot: deep dropout where temporal DOC was motion-vetoed (wy==0) or partial (wy<4)
+    //  - Heavy Rot only: strong vertically-corroborated shallow spark (>6 IRE outside [y-1, y+1]) when wy==0
+    use_spat_deep = doc_on && in_ap && orig_x_r[24] && orig_x_r[25] && doc_spat_ok_r && (doc_wy_r < 3'd4);
+    sh_spat_clk   = heavy_rot && doc_sh_ok_r && !sh_click && !sh_snow && doc_spat_ok_r && (doc_wy_r == 3'd0) && (vexc_abs_r > 8'd24);
+    d_act         = doc_on && in_ap && orig_x_r[24] &&
+                    ((orig_x_r[25] && ((doc_wy_r != 3'd0) || doc_spat_ok_r)) ||
+                     sh_click || sh_snow || sh_c_click || rep_c_click || sh_spat_clk);
 
     doc_active_r    <= d_act;
-    shallow_click_r <= sh_click || sh_c_click || rep_c_click;
+    shallow_click_r <= sh_click || sh_c_click || rep_c_click || sh_spat_clk;
     shallow_snow_r  <= sh_snow;
     shallow_boost_r <= sh_boost;
-    doc_wyeff_r     <= ((sh_c_click || rep_c_click) && !sh_click && !sh_snow && !(orig_x_r[25] && (doc_wy_r != 3'd0))) ? 3'd0 : (sh_snow ? 3'd2 : doc_wy_r);
-    doc_wceff_r     <= rep_c_click ? 3'd4 : (sh_snow ? ((po_2_12_f && po_2_15_f) ? 3'd2 : 3'd0) : doc_wc_r);
-    doc_cdn_r       <= rep_c_click ? doc_c_t2_r : doc_c_dn0_r;
+    if (use_spat_deep) begin
+     // Blend clean Spatial ELA (as base) with any partial temporal weight wy -> 0% corrupted RF leakage!
+     doc_ybase_r    <= doc_yspat_r;
+     doc_wyeff_r    <= doc_wy_r;
+     doc_cbase_r    <= doc_spat_cok_r ? doc_cspat_r : doc_csp_r;
+     doc_wceff_r    <= rep_c_click ? 3'd4 : doc_wc_r;
+     doc_cdn_r      <= rep_c_click ? doc_c_t2_r : doc_c_dn0_r;
+     doc_temp_hit_r <= (doc_wy_r >= 3'd2);
+     doc_spat_hit_r <= (doc_wy_r < 3'd2);
+    end else if (sh_spat_clk) begin
+     doc_ybase_r    <= doc_yspat_r;
+     doc_wyeff_r    <= 3'd0;
+     doc_cbase_r    <= doc_spat_cok_r ? doc_cspat_r : doc_csp_r;
+     doc_wceff_r    <= rep_c_click ? 3'd4 : 3'd0;
+     doc_cdn_r      <= rep_c_click ? doc_c_t2_r : doc_c_dn0_r;
+     doc_temp_hit_r <= 1'b0;
+     doc_spat_hit_r <= 1'b1;
+    end else begin
+     doc_ybase_r    <= doc_ysp_r;
+     doc_cbase_r    <= doc_csp_r;
+     doc_wyeff_r    <= ((sh_c_click || rep_c_click) && !sh_click && !sh_snow && !(orig_x_r[25] && (doc_wy_r != 3'd0))) ? 3'd0 : (sh_snow ? 3'd2 : doc_wy_r);
+     doc_wceff_r    <= rep_c_click ? 3'd4 : (sh_snow ? ((po_2_12_f && po_2_15_f) ? 3'd2 : 3'd0) : doc_wc_r);
+     doc_cdn_r      <= rep_c_click ? doc_c_t2_r : doc_c_dn0_r;
+     doc_temp_hit_r <= d_act;
+     doc_spat_hit_r <= 1'b0;
+    end
 
     supp0 = (cur_x >= 13'sd1 && cur_x < WIDTH - 1) && b0_x_r[21] && low0_x_r[21];
     supp5 = (cur_x >= 13'sd1 && cur_x < WIDTH - 1) && b5_x_r[21] && low5_x_r[21];
@@ -1620,8 +1744,8 @@ module comb3d_board_line #(
     logic [2:0] wm4, ws4, g4_m0;
     logic asym_en;
 
-    y_bl_q7 = blend4_20(doc_ysp_r, doc_ydn_r, doc_wyeff_r);
-    c_bl_q7 = blend4_20(doc_csp_r, doc_cdn_r, doc_wceff_r);
+    y_bl_q7 = blend4_20(doc_ybase_r, doc_ydn_r, doc_wyeff_r);
+    c_bl_q7 = blend4_20(doc_cbase_r, doc_cdn_r, doc_wceff_r);
     orig_q7 = 22'(y_bl_q7) + 22'(c_bl_q7);
     if (orig_q7 > 22'sd262143)       orig_sat_q7 = 19'sd262143;
     else if (orig_q7 < -22'sd262144) orig_sat_q7 = -19'sd262144;
@@ -1695,8 +1819,10 @@ module comb3d_board_line #(
      out_y_f     <= 26'(p2_orig_r) - (26'(res2) <<< 3);
      out_good_f  <= p2_good_r;
      out_pixel_f <= p2_pixel_r;
-     out_dec_f   <= {ld, cd, p2_orig_r, sat19(p2_fallback_r), sat19(p2_temporal_r), p2_alpha_r, p2_good_r};
-     out_hd_f    <= (in_ap_p2 && !p2_used1s_r) ? p2_hd_r : 7'sd0;
+     out_dec_f      <= {ld, cd, p2_orig_r, sat19(p2_fallback_r), sat19(p2_temporal_r), p2_alpha_r, p2_good_r};
+     out_hd_f       <= (in_ap_p2 && !p2_used1s_r) ? p2_hd_r : 7'sd0;
+     out_doc_temp_f <= in_ap_p2 && p2_doc_temp_r;
+     out_doc_spat_f <= in_ap_p2 && p2_doc_spat_r;
     end
    end
 
@@ -1858,6 +1984,8 @@ module comb3d_board_line #(
      p1_motion_r   <= (mot_sm_hd_x_r[11:0] >= 12'd2048) ? 12'd2048 : mot_sm_hd_x_r[11:0];
      p1_agree_r    <= (ag_x_r[11:0] >= 12'd3072) ? 12'd3072 : ag_x_r[11:0];
      p1_hd_r       <= $signed(mot_sm_hd_x_r[44:38]);
+     p1_doc_temp_r <= doc_temp_hit_r;
+     p1_doc_spat_r <= doc_spat_hit_r;
     end
    end
 
@@ -1890,6 +2018,8 @@ module comb3d_board_line #(
     p2_ynr_r      <= p1_ynr_asym_r ? 5'sd0 : p1_ynr_r;
     p2_cnr_r      <= p1_cnr_r;
     p2_hd_r       <= (p1_ynr_asym_r && (p1_hd_r == 7'sd0)) ? -7'(p1_ynr_r) : p1_hd_r;
+    p2_doc_temp_r <= p1_doc_temp_r;
+    p2_doc_spat_r <= p1_doc_spat_r;
    end
 
    // --- 3-Stage Pipelined 5-Field Y/C NR (Stage A @ t=2,4,6,8 -> B @ t=3,5,7,9 -> C @ t=4,6,8,10) ---
@@ -2082,6 +2212,7 @@ module comb3d_board_line #(
    for (int j = 0; j < 8; j++) hd_g4_d[j] <= 4'd0;
    hd_y_ok <= 6'd0; hd_dcv_prev <= 12'd0; hd_ok_d <= 4'd0;
    doc_ema_p <= 8'd128; doc_ema_n <= 8'd128; doc_ema_upd_r <= 1'b0; doc_click_d1_r <= 1'b0; doc_clean_cnt <= 4'd0; doc_cooldown <= 3'd0;
+   sp_up_ok <= 3'd0; sp_dn_ok <= 3'd0;
    for (int j = 0; j < 4; j++) doc_1s_d[j] <= 5'd0;
    c1_v <= 1'b0; c1_diff_we <= 1'b0; c2_v <= 1'b0; c2_diff_we <= 1'b0; c3_v <= 1'b0; c4_v <= 1'b0; c5_v <= 1'b0;
    p1_valid_r <= 1'b0; p2_valid_r <= 1'b0; out_v_f <= 1'b0;
@@ -2267,6 +2398,17 @@ module comb3d_board_line #(
     vlp_n_good_r    <= s3_lgood && po_15_14_f && po_15_16_f;
    end
 
+   // Spatial ELA shift-register valid flags (resettable on f_clear_r)
+   if (t == 4'd0) begin
+    logic signed [12:0] rx;
+    rx = next_x + 13'sd1;
+    sp_dn_ok <= {sp_dn_ok[1:0], yc_q[39] && (rx >= 13'sd0) && (rx < WIDTH)};
+   end else if (t == 4'd11) begin
+    logic signed [12:0] rx;
+    rx = next_x + 13'sd2;
+    sp_up_ok <= {sp_up_ok[1:0], yc_q[39] && (rx >= 13'sd0) && (rx < WIDTH)};
+   end
+
    // DOC 1-sided film-cadence EMA update (pipelined: click latch @ t == 1, abs/clamp @ t == 2, EMA @ t == 3)
    if (t == 4'd1) begin
     doc_click_d1_r <= orig_x_r[25] || shallow_click_r;
@@ -2346,6 +2488,7 @@ module comb3d_board_line #(
    done <= 1'b0; elapsed_clocks <= 32'd0;
    out_reg_v <= 1'b0; out_reg_y <= 26'sd0; out_reg_c <= 25'sd0; out_reg_good <= 1'b0;
    out_reg_pixel <= 10'd0; out_reg_dec <= 85'd0; out_reg_hd <= 7'sd0;
+   out_reg_doc_temp <= 1'b0; out_reg_doc_spat <= 1'b0;
    f_clear <= 1'b1; f_en <= 1'b0; f_micro <= 2'd0;
    po_2_1   <= phase_opp_f(row_phase_good[2],  row_phase_good[1],  row_vswitch[2],  row_vswitch[1],  row_phase[2],  row_phase[1]);
    po_2_3   <= phase_opp_f(row_phase_good[2],  row_phase_good[3],  row_vswitch[2],  row_vswitch[3],  row_phase[2],  row_phase[3]);
@@ -2376,6 +2519,7 @@ module comb3d_board_line #(
    scene_pair_good_r <= scene_pair_good;
    dup_prev_r        <= dup_prev;
    dup_next_r        <= dup_next;
+   doc_mode_r        <= doc_mode;
   end else begin
    done <= 1'b0;
    if (busy) elapsed_clocks <= elapsed_clocks + 32'd1;
@@ -2399,6 +2543,7 @@ module comb3d_board_line #(
     // synthesis translate_on
     out_reg_v <= 1'b1; out_reg_y <= out_y_f; out_reg_c <= out_c_f; out_reg_good <= out_good_f;
     out_reg_pixel <= out_pixel_f; out_reg_dec <= out_dec_f; out_reg_hd <= out_hd_f;
+    out_reg_doc_temp <= out_doc_temp_f; out_reg_doc_spat <= out_doc_spat_f;
    end else if (out_fire) begin
     out_reg_v <= 1'b0;
    end

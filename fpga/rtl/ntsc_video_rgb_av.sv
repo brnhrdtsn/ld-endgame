@@ -29,7 +29,10 @@ module ntsc_video_rgb_av #(parameter bit BURST_RECOVERY=0,parameter bit PHASE_ON
  output wire [23:0] cc_word,
  output wire [23:0] wss_word,
  output wire [23:0] ped_word,
- output wire [23:0] do_word
+ output wire [23:0] do_word,
+ input  logic [1:0] doc_mode = 2'd1,
+ output wire [23:0] doc_temp_word,
+ output wire [23:0] doc_spat_word
 , output wire drain_idle
 , input wire finish,core_cold_reset,source_restart,memory_ready,
 output wire [29:0] comb_awaddr,
@@ -81,7 +84,7 @@ output wire comb_rready
  comb3d_board_engine #(.PAL_MODE(PAL_MODE),.PAL_COMB_MODE(PAL_COMB_MODE)) comb(.fast_clk(sync_fast_clk),.status_observe(observe_engine),.clk,.reset(core_cold_reset),.source_restart,.memory_ready,.finish(pfinish),
   .in_valid(pv),.in_ready(pr),.in_sample(sample),.in_good(pg),.in_repaired(p_repaired),.in_shallow(p_shallow),.in_known(pk),.in_parity(pp),.in_setup(ps),
   .in_field(pf),.in_line(pl),.in_slot(slot),.in_pixel(pixel),.in_c2(c2),.in_c2_good(c2_good),
-  .desc_valid(pd),.desc_good(ph),.desc_vswitch(pvsw),.desc_phase(phase),.desc_line(pl),
+  .desc_valid(pd),.desc_good(ph),.desc_vswitch(pvsw),.desc_phase(phase),.desc_line(pl),.doc_mode,.doc_temp_word,.doc_spat_word,
   .out_valid(yv),.out_ready(yr),.out_y(yy),.out_c(yc),.out_good(yg),.out_pixel(yx),.out_slot(yslot),
   .out_parity(yp),.out_setup(ys),.out_field(yf),.out_line(yl),.out_desc_valid(yd),.out_desc_good(yh),.out_desc_vswitch(yvsw),.out_desc_phase(yphase),
   .out_cancel,.fault(comb_fault),.protocol_error(comb_error),.drain_idle(comb_idle),.dropped_fields(field_drops),.dropped_lines(comb_drops),

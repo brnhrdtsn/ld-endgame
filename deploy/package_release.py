@@ -54,6 +54,7 @@ REQUIRED_ARM64_ARTIFACTS = (
     "endgame_rf_dma.ko",
     "dw-axi-dmac-platform.ko",
     "librf_stream.so",
+    "librf_std_detect.so",
     "rf_live_pack.so",
     "ethadc_packets.so",
     "digital-adc",
@@ -79,10 +80,12 @@ UI_HPS_PY = (
     "ethadc_control.py",
     "fpga_core.py",
     "osd_renderer.py",
+    "rf_diagnostics.py",
     "rf_eq_solver.py",
     "rf_extent.py",
     "rf_snapshot.py",
     "rf_source_owner.py",
+    "rf_standard_detect.py",
     "teletext_decoder.py",
     "vbi_decoder.py",
     "video_loops.py",
@@ -207,9 +210,10 @@ def build_runtime_tarball(repo_root: Path, arm64_dir: Path, out_path: Path) -> s
     """Build clean /run runtime.tar.gz and return SHA-256 of endgame_rf_capture.ko."""
     rf_cap_sha = sha256_file(arm64_dir / "endgame_rf_capture.ko")
     with tarfile.open(out_path, "w:gz", compresslevel=9) as tf:
-        # 1. /run/endgame-ui/hps/*.py
+        # 1. /run/endgame-ui/hps/*.py + native RF standard detector
         for name in UI_HPS_PY:
             _add_file_to_tar(tf, repo_root / "hps" / name, f"endgame-ui/hps/{name}", mode=0o644, text_lf=True)
+        _add_file_to_tar(tf, arm64_dir / "librf_std_detect.so", "endgame-ui/hps/librf_std_detect.so", mode=0o755)
 
         # 2. /run/endgame-efm/ (kernel modules, native libs, replay binaries, python)
         for ko in ("endgame_audio_return.ko", "endgame_analog_dma.ko", "dw-axi-dmac-platform.ko", "endgame_rf_dma.ko"):
@@ -312,7 +316,7 @@ def package_release(
             (stage / "systemd" / unit.name).write_bytes(_normalize_lf(unit.read_bytes()))
 
         # Scripts & README
-        for script_name in ("load.sh", "prepare.sh", "bind-rf.sh", "web.sh", "certificate.py"):
+        for script_name in ("load.sh", "prepare.sh", "bind-rf.sh", "switch-core.sh", "web.sh", "certificate.py"):
             src = repo_root / "deploy" / "scripts" / script_name
             (stage / "scripts" / script_name).write_bytes(_normalize_lf(src.read_bytes()))
         (stage / "install.sh").write_bytes(

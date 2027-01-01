@@ -34,6 +34,9 @@ module pal_n2_comb_worker #(
  input  wire [REF_CNT-1:0]    job_reference_valid,
  input  wire [1:0]            job_3d_ok,
  input  wire                  job_cancel,
+ input  wire [1:0]            doc_mode = 2'd1,
+ output wire [23:0]           doc_temp_word,
+ output wire [23:0]           doc_spat_word,
  output logic                 job_done,
  output wire                  job_odd_active,
  output wire                  idle,
@@ -105,6 +108,11 @@ module pal_n2_comb_worker #(
 
  function automatic logic [17:0] abs18(input logic signed [17:0] v);
   abs18 = v[17] ? 18'(-v) : 18'(v);
+ endfunction
+
+ function automatic logic signed [17:0] minmod18(input logic signed [17:0] a, input logic signed [17:0] b);
+  if (a[17] != b[17]) return 18'sd0;
+  return (abs18(a) <= abs18(b)) ? a : b;
  endfunction
 
  function automatic logic [18:0] abs19(input logic signed [18:0] v);
@@ -838,11 +846,16 @@ module pal_n2_comb_worker #(
  logic signed [17:0] eb_dp_sr [0:2], eb_dn_sr [0:2];
 
  // PAL 3D Temporal DOC & Donor Quarantine shift registers + causal 1-sided EMA
- logic signed [16:0] eb_sp_sr [0:3], eb_sn_sr [0:3];
+ logic signed [16:0] eb_sp_sr [0:3], eb_sn_sr [0:3], eb_ct2_sr [0:3];
  logic signed [17:0] eb_cpinv_sr [0:3], eb_cninv_sr [0:3];
  logic [2:0]         eb_prep_sr, eb_nrep_sr, eb_pg_sr, eb_ng_sr;
  logic [3:0]         eb_p3ok_sr, eb_n3ok_sr;
  logic [1:0]         eb_crep_sr, eb_cshal_sr;
+ logic [2:0]         eb_top_ok_sr, eb_bot_ok_sr, eb_top2_ok_sr;
+ logic [1:0]         doc_mode_r;
+ logic [19:0]        pal_doc_temp_px, pal_doc_spat_px;
+ assign doc_temp_word = {4'hC, doc_mode_r, doc_mode, pal_doc_temp_px[19:4]};
+ assign doc_spat_word = {4'h9, 4'd0, pal_doc_spat_px[19:4]};
  logic [7:0]         pal_doc_ema_p, pal_doc_ema_n;
  logic [3:0]         pal_doc_clean_cnt;
  logic [2:0]         pal_doc_cooldown;
@@ -856,19 +869,20 @@ module pal_n2_comb_worker #(
  logic               eb2_g;
  logic [4:0]         eb2_wp, eb2_wf, eb2_sm;
  logic [12:0]        eb2_rec;
- logic               eb2_doc_rep, eb2_doc_shal;
+ logic               eb2_doc_rep, eb2_doc_shal, eb2_spat_ok;
  logic [1:0]         eb2_doc_mode; // 0=none, 1=2-sided, 2=1-sided prev, 3=1-sided next
  logic [4:0]         eb2_doc_w;
  logic signed [17:0] eb2_y_p_don, eb2_y_n_don, eb2_cpinv_c, eb2_cninv_c, eb2_y_vmid;
+ logic signed [17:0] eb2_y_spat, eb2_c_spat;
 
  (* multstyle = "dsp" *) logic signed [35:0] eb3_ctemp_p;
  logic signed [17:0] eb3_c3l, eb3_bbc;
  logic signed [16:0] eb3_f0;
  logic               eb3_g;
  logic [4:0]         eb3_sm;
- logic               eb3_doc_rep, eb3_doc_shal, eb3_cpn_ok;
+ logic               eb3_doc_rep, eb3_doc_shal, eb3_cpn_ok, eb3_spat_ok, eb3_doc_is_spat;
  logic [4:0]         eb3_doc_w;
- logic signed [17:0] eb3_y_don, eb3_c_don, eb3_y_vmid;
+ logic signed [17:0] eb3_y_don, eb3_c_don, eb3_y_vmid, eb3_y_spat, eb3_c_spat;
 
  // Stage 4: 5-tap shift reg for 3-tap horizontal fsc bandpass (0.5*ct[x] - 0.25*(ct[x-2]+ct[x+2]))
  logic signed [17:0] eb4_ctl_sr [0:4];
@@ -879,6 +893,7 @@ module pal_n2_comb_worker #(
  logic               eb4_v_sr   [0:2];
  logic [4:0]         eb4_doc_w_sr [0:2];
  logic signed [17:0] eb4_ydn_sr   [0:2];
+ logic [2:0]         eb4_doc_temp_sr, eb4_doc_spat_sr;
 
  // Active emit row metadata shortcuts
  wire [8:0]         em_r       = emit_row;
@@ -902,9 +917,11 @@ module pal_n2_comb_worker #(
  wire [5:0]         em_omc_p    = rm_omc_p[em_mot_b];
  wire [5:0]         em_omc_n    = rm_omc_n[em_mot_b];
 
- // Bank selection for cur[em-1], cur[em], cur[em+1] (on ROW_FIRST mirror em+1; on ROW_LAST use em-2 for 2L comb!)
+ // Bank selection for cur[em-2], cur[em-1], cur[em], cur[em+1] (cur[em-2] has exact +180 deg & same V-switch!)
  wire [1:0] em_cur_b    = em_r[1:0];
  wire [1:0] em_top_b    = (em_r == ROW_FIRST) ? (em_r[1:0] + 2'd1) : (em_r[1:0] - 2'd1);
+ wire [1:0] em_top2_b   = em_r[1:0] - 2'd2;
+ wire       em_has_top2 = (em_r >= (ROW_FIRST + 9'd2));
  wire [1:0] em_bot_b    = (em_r == ROW_LAST)  ? (em_r[1:0] - 2'd2) : (em_r[1:0] + 2'd1);
 
  // Pulse out_desc_valid at pixel 103 (after pixel 0 sets cap_active=1 in rgb_shared_line!)
@@ -1008,8 +1025,10 @@ module pal_n2_comb_worker #(
    pal_doc_ema_p     <= 8'd255; pal_doc_ema_n <= 8'd255;
    pal_doc_clean_cnt <= 4'd0;   pal_doc_cooldown <= 3'd0;
    for (int k = 0; k < 8; k++) pal_doc_hist[k] <= 4'd0;
-   eb2_doc_rep <= 1'b0; eb2_doc_shal <= 1'b0; eb2_doc_mode <= 2'd0; eb2_doc_w <= 5'd0;
-   eb3_doc_rep <= 1'b0; eb3_doc_shal <= 1'b0; eb3_cpn_ok   <= 1'b0; eb3_doc_w <= 5'd0;
+   eb2_doc_rep <= 1'b0; eb2_doc_shal <= 1'b0; eb2_spat_ok <= 1'b0; eb2_doc_mode <= 2'd0; eb2_doc_w <= 5'd0;
+   eb3_doc_rep <= 1'b0; eb3_doc_shal <= 1'b0; eb3_cpn_ok <= 1'b0; eb3_spat_ok <= 1'b0; eb3_doc_is_spat <= 1'b0; eb3_doc_w <= 5'd0;
+   eb4_doc_temp_sr <= 3'd0; eb4_doc_spat_sr <= 3'd0;
+   doc_mode_r <= 2'd1; pal_doc_temp_px <= 20'd0; pal_doc_spat_px <= 20'd0;
    out_valid        <= 1'b0;
    out_y            <= 26'sd0; out_c <= 25'sd0; out_good <= 1'b0;
    out_pixel        <= 10'd0; out_slot <= 9'd0; out_parity <= 1'b0; out_setup <= 1'b0;
@@ -1181,6 +1200,7 @@ module pal_n2_comb_worker #(
     end
 
     S_FIELD_INIT: begin
+     doc_mode_r       <= doc_mode;
      fetch_row        <= ROW_FIRST;
      emit_row         <= ROW_FIRST;
      have_prev_row    <= 1'b0;
@@ -1579,6 +1599,7 @@ module pal_n2_comb_worker #(
        scan_x    <= 11'd0;
        eb1_v <= 1'b0; eb2_v <= 1'b0; eb3_v <= 1'b0;
        for (int k = 0; k < 3; k++) begin eb4_v_sr[k] <= 1'b0; eb4_doc_w_sr[k] <= 5'd0; end
+       eb4_doc_temp_sr <= 3'd0; eb4_doc_spat_sr <= 3'd0;
        pal_doc_ema_p <= 8'd255; pal_doc_ema_n <= 8'd255;
        pal_doc_clean_cnt <= 4'd0; pal_doc_cooldown <= 3'd0;
        for (int k = 0; k < 8; k++) pal_doc_hist[k] <= 4'd0;
@@ -1614,10 +1635,11 @@ module pal_n2_comb_worker #(
       eb2_v <= 1'b0;
       if (eb1_v) begin
        logic [9:0] clx;
-       logic [19:0] p_cur, p_top, p_bot, p_prv, p_ptop, p_pbot, p_nxt, p_ntop, p_nbot;
-       logic signed [16:0] s_cur, s_top, s_bot, s_prv, s_ptop, s_pbot, s_nxt, s_ntop, s_nbot;
+       logic [19:0] p_cur, p_top, p_top2, p_bot, p_prv, p_ptop, p_pbot, p_nxt, p_ntop, p_nbot;
+       logic signed [16:0] s_cur, s_top, s_top2, s_bot, s_prv, s_ptop, s_pbot, s_nxt, s_ntop, s_nbot;
        logic signed [17:0] d_p, d_n, c0_p, c0_n, c_pinv_now, c_ninv_now;
        logic               c_rep_now, c_sh_now, p_g_now, p_rep_now, p_3ok_now, n_g_now, n_rep_now, n_3ok_now;
+       logic               top_cln_now, bot_cln_now, top2_cln_now;
        logic [14:0] mt_w, mm_w, mb_w;
        logic [4:0] mp_col, mf_col, mh_col, mp_max, mf_max, mh_max;
        logic signed [17:0] c0p_c, cmp_c, cpp_c, c0n_c, cmn_c, cpn_c;
@@ -1628,6 +1650,7 @@ module pal_n2_comb_worker #(
        clx    = (eb1_x > {1'b0, LAST_PX}) ? LAST_PX : eb1_x[9:0];
        p_cur  = pick_px4(em_cur_b,   clx[0], q_c0, q_c1, q_c2, q_c3);
        p_top  = pick_px4(em_top_b,   clx[0], q_c0, q_c1, q_c2, q_c3);
+       p_top2 = pick_px4(em_top2_b,  clx[0], q_c0, q_c1, q_c2, q_c3);
        p_bot  = pick_px4(em_bot_b,   clx[0], q_c0, q_c1, q_c2, q_c3);
        p_prv  = pick_px3(em_mot_b,   clx[0], q_p0, q_p1, q_p2);
        p_ptop = pick_px3(em_mot_top, clx[0], q_p0, q_p1, q_p2);
@@ -1638,6 +1661,7 @@ module pal_n2_comb_worker #(
 
        s_cur  = (em_c_ok && p_cur[17]) ? $signed(p_cur[16:0]) : 17'sd0;
        s_top  = p_top[17] ? $signed(p_top[16:0]) : s_cur;
+       s_top2 = (em_has_top2 && p_top2[17]) ? $signed(p_top2[16:0]) : s_cur;
        s_bot  = p_bot[17] ? $signed(p_bot[16:0]) : s_cur;
        s_prv  = (em_p_ok && p_prv[17]) ? $signed(p_prv[16:0]) : s_cur;
        s_nxt  = (em_n_ok && p_nxt[17]) ? $signed(p_nxt[16:0]) : s_cur;
@@ -1646,8 +1670,11 @@ module pal_n2_comb_worker #(
        s_ntop = (em_n_top_ok && p_ntop[17]) ? $signed(p_ntop[16:0]) : s_nxt;
        s_nbot = (em_n_bot_ok && p_nbot[17]) ? $signed(p_nbot[16:0]) : s_nxt;
 
-       c_rep_now = em_c_ok && p_cur[17] && p_cur[18];
-       c_sh_now  = em_c_ok && p_cur[17] && p_cur[19];
+       c_rep_now    = em_c_ok && p_cur[17] && p_cur[18];
+       c_sh_now     = em_c_ok && p_cur[17] && p_cur[19];
+       top_cln_now  = !em_is_first && p_top[17] && !p_top[18];
+       bot_cln_now  = !em_is_last  && p_bot[17] && !p_bot[18];
+       top2_cln_now = em_has_top2  && p_top2[17] && !p_top2[18];
        p_g_now   = em_p_ok && p_prv[17];
        p_rep_now = p_g_now && p_prv[18];
        p_3ok_now = p_g_now && !p_rep_now && em_p_top_ok && em_p_bot_ok &&
@@ -1684,13 +1711,14 @@ module pal_n2_comb_worker #(
         end
         for (int k = 0; k < 3; k++) begin eb_dp_sr[k] <= c0_p; eb_dn_sr[k] <= c0_n; end
         for (int k = 0; k < 4; k++) begin
-         eb_sp_sr[k] <= s_prv; eb_sn_sr[k] <= s_nxt;
+         eb_sp_sr[k] <= s_prv; eb_sn_sr[k] <= s_nxt; eb_ct2_sr[k] <= s_top2;
          eb_cpinv_sr[k] <= c_pinv_now; eb_cninv_sr[k] <= c_ninv_now;
         end
         eb_prep_sr  <= {3{p_rep_now}}; eb_nrep_sr  <= {3{n_rep_now}};
         eb_pg_sr    <= {3{p_g_now}};   eb_ng_sr    <= {3{n_g_now}};
         eb_p3ok_sr  <= {4{p_3ok_now}}; eb_n3ok_sr  <= {4{n_3ok_now}};
-        eb_crep_sr  <= {2{c_rep_now}}; eb_cshal_sr <= {2{c_sh_now}};
+        eb_crep_sr   <= {2{c_rep_now}}; eb_cshal_sr <= {2{c_sh_now}};
+        eb_top_ok_sr <= {3{top_cln_now}}; eb_bot_ok_sr <= {3{bot_cln_now}}; eb_top2_ok_sr <= {3{top2_cln_now}};
        end else begin
         for (int k = 4; k >= 1; k--) begin
          eb_mp_sr[k] <= eb_mp_sr[k-1]; eb_mf_sr[k] <= eb_mf_sr[k-1]; eb_mh_sr[k] <= eb_mh_sr[k-1];
@@ -1703,10 +1731,10 @@ module pal_n2_comb_worker #(
         for (int k = 2; k >= 1; k--) begin eb_dp_sr[k] <= eb_dp_sr[k-1]; eb_dn_sr[k] <= eb_dn_sr[k-1]; end
         eb_dp_sr[0] <= c0_p; eb_dn_sr[0] <= c0_n;
         for (int k = 3; k >= 1; k--) begin
-         eb_sp_sr[k] <= eb_sp_sr[k-1]; eb_sn_sr[k] <= eb_sn_sr[k-1];
+         eb_sp_sr[k] <= eb_sp_sr[k-1]; eb_sn_sr[k] <= eb_sn_sr[k-1]; eb_ct2_sr[k] <= eb_ct2_sr[k-1];
          eb_cpinv_sr[k] <= eb_cpinv_sr[k-1]; eb_cninv_sr[k] <= eb_cninv_sr[k-1];
         end
-        eb_sp_sr[0] <= s_prv; eb_sn_sr[0] <= s_nxt;
+        eb_sp_sr[0] <= s_prv; eb_sn_sr[0] <= s_nxt; eb_ct2_sr[0] <= s_top2;
         eb_cpinv_sr[0] <= c_pinv_now; eb_cninv_sr[0] <= c_ninv_now;
         eb_prep_sr  <= {eb_prep_sr[1:0],  p_rep_now};
         eb_nrep_sr  <= {eb_nrep_sr[1:0],  n_rep_now};
@@ -1714,8 +1742,11 @@ module pal_n2_comb_worker #(
         eb_ng_sr    <= {eb_ng_sr[1:0],    n_g_now};
         eb_p3ok_sr  <= {eb_p3ok_sr[2:0],  p_3ok_now};
         eb_n3ok_sr  <= {eb_n3ok_sr[2:0],  n_3ok_now};
-        eb_crep_sr  <= {eb_crep_sr[0],    c_rep_now};
-        eb_cshal_sr <= {eb_cshal_sr[0],   c_sh_now};
+        eb_crep_sr   <= {eb_crep_sr[0],    c_rep_now};
+        eb_cshal_sr  <= {eb_cshal_sr[0],   c_sh_now};
+        eb_top_ok_sr <= {eb_top_ok_sr[1:0], top_cln_now};
+        eb_bot_ok_sr <= {eb_bot_ok_sr[1:0], bot_cln_now};
+        eb_top2_ok_sr <= {eb_top2_ok_sr[1:0], top2_cln_now};
        end
 
        if (eb1_x >= 11'd2 && eb1_x <= {1'b0, LAST_PX} + 11'd2) begin
@@ -1728,6 +1759,11 @@ module pal_n2_comb_worker #(
         logic signed [19:0] cp_bpf, cn_bpf, cp_1d, cn_1d;
         logic signed [17:0] cpinv_use, cninv_use, q_pinv, q_ninv, y_p_don_v, y_n_don_v;
         logic               h_p_ok, h_n_ok, h_p_only, h_n_only;
+        logic signed [17:0] yt_m1, yt_0, yt_p1, yb_m1, yb_0, yb_p1, yt_c0, yb_c0, yt2_c0, ct2_inv;
+        logic signed [17:0] y_v0, y_dp, y_dm, cp_a, cp_b, cm_a, cm_b, y_sp_v, c_sp_v;
+        logic [18:0]        ela_d0, ela_dp, ela_dm, best_dd;
+        logic signed [17:0] best_dy;
+        logic               top_c_ok, bot_c_ok, top2_c_ok, diag_c_ok, sp_ok_v, doc_on_p, heavy_p;
 
         cur_x  = 10'(eb1_x - 11'd2);
         mp_max = mp_col;
@@ -1788,11 +1824,63 @@ module pal_n2_comb_worker #(
          y_n_don_v = 18'(eb_sn_sr[1]) + cn_1d[17:0];
         end
 
-        // PAL 3-tier DOC decision (active PAL picture rows >= 22, x in [60..1011])
+        // PAL 3-Direction Moving-Scene Edge-Directed Spatial DOC:
+        // - Gradients use 100% chroma-free 1D notch estimates so color bars never trigger false diagonals.
+        // - 0-deg vertical uses (s_top(x)+s_bot(x))/2 (C_top+C_bot=0 identically in PAL, 0 blur!).
+        // - +-45 deg diagonals use sharp (s_top(x+-1)+s_bot(x-+1))/2 - minmod(c_a,c_b) (0 blur + chroma cancel!).
+        // - Chroma uses cur[r-2] (+180 deg, identical V-switch -> exact +U/+V sign with 0 extra M20Ks!).
+        yt_m1  = (18'(eb_cm_sr[3]) + 18'(eb_cm_sr[1])) >>> 1;
+        yt_0   = (18'(eb_cm_sr[2]) + 18'(eb_cm_sr[0])) >>> 1;
+        yt_p1  = (18'(eb_cm_sr[1]) + 18'(s_top))       >>> 1;
+        yb_m1  = (18'(eb_cp_sr[3]) + 18'(eb_cp_sr[1])) >>> 1;
+        yb_0   = (18'(eb_cp_sr[2]) + 18'(eb_cp_sr[0])) >>> 1;
+        yb_p1  = (18'(eb_cp_sr[1]) + 18'(s_bot))       >>> 1;
+        yt_c0  = 18'((20'(s_top)  + (20'(eb_cm_sr[1])  <<< 1) + 20'(eb_cm_sr[3]))  >>> 2);
+        yb_c0  = 18'((20'(s_bot)  + (20'(eb_cp_sr[1])  <<< 1) + 20'(eb_cp_sr[3]))  >>> 2);
+        yt2_c0 = 18'((20'(s_top2) + (20'(eb_ct2_sr[1]) <<< 1) + 20'(eb_ct2_sr[3])) >>> 2);
+        ct2_inv = yt2_c0 - 18'(eb_ct2_sr[1]);
+        y_v0   = (18'(eb_cm_sr[1]) + 18'(eb_cp_sr[1])) >>> 1;
+        cp_a   = (18'(eb_cm_sr[0]) - 18'(eb_cp_sr[0])) >>> 1;
+        cp_b   = (18'(eb_cp_sr[2]) - 18'(eb_cm_sr[2])) >>> 1;
+        y_dp   = ((18'(eb_cm_sr[0]) + 18'(eb_cp_sr[2])) >>> 1) - minmod18(cp_a, cp_b);
+        cm_a   = (18'(eb_cm_sr[2]) - 18'(eb_cp_sr[2])) >>> 1;
+        cm_b   = (18'(eb_cp_sr[0]) - 18'(eb_cm_sr[0])) >>> 1;
+        y_dm   = ((18'(eb_cm_sr[2]) + 18'(eb_cp_sr[0])) >>> 1) - minmod18(cm_a, cm_b);
+        top_c_ok  = eb_top_ok_sr[1];
+        bot_c_ok  = eb_bot_ok_sr[1];
+        top2_c_ok = eb_top2_ok_sr[1];
+        diag_c_ok = top_cln_now && (&eb_top_ok_sr) && bot_cln_now && (&eb_bot_ok_sr);
+        ela_d0    = abs19(19'(yt_0)  - 19'(yb_0));
+        ela_dp    = abs19(19'(yt_p1) - 19'(yb_m1));
+        ela_dm    = abs19(19'(yt_m1) - 19'(yb_p1));
+        best_dd   = (ela_dp <= ela_dm) ? ela_dp : ela_dm;
+        best_dy   = (ela_dp <= ela_dm) ? y_dp : y_dm;
+        if (top_c_ok && bot_c_ok) begin
+         y_sp_v  = (diag_c_ok && ((best_dd + 19'd512) < ela_d0)) ? best_dy : y_v0;
+         c_sp_v  = top2_c_ok ? ct2_inv : 18'sd0;
+         sp_ok_v = 1'b1;
+        end else if (top_c_ok) begin
+         y_sp_v  = yt_c0;
+         c_sp_v  = top2_c_ok ? ct2_inv : 18'sd0;
+         sp_ok_v = 1'b1;
+        end else if (bot_c_ok) begin
+         y_sp_v  = yb_c0;
+         c_sp_v  = top2_c_ok ? ct2_inv : 18'sd0;
+         sp_ok_v = 1'b1;
+        end else begin
+         y_sp_v  = 18'sd0;
+         c_sp_v  = 18'sd0;
+         sp_ok_v = 1'b0;
+        end
+
+        // PAL 3-tier Temporal + Spatial ELA DOC decision (active PAL picture rows >= 22, x in [60..1011])
         in_pal_ap = (em_r >= PAL_ACTIVE_FIRST) && (cur_x >= 10'd60) && (cur_x < 10'd1012) && eb_g_sr[1];
         c_rep_c   = eb_crep_sr[1];
         c_sh_c    = eb_cshal_sr[1];
+        doc_on_p  = (doc_mode_r != 2'd0);
+        heavy_p   = (doc_mode_r == 2'd2);
         w2_doc    = (p_doc_ok && n_doc_ok) ? (5'd16 - mh_max) : 5'd0;
+        if (heavy_p && (w2_doc != 5'd0)) w2_doc = (w2_doc >= 5'd14) ? 5'd16 : (w2_doc + 5'd2);
         h_p_ok    = pal_doc_hist[7][3];
         h_n_ok    = pal_doc_hist[7][2];
         h_p_only  = pal_doc_hist[7][1];
@@ -1802,7 +1890,7 @@ module pal_n2_comb_worker #(
         doc_w_sel    = 5'd0;
         doc_rep_sel  = 1'b0;
         doc_shal_sel = 1'b0;
-        if (in_pal_ap && c_rep_c) begin
+        if (doc_on_p && in_pal_ap && c_rep_c) begin
          if (w2_doc >= 5'd8) begin
           doc_mode_sel = 2'd1; doc_w_sel = w2_doc; doc_rep_sel = 1'b1;
          end else if (p_doc_ok && !n_doc_ok && h_p_ok) begin
@@ -1815,9 +1903,15 @@ module pal_n2_comb_worker #(
           doc_mode_sel = 2'd3; doc_w_sel = 5'd16; doc_rep_sel = 1'b1;
          end else if (w2_doc != 5'd0) begin
           doc_mode_sel = 2'd1; doc_w_sel = w2_doc; doc_rep_sel = 1'b1;
+         end else if (sp_ok_v) begin
+          // Pure motion-vetoed Spatial ELA rescue!
+          doc_mode_sel = 2'd0; doc_w_sel = 5'd0; doc_rep_sel = 1'b1;
          end
-        end else if (in_pal_ap && c_sh_c && (w2_doc >= 5'd12)) begin
-         doc_mode_sel = 2'd1; doc_w_sel = w2_doc; doc_shal_sel = 1'b1;
+        end else if (doc_on_p && in_pal_ap && c_sh_c &&
+                     ((w2_doc >= (heavy_p ? 5'd8 : 5'd12)) || (heavy_p && sp_ok_v))) begin
+         doc_mode_sel = (w2_doc >= (heavy_p ? 5'd8 : 5'd12)) ? 2'd1 : 2'd0;
+         doc_w_sel    = (w2_doc >= (heavy_p ? 5'd8 : 5'd12)) ? w2_doc : 5'd0;
+         doc_shal_sel = 1'b1;
         end
 
         // Update causal clean-neighbor 1-sided EMA (8-px delayed history keeps box8+dilate pre-edge out!)
@@ -1877,6 +1971,7 @@ module pal_n2_comb_worker #(
         eb2_rec      <= recip32_q12({1'b0, wp_v} + {1'b0, wf_v});
         eb2_doc_rep  <= doc_rep_sel;
         eb2_doc_shal <= doc_shal_sel;
+        eb2_spat_ok  <= sp_ok_v;
         eb2_doc_mode <= doc_mode_sel;
         eb2_doc_w    <= doc_w_sel;
         eb2_y_p_don  <= y_p_don_v;
@@ -1884,9 +1979,11 @@ module pal_n2_comb_worker #(
         eb2_cpinv_c  <= cpinv_use;
         eb2_cninv_c  <= cninv_use;
         eb2_y_vmid   <= (18'(eb_cm_sr[1]) + 18'(eb_cp_sr[1])) >>> 1;
+        eb2_y_spat   <= y_sp_v;
+        eb2_c_spat   <= c_sp_v;
         // Share the 2 existing rot_pair DSPs cleanly: normal rot_pair on clean/shallow, sin(delta) on deep DOC!
-        eb2_rp_s     <= doc_rep_sel ? (q_pinv * em_sin_p) : (qp_c * em_tan_p);
-        eb2_rn_s     <= doc_rep_sel ? (q_ninv * em_sin_n) : (qn_c * em_tan_n);
+        eb2_rp_s     <= (doc_rep_sel && (doc_mode_sel != 2'd0)) ? (q_pinv * em_sin_p) : (qp_c * em_tan_p);
+        eb2_rn_s     <= (doc_rep_sel && (doc_mode_sel != 2'd0)) ? (q_ninv * em_sin_n) : (qn_c * em_tan_n);
        end
       end
 
@@ -1894,9 +1991,11 @@ module pal_n2_comb_worker #(
       eb3_v <= eb2_v;
       if (eb2_v) begin
        logic signed [33:0] rp_sh, rn_sh;
-       logic signed [17:0] rp_v, rn_v, cp_rot, cn_rot, y_dn_v, c_dn_v;
-       logic signed [23:0] w_num;
+       logic signed [17:0] rp_v, rn_v, cp_rot, cn_rot, y_dn_v, c_dn_v, y_fin_v, c_fin_v;
+       logic signed [23:0] w_num, y_mix, c_mix;
        logic signed [24:0] omc_p_p, omc_n_p;
+       logic [4:0]         w_out_v;
+       logic               is_spat_v;
        rp_sh   = (eb2_rp_s + 34'sd8192) >>> 14;
        rn_sh   = (eb2_rn_s + 34'sd8192) >>> 14;
        rp_v    = eb2_c0p + rp_sh[17:0];
@@ -1919,20 +2018,44 @@ module pal_n2_comb_worker #(
         y_dn_v = (eb2_y_p_don + eb2_y_n_don) >>> 1;
         c_dn_v = (eb2_cpinv_c + eb2_cninv_c) >>> 1;
        end
-       eb3_x        <= eb2_x;
-       eb3_f0       <= eb2_f0;
-       eb3_g        <= eb2_g;
-       eb3_c3l      <= eb2_c3l;
-       eb3_bbc      <= eb2_bbc;
-       eb3_sm       <= eb2_sm;
-       eb3_doc_rep  <= eb2_doc_rep;
-       eb3_doc_shal <= eb2_doc_shal;
-       eb3_doc_w    <= eb2_doc_w;
-       eb3_y_don    <= y_dn_v;
-       eb3_c_don    <= c_dn_v;
-       eb3_y_vmid   <= eb2_y_vmid;
-       eb3_cpn_ok   <= (abs19(19'(eb2_cpinv_c) - 19'(eb2_cninv_c)) <= 19'd2048); // <= 8.0 IRE
-       eb3_ctemp_p  <= 36'(w_num) * 36'($signed({1'b0, eb2_rec}));
+       // Blend partial/vetoed deep dropout smoothly into clean Spatial ELA (0% RF dropout leakage!)
+       is_spat_v = 1'b0;
+       w_out_v   = eb2_doc_w;
+       y_fin_v   = y_dn_v;
+       c_fin_v   = c_dn_v;
+       if (eb2_doc_rep && eb2_spat_ok && (eb2_doc_w < 5'd16)) begin
+        if (eb2_doc_w == 5'd0) begin
+         y_fin_v   = eb2_y_spat;
+         c_fin_v   = eb2_c_spat;
+         w_out_v   = 5'd16;
+         is_spat_v = 1'b1;
+        end else begin
+         y_mix     = (24'(eb2_y_spat) <<< 4) + mul5s(eb2_doc_w, 19'(y_dn_v) - 19'(eb2_y_spat));
+         c_mix     = (24'(eb2_c_spat) <<< 4) + mul5s(eb2_doc_w, 19'(c_dn_v) - 19'(eb2_c_spat));
+         y_fin_v   = 18'((y_mix + 24'sd8) >>> 4);
+         c_fin_v   = 18'((c_mix + 24'sd8) >>> 4);
+         w_out_v   = 5'd16;
+         is_spat_v = (eb2_doc_w < 5'd8);
+        end
+       end
+       eb3_x           <= eb2_x;
+       eb3_f0          <= eb2_f0;
+       eb3_g           <= eb2_g;
+       eb3_c3l         <= eb2_c3l;
+       eb3_bbc         <= eb2_bbc;
+       eb3_sm          <= eb2_sm;
+       eb3_doc_rep     <= eb2_doc_rep;
+       eb3_doc_shal    <= eb2_doc_shal;
+       eb3_spat_ok     <= eb2_spat_ok;
+       eb3_doc_is_spat <= is_spat_v;
+       eb3_doc_w       <= w_out_v;
+       eb3_y_don       <= y_fin_v;
+       eb3_c_don       <= c_fin_v;
+       eb3_y_spat      <= eb2_y_spat;
+       eb3_c_spat      <= eb2_c_spat;
+       eb3_y_vmid      <= eb2_y_vmid;
+       eb3_cpn_ok      <= (abs19(19'(eb2_cpinv_c) - 19'(eb2_cninv_c)) <= 19'd2048); // <= 8.0 IRE
+       eb3_ctemp_p     <= 36'(w_num) * 36'($signed({1'b0, eb2_rec}));
       end
 
       // Stage 3 -> 4: motion-gated blend + PAL DOC blend + 3-tap fsc horizontal bandpass luma subtraction
@@ -1944,7 +2067,8 @@ module pal_n2_comb_worker #(
        logic signed [17:0] ctemp_v, ctl_v, co_v, ctl_eff, co_eff;
        logic signed [23:0] bl_l, bl_c, bl_l_sh, bl_c_sh, d_ctl, d_co;
        logic signed [18:0] y_cur_est, d_temp, d_vert;
-       logic               sh_y_clk, sh_c_clk;
+       logic signed [17:0] y_dn_use, c_dn_use;
+       logic               sh_y_clk, sh_c_clk, sh_sp_clk, doc_t_hit, doc_s_hit;
        logic [4:0]         doc_wy_eff, doc_wc_eff;
        ctemp_sh = (eb3_ctemp_p + 36'sd2048) >>> 12;
        ctemp_v  = (eb3_sm == 5'd0) ? 18'sd0 : ctemp_sh[17:0];
@@ -1956,22 +2080,28 @@ module pal_n2_comb_worker #(
        co_v     = HYBRID_BBC2D ? bl_c_sh[17:0] : ctl_v;
 
        // Shallow-fade vertical-outlier click & chroma-click corroboration (zero false triggers on clean pixels!)
-       y_cur_est = 19'(eb3_f0) - 19'(eb3_c_don);
+       y_cur_est = 19'(eb3_f0) - 19'((eb3_doc_w != 5'd0) ? eb3_c_don : eb3_c_spat);
        d_temp    = y_cur_est - 19'(eb3_y_don);
        d_vert    = y_cur_est - 19'(eb3_y_vmid);
-       sh_y_clk  = eb3_doc_shal && (y_cur_est < 19'sd21760) && (d_temp[18] == d_vert[18]) &&
+       sh_y_clk  = eb3_doc_shal && (eb3_doc_w != 5'd0) && (y_cur_est < 19'sd21760) && (d_temp[18] == d_vert[18]) &&
                    (abs19(d_temp) > 19'd1536) && (abs19(d_vert) > 19'd1536);
-       sh_c_clk  = eb3_doc_shal && eb3_cpn_ok && (abs19(19'(co_v) - 19'(eb3_c_don)) > 19'd3072);
+       sh_c_clk  = eb3_doc_shal && (eb3_doc_w != 5'd0) && eb3_cpn_ok && (abs19(19'(co_v) - 19'(eb3_c_don)) > 19'd3072);
+       sh_sp_clk = (doc_mode_r == 2'd2) && eb3_doc_shal && (eb3_doc_w == 5'd0) && eb3_spat_ok &&
+                   (y_cur_est < 19'sd21760) && (abs19(d_vert) > 19'd1792);
 
-       doc_wy_eff = (eb3_doc_rep || sh_y_clk) ? eb3_doc_w : 5'd0;
-       doc_wc_eff = (eb3_doc_rep || sh_y_clk || sh_c_clk) ? eb3_doc_w : 5'd0;
+       y_dn_use   = sh_sp_clk ? eb3_y_spat : eb3_y_don;
+       c_dn_use   = sh_sp_clk ? eb3_c_spat : eb3_c_don;
+       doc_wy_eff = sh_sp_clk ? 5'd16 : ((eb3_doc_rep || sh_y_clk) ? eb3_doc_w : 5'd0);
+       doc_wc_eff = sh_sp_clk ? 5'd16 : ((eb3_doc_rep || sh_y_clk || sh_c_clk) ? eb3_doc_w : 5'd0);
+       doc_s_hit  = sh_sp_clk || (eb3_doc_rep && eb3_doc_is_spat && (doc_wy_eff != 5'd0));
+       doc_t_hit  = !doc_s_hit && ((doc_wy_eff != 5'd0) || (doc_wc_eff != 5'd0));
 
        if (doc_wc_eff == 5'd0) begin
         ctl_eff = ctl_v;
         co_eff  = co_v;
        end else begin
-        d_ctl   = (24'(ctl_v) <<< 4) + mul5s(doc_wc_eff, 19'(eb3_c_don) - 19'(ctl_v));
-        d_co    = (24'(co_v)  <<< 4) + mul5s(doc_wc_eff, 19'(eb3_c_don) - 19'(co_v));
+        d_ctl   = (24'(ctl_v) <<< 4) + mul5s(doc_wc_eff, 19'(c_dn_use) - 19'(ctl_v));
+        d_co    = (24'(co_v)  <<< 4) + mul5s(doc_wc_eff, 19'(c_dn_use) - 19'(co_v));
         ctl_eff = 18'((d_ctl + 24'sd8) >>> 4);
         co_eff  = 18'((d_co  + 24'sd8) >>> 4);
        end
@@ -1980,8 +2110,10 @@ module pal_n2_comb_worker #(
         for (int k = 0; k < 5; k++) eb4_ctl_sr[k] <= ctl_eff;
         for (int k = 0; k < 3; k++) begin
          eb4_co_sr[k] <= co_eff; eb4_f0_sr[k] <= eb3_f0; eb4_g_sr[k] <= eb3_g; eb4_x_sr[k] <= 10'd0;
-         eb4_doc_w_sr[k] <= doc_wy_eff; eb4_ydn_sr[k] <= eb3_y_don;
+         eb4_doc_w_sr[k] <= doc_wy_eff; eb4_ydn_sr[k] <= y_dn_use;
         end
+        eb4_doc_temp_sr <= {3{doc_t_hit}};
+        eb4_doc_spat_sr <= {3{doc_s_hit}};
        end else begin
         for (int k = 4; k >= 1; k--) eb4_ctl_sr[k] <= eb4_ctl_sr[k-1];
         eb4_ctl_sr[0] <= ctl_eff;
@@ -1991,7 +2123,9 @@ module pal_n2_comb_worker #(
          eb4_doc_w_sr[k] <= eb4_doc_w_sr[k-1]; eb4_ydn_sr[k] <= eb4_ydn_sr[k-1];
         end
         eb4_co_sr[0] <= co_eff; eb4_f0_sr[0] <= eb3_f0; eb4_g_sr[0] <= eb3_g; eb4_x_sr[0] <= eb3_x;
-        eb4_doc_w_sr[0] <= doc_wy_eff; eb4_ydn_sr[0] <= eb3_y_don;
+        eb4_doc_w_sr[0] <= doc_wy_eff; eb4_ydn_sr[0] <= y_dn_use;
+        eb4_doc_temp_sr <= {eb4_doc_temp_sr[1:0], doc_t_hit};
+        eb4_doc_spat_sr <= {eb4_doc_spat_sr[1:0], doc_s_hit};
        end
       end else if (eb4_v_sr[0] || eb4_v_sr[1]) begin
        // Flush final 2 pixels (LAST_PX-1, LAST_PX) with edge-replicated ct_luma[LAST_PX]
@@ -2001,6 +2135,8 @@ module pal_n2_comb_worker #(
         eb4_g_sr[k]  <= eb4_g_sr[k-1];  eb4_x_sr[k]  <= eb4_x_sr[k-1];
         eb4_doc_w_sr[k] <= eb4_doc_w_sr[k-1]; eb4_ydn_sr[k] <= eb4_ydn_sr[k-1];
        end
+       eb4_doc_temp_sr <= {eb4_doc_temp_sr[1:0], 1'b0};
+       eb4_doc_spat_sr <= {eb4_doc_spat_sr[1:0], 1'b0};
       end
 
       // Output register (centered at eb4_x_sr[2] -> eb4_ctl_sr[2] = x, [4] = x-2, [0] = x+2)
@@ -2024,6 +2160,10 @@ module pal_n2_comb_worker #(
        out_valid        <= 1'b1;
        out_y            <= eb4_g_sr[2] ? {{3{y_q8[18]}}, y_q8, 4'd0} : 26'sd0;
        out_c            <= eb4_g_sr[2] ? {{3{c_q8[17]}}, c_q8, 4'd0} : 25'sd0;
+       if (eb4_g_sr[2]) begin
+        if (eb4_doc_temp_sr[2]) pal_doc_temp_px <= pal_doc_temp_px + 20'd1;
+        if (eb4_doc_spat_sr[2]) pal_doc_spat_px <= pal_doc_spat_px + 20'd1;
+       end
        out_good         <= eb4_g_sr[2];
        out_pixel        <= eb4_x_sr[2];
        out_slot         <= em_r;
@@ -2045,6 +2185,7 @@ module pal_n2_comb_worker #(
          scan_x     <= 11'd0;
          eb1_v <= 1'b0; eb2_v <= 1'b0; eb3_v <= 1'b0;
          for (int k = 0; k < 3; k++) begin eb4_v_sr[k] <= 1'b0; eb4_doc_w_sr[k] <= 5'd0; end
+         eb4_doc_temp_sr <= 3'd0; eb4_doc_spat_sr <= 3'd0;
          pal_doc_ema_p <= 8'd255; pal_doc_ema_n <= 8'd255;
          pal_doc_clean_cnt <= 4'd0; pal_doc_cooldown <= 3'd0;
          for (int k = 0; k < 8; k++) pal_doc_hist[k] <= 4'd0;

@@ -33,6 +33,7 @@
 #define VIDEO_RFEQ_TAP_KEY 0x52500000u
 #define VIDEO_P2_CTRL_KEY 0x50320000u
 #define VIDEO_ZOOM_CTRL_KEY 0x5A4D0000u
+#define VIDEO_DOC_KEY 0x444F0000u
 #define VIDEO_OSD_OFFSET 100
 #define VIDEO_OSD_KEY 0x4F530000u
 #define VIDEO_OSD_CELL_KEY 0x4F400000u
@@ -51,7 +52,7 @@ struct ar_device {
 	bool opened, online;
 	bool has_video_rate, has_rf_correction, has_video_dnr, has_video_cti, has_audio_mode, has_vbi,
 	     has_video_deint, has_video_osd, has_rf_eq, has_phase2, has_video_zoom, has_video_cc_wss,
-	     has_video_health, has_video_snapshot;
+	     has_video_health, has_video_doc, has_video_snapshot;
 	u32 rf_eq_req, fm_wb_req, p2_ctrl_req;
 };
 
@@ -1223,6 +1224,83 @@ static DEVICE_ATTR_RO(video_health);
 static struct attribute *video_health_attrs[] = { &dev_attr_video_health.attr, NULL };
 static const struct attribute_group video_health_group = { .attrs = video_health_attrs };
 
+static bool ar_video_doc_csr_present(struct ar_device *d)
+{
+	u32 w22 = 0, w23 = 0;
+
+	if (!ar_cti_csr_present(d) || !ar_vbi_csr_present(d))
+		return false;
+	/* sel=22 (cmd 0x46, sig 0xC) and sel=23 (cmd 0x47, sig 0x9). */
+	if (ar_vbi_read_word(d, 0x46u, &w22))
+		return false;
+	if (ar_vbi_read_word(d, 0x47u, &w23))
+		return false;
+	return (w22 >> 20) == 0xcu && (w23 >> 20) == 0x9u &&
+	       ((w22 >> 16) & 3u) <= 2u && ((w22 >> 18) & 3u) <= 2u;
+}
+
+static ssize_t video_doc_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	u32 w22 = 0, w23 = 0;
+	int err;
+	ssize_t ret;
+
+	mutex_lock(&d->lock);
+	if (!d->online || !ar_vbi_csr_present(d)) {
+		ret = -ENODEV;
+	} else {
+		err = ar_vbi_read_word(d, 0x46u, &w22);
+		if (!err && (w22 >> 20) != 0xcu)
+			err = -ENODEV;
+		if (!err)
+			err = ar_vbi_read_word(d, 0x47u, &w23);
+		if (!err && (w23 >> 20) != 0x9u)
+			err = -ENODEV;
+		if (err) {
+			ret = err;
+		} else {
+			ret = sysfs_emit(buf, "%u %u %u %u\n",
+					 (w22 >> 16) & 3u,
+					 (w22 >> 18) & 3u,
+					 w22 & 0xffffu,
+					 w23 & 0xffffu);
+		}
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+
+static ssize_t video_doc_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct ar_device *d = dev_get_drvdata(dev);
+	unsigned int mode;
+	u32 w22 = 0;
+	int err;
+	ssize_t ret = count;
+
+	if (kstrtouint(buf, 10, &mode) || mode > 2u)
+		return -EINVAL;
+	mutex_lock(&d->lock);
+	if (!d->online || !ar_cti_csr_present(d) || !ar_vbi_csr_present(d)) {
+		ret = -ENODEV;
+	} else {
+		writel(VIDEO_DOC_KEY | mode, d->regs + VIDEO_CTI_OFFSET);
+		udelay(2);
+		err = ar_vbi_read_word(d, 0x46u, &w22);
+		if (err)
+			ret = err;
+		else if ((w22 >> 20) != 0xcu || ((w22 >> 16) & 3u) != mode)
+			ret = -EIO;
+	}
+	mutex_unlock(&d->lock);
+	return ret;
+}
+static DEVICE_ATTR_RW(video_doc);
+static struct attribute *video_doc_attrs[] = { &dev_attr_video_doc.attr, NULL };
+static const struct attribute_group video_doc_group = { .attrs = video_doc_attrs };
+
 static ssize_t audio_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct ar_device *d = dev_get_drvdata(dev);
@@ -1399,6 +1477,16 @@ static ssize_t video_snapshot_show(struct device *dev, struct device_attribute *
 						     (w19 >> 6) & 0x1fu, (w19 >> 1) & 0x1fu,
 						     w19 & 1u,
 						     (w20 >> 16) & 0xfu, w20 & 0xffffu);
+		}
+		if (d->has_video_doc) {
+			u32 w22 = 0, w23 = 0;
+			if (!ar_vbi_read_word(d, 0x46u, &w22) && (w22 >> 20) == 0xcu &&
+			    !ar_vbi_read_word(d, 0x47u, &w23) && (w23 >> 20) == 0x9u)
+				len += sysfs_emit_at(buf, len, "video_doc=%u %u %u %u\n",
+						     (w22 >> 16) & 3u,
+						     (w22 >> 18) & 3u,
+						     w22 & 0xffffu,
+						     w23 & 0xffffu);
 		}
 	}
 	mutex_unlock(&d->lock);
@@ -1682,6 +1770,7 @@ static int ar_probe(struct platform_device *pdev)
 		bool probe_zoom = ar_zoom_csr_present(d);
 		bool probe_cc_wss = ar_cc_wss_csr_present(d);
 		bool probe_health = ar_video_health_csr_present(d);
+		bool probe_doc = ar_video_doc_csr_present(d);
 
 		mutex_unlock(&d->lock);
 		if (probe_vbi) {
@@ -1732,11 +1821,17 @@ static int ar_probe(struct platform_device *pdev)
 				goto remove_video_cc_wss_group;
 			d->has_video_health = true;
 		}
+		if (probe_doc) {
+			ret = sysfs_create_group(&d->dev->kobj, &video_doc_group);
+			if (ret)
+				goto remove_video_health_group;
+			d->has_video_doc = true;
+		}
 	}
 	if (d->has_vbi || d->has_video_dnr || d->has_audio_mode) {
 		ret = sysfs_create_group(&d->dev->kobj, &video_snapshot_group);
 		if (ret)
-			goto remove_video_health_group;
+			goto remove_video_doc_group;
 		d->has_video_snapshot = true;
 	}
 	ret = misc_register(&d->misc);
@@ -1748,6 +1843,9 @@ static int ar_probe(struct platform_device *pdev)
 remove_video_snapshot_group:
 	if (d->has_video_snapshot)
 		sysfs_remove_group(&d->dev->kobj, &video_snapshot_group);
+remove_video_doc_group:
+	if (d->has_video_doc)
+		sysfs_remove_group(&d->dev->kobj, &video_doc_group);
 remove_video_health_group:
 	if (d->has_video_health)
 		sysfs_remove_group(&d->dev->kobj, &video_health_group);
@@ -1804,6 +1902,8 @@ static void ar_detach(struct platform_device *pdev)
 	misc_deregister(&d->misc);
 	if (d->has_video_snapshot)
 		sysfs_remove_group(&d->dev->kobj, &video_snapshot_group);
+	if (d->has_video_doc)
+		sysfs_remove_group(&d->dev->kobj, &video_doc_group);
 	if (d->has_video_health)
 		sysfs_remove_group(&d->dev->kobj, &video_health_group);
 	if (d->has_video_cc_wss)

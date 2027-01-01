@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Experimental continuous capture. No board binding until interconnect audit.
- * Kernel-owned cached DMA ring, copied completed blocks, no mmap or user DMA.
- * Successful probe retains resources until reboot, including failed sessions. */
+/* Continuous RF capture DMA. Kernel-owned cached DMA ring, copied completed
+ * blocks, no mmap or user DMA. Unloadable only when hardware is verified idle;
+ * any failed/abandoned session permanently pins the module until reboot. */
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
@@ -34,13 +34,31 @@ struct rc_device {
  int irq;
  bool irq_disabled;
  struct miscdevice misc;
- bool opened, online;
+ bool opened, online, pinned;
 };
 
 static rc_u32 rc_read_reg(void *ctx,unsigned offset)
 { struct rc_device *d=ctx;return readl(d->regs+offset); }
 static void rc_write_reg(void *ctx,unsigned offset,rc_u32 value)
 { struct rc_device *d=ctx;writel(value,d->regs+offset);readl(d->regs+64); }
+static void rc_pin_forever(struct rc_device *d)
+{
+ if(!d->pinned) {
+  __module_get(THIS_MODULE);
+  d->pinned=true;
+ }
+}
+static bool rc_is_hw_idle(struct rc_device *d)
+{
+ unsigned int n;
+ u32 status;
+ if(d->core.started || d->core.failed) return false;
+ for(n=0;n<RC_SLOTS;++n)
+  if(d->core.slots[n].state!=RC_FREE) return false;
+ if(!rc_identity(&d->core)) return false;
+ status=rc_read_reg(d,24);
+ return (status&47u)==0u && (status&64u)!=0u;
+}
 static void rc_cpu_sync(void *ctx,unsigned slot)
 {
  struct rc_device *d=ctx;
@@ -63,8 +81,11 @@ static irqreturn_t rc_interrupt(int irq,void *data)
   if(d->core.completed!=before || d->core.ended!=ended_before || d->core.failed)
    wake=true;
  }
- if(d->core.failed && !d->irq_disabled) {
-  disable_irq_nosync(d->irq);d->irq_disabled=true;wake=true;
+ if(d->core.failed) {
+  rc_pin_forever(d);
+  if(!d->irq_disabled) {
+   disable_irq_nosync(d->irq);d->irq_disabled=true;wake=true;
+  }
  }
  mutex_unlock(&d->lock);
  if(wake)wake_up_interruptible(&d->waitq);
@@ -85,9 +106,12 @@ static int rc_close_file(struct inode *inode,struct file *file)
  struct rc_device *d=file->private_data;
  mutex_lock(&d->lock);
  if(d->online && d->core.started) {
-  if(!d->core.ended || d->core.consumed!=d->core.completed)rc_fail(&d->core);
-  else d->core.started=0; /* rc_service already acknowledged SESSION_DONE. */
+  if(!d->core.ended || d->core.consumed!=d->core.completed) {
+   rc_fail(&d->core);
+   rc_pin_forever(d);
+  } else d->core.started=0; /* rc_service already acknowledged SESSION_DONE. */
  }
+ if(d->core.failed)rc_pin_forever(d);
  d->opened=false;
  mutex_unlock(&d->lock);
  wake_up_interruptible(&d->waitq);
@@ -128,6 +152,7 @@ static long rc_ioctl_file(struct file *file,unsigned cmd,unsigned long arg)
  default:ret=-ENOTTY;
  }
 done:
+ if(d->core.failed)rc_pin_forever(d);
  mutex_unlock(&d->lock);return ret;
 }
 static bool rc_readable(struct rc_device *d)
@@ -138,6 +163,7 @@ static bool rc_readable(struct rc_device *d)
   ready=true;
  else {
   rc_service(&d->core);
+  if(d->core.failed)rc_pin_forever(d);
   ready=d->core.failed || d->core.ended || d->core.consumed!=d->core.completed;
  }
  mutex_unlock(&d->lock);
@@ -152,7 +178,7 @@ static __poll_t rc_poll_file(struct file *file,poll_table *wait)
  if(!d->online || d->core.failed)mask=EPOLLERR|EPOLLHUP|EPOLLIN;
  else if(d->core.started) {
   rc_service(&d->core);
-  if(d->core.failed)mask=EPOLLERR|EPOLLHUP|EPOLLIN;
+  if(d->core.failed){rc_pin_forever(d);mask=EPOLLERR|EPOLLHUP|EPOLLIN;}
   else if(d->core.consumed!=d->core.completed || d->core.ended)mask=EPOLLIN|EPOLLRDNORM;
  }
  mutex_unlock(&d->lock);
@@ -170,6 +196,7 @@ static ssize_t rc_read_file(struct file *file,char __user *out,size_t size,loff_
   mutex_lock(&d->lock);
   if(!d->online){mutex_unlock(&d->lock);ret=-ENODEV;break;}
   ret=rc_peek(&d->core,&slot,&bytes,&tag);
+  if(d->core.failed)rc_pin_forever(d);
   mutex_unlock(&d->lock);
   if(ret==-EAGAIN) {
    if(file->f_flags&O_NONBLOCK)break;
@@ -181,14 +208,16 @@ static ssize_t rc_read_file(struct file *file,char __user *out,size_t size,loff_
   if(bytes && copy_to_user(out,(u8 *)d->cpu+slot*RC_BYTES,bytes)) {
    mutex_lock(&d->lock);
    if(d->online)rc_fail(&d->core);else d->core.failed=1;
+   rc_pin_forever(d);
    mutex_unlock(&d->lock);
    wake_up_interruptible(&d->waitq);
    ret=-EFAULT;break;
   }
   mutex_lock(&d->lock);
-  if(!d->online){d->core.failed=1;mutex_unlock(&d->lock);ret=-ENODEV;break;}
+  if(!d->online){d->core.failed=1;rc_pin_forever(d);mutex_unlock(&d->lock);ret=-ENODEV;break;}
   ret=rc_commit(&d->core,tag);
   if(ret==0 && !d->core.ended && !d->core.failed)rc_service(&d->core);
+  if(d->core.failed)rc_pin_forever(d);
   mutex_unlock(&d->lock);
   if(ret<0)break;
   if(bytes){ret=bytes;break;}
@@ -235,7 +264,7 @@ static int rc_probe(struct platform_device *pdev)
  if(ret)goto free_pool;
  ret=misc_register(&d->misc);if(ret){free_irq(d->irq,d);goto free_pool;}
  get_device(d->dev);platform_set_drvdata(pdev,d);
- dev_info(d->dev,"experimental RF capture DMA ring=%pad bytes=%u; retained until reboot\n",
+ dev_info(d->dev,"experimental RF capture DMA ring=%pad bytes=%u\n",
           &d->dma,RC_RING_BYTES);
  return 0;
 free_pool:
@@ -250,14 +279,26 @@ free_state:
 static void rc_detach(struct platform_device *pdev)
 {
  struct rc_device *d=platform_get_drvdata(pdev);
+ struct device *dev=d->dev;
+ bool clean;
  misc_deregister(&d->misc);
  mutex_lock(&d->lock);
- if(d->core.started)rc_fail(&d->core);
+ if(d->core.started){rc_fail(&d->core);rc_pin_forever(d);}
+ clean=!d->opened && !d->pinned && rc_is_hw_idle(d);
  d->online=false;
  mutex_unlock(&d->lock);
  wake_up_interruptible(&d->waitq);
  free_irq(d->irq,d);
- dev_warn(d->dev,"RF capture detached; DMA mappings retained until reboot\n");
+ if(clean) {
+  dma_free_noncoherent(dev,RC_RING_BYTES,d->cpu,d->dma,DMA_FROM_DEVICE);
+  iounmap(d->regs);
+  release_mem_region(d->region->start,resource_size(d->region));
+  put_device(dev);
+  kfree(d);
+  dev_info(dev,"RF capture DMA quiesced and detached cleanly\n");
+ } else {
+  dev_warn(dev,"RF capture detached; DMA mappings retained until reboot\n");
+ }
 }
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6,11,0)
 static int rc_remove(struct platform_device *pdev){rc_detach(pdev);return 0;}
@@ -271,7 +312,8 @@ MODULE_DEVICE_TABLE(of,rc_match);
 static struct platform_driver rc_driver={.probe=rc_probe,.remove=rc_remove,
  .driver={.name="endgame-rf-capture",.of_match_table=rc_match,.suppress_bind_attrs=true}};
 static int __init rc_init(void){return platform_driver_register(&rc_driver);}
+static void __exit rc_exit(void){platform_driver_unregister(&rc_driver);}
 module_init(rc_init);
-/* No module_exit: mapping lifetime cannot be inferred from an abandoned file. */
+module_exit(rc_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Experimental indexed RF capture DMA, reboot to unload");
+MODULE_DESCRIPTION("Indexed RF capture DMA (quiesce-verified unload)");

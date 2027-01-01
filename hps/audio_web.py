@@ -24,12 +24,18 @@ from hps.cea608_decoder import CC_MODES, Cea608Decoder, parse_video_cc_sysfs
 from hps.teletext_decoder import TTX_MODES, TeletextDecoder
 from hps.disc_health import AutoIre0Controller, DiscHealthLogger, parse_video_health_sysfs
 from hps.osd_renderer import render_osd_payload
+from hps.rf_diagnostics import capture_live_rf_diagnostics
 from hps.rf_eq_solver import RfEqAutoController, parse_video_rf_eq_sysfs, rho_db_to_b5_slope
+from hps.rf_standard_detect import AutoStandardController, probe_live_rf_standard
 from hps.vbi_decoder import parse_vbi_sysfs, parse_wss_sysfs
-from hps.fpga_core import DEFAULT_ACTIVE_FILE, DEFAULT_CORE_FILE, DEFAULT_FIRMWARE_DIR, core_status, write_selected_core
+from hps.fpga_core import (
+    DEFAULT_ACTIVE_FILE, DEFAULT_CORE_FILE, DEFAULT_FIRMWARE_DIR, DEFAULT_SWITCH_SCRIPT,
+    LiveSwitchError, core_status, is_ntsc_core, is_pal_core, switch_core_live,
+    validate_core_target, write_selected_core,
+)
 from hps.video_loops import (
     DIRECT480_ASPECT_MODES, DIRECT480_HMODES, DIRECT480_SCAN_MODES,
-    DNR_MODES, EDGE_MASK_MODES, PAL_OUTPUT_MODES, PAL_SD_VSTART_BASE,
+    DNR_MODES, DOC_MODES, EDGE_MASK_MODES, PAL_OUTPUT_MODES, PAL_SD_VSTART_BASE,
     PAL_ZOOM_VSTART_DEFAULT, PAL_ZOOM_VSTART_MAX,
     ZOOM_MODES, ZOOM_VSTART_DEFAULT, ZOOM_VSTART_MAX, ZOOM_VSTART_MIN,
     VideoHardwareMixin, detect_local_ipv4, format_web_address, parse_video_snapshot,
@@ -51,22 +57,22 @@ FM_WB_MODES = (0, 1)
 PHASE2_MODES = (0, 1)
 PICTURE_PRESETS = {
     "default": dict(
-        dnr_y=1, dnr_c=2, dehalo=3, cti=2, rf_mtf=0,
+        dnr_y=1, dnr_c=2, dehalo=3, cti=2, doc_mode=1, rf_mtf=0,
         rf_eq="auto", fm_wb=1,
         rfsic=1, yc_align=1, asym_iq=1, cfl=1, b5_wiener=1,
     ),
     "noisy_clv": dict(
-        dnr_y=2, dnr_c=3, dehalo=3, cti=2, rf_mtf=1,
+        dnr_y=2, dnr_c=3, dehalo=3, cti=2, doc_mode=2, rf_mtf=1,
         rf_eq="auto", fm_wb=0,
         rfsic=1, yc_align=1, asym_iq=1, cfl=1, b5_wiener=1,
     ),
     "animation": dict(
-        dnr_y=1, dnr_c=2, dehalo=2, cti=3, rf_mtf=0,
+        dnr_y=1, dnr_c=2, dehalo=2, cti=3, doc_mode=1, rf_mtf=0,
         rf_eq="auto", fm_wb=1,
         rfsic=1, yc_align=1, asym_iq=1, cfl=1, b5_wiener=1,
     ),
     "raw": dict(
-        dnr_y=0, dnr_c=0, dehalo=0, cti=0, rf_mtf=0,
+        dnr_y=0, dnr_c=0, dehalo=0, cti=0, doc_mode=0, rf_mtf=0,
         rf_eq="off", fm_wb=1,
         rfsic=0, yc_align=0, asym_iq=0, cfl=0, b5_wiener=0,
     ),
@@ -126,6 +132,7 @@ class Settings:
         self.dnr_c = 0
         self.dehalo = 0
         self.cti = 0
+        self.doc_mode = 1
         self.rf_mtf = 0
         self.ire0 = 0
         self.ire0_auto = False
@@ -141,6 +148,8 @@ class Settings:
         self.ttx_mode = "off"
         self.auto_squeeze = True
         self.edge_mask = 0
+        self.auto_detect_standard = True
+        self.preferred_ntsc_core = "ntsc"
         if self.path.exists():
             data = json.loads(self.path.read_text())
             if not isinstance(data, dict) or data.get("version") != 1 or data.get("preference") not in PREFERENCES:
@@ -166,6 +175,7 @@ class Settings:
             self.dnr_c = data.get("dnr_c", 0)
             self.dehalo = data.get("dehalo", 0)
             self.cti = data.get("cti", 0)
+            self.doc_mode = data.get("doc_mode", 1)
             self.rf_mtf = data.get("rf_mtf", 0)
             self.ire0 = data.get("ire0", 0)
             self.ire0_auto = data.get("ire0_auto", False)
@@ -181,6 +191,8 @@ class Settings:
             self.ttx_mode = data.get("ttx_mode", "off")
             self.auto_squeeze = data.get("auto_squeeze", True)
             self.edge_mask = data.get("edge_mask", 0)
+            self.auto_detect_standard = data.get("auto_detect_standard", True)
+            self.preferred_ntsc_core = data.get("preferred_ntsc_core", "ntsc")
             if self.analog_resampler not in RESAMPLERS:
                 raise ValueError("Invalid saved analog resampler")
             if self.resampler not in RESAMPLERS:
@@ -221,6 +233,8 @@ class Settings:
                 raise ValueError("Invalid saved de-halo mode")
             if type(self.cti) is not int or self.cti not in DNR_MODES:
                 raise ValueError("Invalid saved CTI mode")
+            if type(self.doc_mode) is not int or self.doc_mode not in DOC_MODES:
+                raise ValueError("Invalid saved DOC mode")
             if type(self.rf_mtf) is not int or self.rf_mtf not in RF_MTF_MODES:
                 raise ValueError("Invalid saved RF MTF mode")
             if type(self.ire0) is not int or self.ire0 not in IRE0_MODES:
@@ -246,8 +260,12 @@ class Settings:
                 raise ValueError("Invalid saved auto-squeeze mode")
             if type(self.edge_mask) is not int or self.edge_mask not in EDGE_MASK_MODES:
                 raise ValueError("Invalid saved overscan edge mask mode")
+            if type(self.auto_detect_standard) is not bool:
+                raise ValueError("Invalid saved auto-detect standard mode")
+            if self.preferred_ntsc_core not in ("ntsc", "direct480"):
+                raise ValueError("Invalid saved preferred NTSC core")
 
-    def save(self, preference=None, *, resampler=None, analog_resampler=None, ac3_output=None, dts_output=None, analog_cx=None, analog_channel=None, lip_sync_ms=None, zoom_mode=None, zoom_vstart=None, zoom_vstart_pal=None, direct480_scan=None, direct480_hmode=None, direct480_aspect=None, pal_output=None, pal_sd_hmode=None, pal_sd_aspect=None, dnr_y=None, dnr_c=None, dehalo=None, cti=None, rf_mtf=None, ire0=None, ire0_auto=None, rf_eq=None, fm_wb=None, rfsic=None, yc_align=None, asym_iq=None, cfl=None, b5_wiener=None, osd=None, cc_mode=None, ttx_mode=None, auto_squeeze=None, edge_mask=None):
+    def save(self, preference=None, *, resampler=None, analog_resampler=None, ac3_output=None, dts_output=None, analog_cx=None, analog_channel=None, lip_sync_ms=None, zoom_mode=None, zoom_vstart=None, zoom_vstart_pal=None, direct480_scan=None, direct480_hmode=None, direct480_aspect=None, pal_output=None, pal_sd_hmode=None, pal_sd_aspect=None, dnr_y=None, dnr_c=None, dehalo=None, cti=None, doc_mode=None, rf_mtf=None, ire0=None, ire0_auto=None, rf_eq=None, fm_wb=None, rfsic=None, yc_align=None, asym_iq=None, cfl=None, b5_wiener=None, osd=None, cc_mode=None, ttx_mode=None, auto_squeeze=None, edge_mask=None, auto_detect_standard=None, preferred_ntsc_core=None):
         if analog_resampler is not None and analog_resampler not in RESAMPLERS:
             raise ValueError("Unknown analog resampler")
         if resampler is not None and resampler not in RESAMPLERS:
@@ -290,6 +308,8 @@ class Settings:
             raise ValueError("Unknown de-halo mode")
         if cti is not None and (type(cti) is not int or cti not in DNR_MODES):
             raise ValueError("Unknown CTI mode")
+        if doc_mode is not None and (type(doc_mode) is not int or doc_mode not in DOC_MODES):
+            raise ValueError("Unknown DOC mode")
         if rf_mtf is not None and (type(rf_mtf) is not int or rf_mtf not in RF_MTF_MODES):
             raise ValueError("Unknown RF MTF mode")
         if ire0 is not None and (type(ire0) is not int or ire0 not in IRE0_MODES):
@@ -314,6 +334,10 @@ class Settings:
             raise ValueError("Unknown auto-squeeze mode")
         if edge_mask is not None and (type(edge_mask) is not int or edge_mask not in EDGE_MASK_MODES):
             raise ValueError("Unknown overscan edge mask mode")
+        if auto_detect_standard is not None and type(auto_detect_standard) is not bool:
+            raise ValueError("Unknown auto-detect standard mode")
+        if preferred_ntsc_core is not None and preferred_ntsc_core not in ("ntsc", "direct480"):
+            raise ValueError("Unknown preferred NTSC core")
         with self.lock:
             preference = self.preference if preference is None else preference
             resampler = self.resampler if resampler is None else resampler
@@ -336,6 +360,7 @@ class Settings:
             dnr_c = self.dnr_c if dnr_c is None else dnr_c
             dehalo = self.dehalo if dehalo is None else dehalo
             cti = self.cti if cti is None else cti
+            doc_mode = self.doc_mode if doc_mode is None else doc_mode
             rf_mtf = self.rf_mtf if rf_mtf is None else rf_mtf
             ire0 = self.ire0 if ire0 is None else ire0
             ire0_auto = self.ire0_auto if ire0_auto is None else ire0_auto
@@ -351,6 +376,8 @@ class Settings:
             ttx_mode = self.ttx_mode if ttx_mode is None else ttx_mode
             auto_squeeze = self.auto_squeeze if auto_squeeze is None else auto_squeeze
             edge_mask = self.edge_mask if edge_mask is None else edge_mask
+            auto_detect_standard = self.auto_detect_standard if auto_detect_standard is None else auto_detect_standard
+            preferred_ntsc_core = self.preferred_ntsc_core if preferred_ntsc_core is None else preferred_ntsc_core
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_name(self.path.name + ".tmp")
             try:
@@ -363,12 +390,13 @@ class Settings:
                                    direct480_scan=direct480_scan, direct480_hmode=direct480_hmode,
                                    direct480_aspect=direct480_aspect,
                                    pal_output=pal_output, pal_sd_hmode=pal_sd_hmode, pal_sd_aspect=pal_sd_aspect,
-                                   dnr_y=dnr_y, dnr_c=dnr_c, dehalo=dehalo, cti=cti,
+                                   dnr_y=dnr_y, dnr_c=dnr_c, dehalo=dehalo, cti=cti, doc_mode=doc_mode,
                                    rf_mtf=rf_mtf, ire0=ire0, ire0_auto=ire0_auto, rf_eq=rf_eq, fm_wb=fm_wb,
                                    rfsic=rfsic, yc_align=yc_align, asym_iq=asym_iq,
                                    cfl=cfl, b5_wiener=b5_wiener, osd=osd,
                                    cc_mode=cc_mode, ttx_mode=ttx_mode, auto_squeeze=auto_squeeze,
-                                   edge_mask=edge_mask), f)
+                                   edge_mask=edge_mask, auto_detect_standard=auto_detect_standard,
+                                   preferred_ntsc_core=preferred_ntsc_core), f)
                     f.write("\n")
                     f.flush()
                     os.fsync(f.fileno())
@@ -396,6 +424,7 @@ class Settings:
             self.dnr_c = dnr_c
             self.dehalo = dehalo
             self.cti = cti
+            self.doc_mode = doc_mode
             self.rf_mtf = rf_mtf
             self.ire0 = ire0
             self.ire0_auto = ire0_auto
@@ -411,6 +440,8 @@ class Settings:
             self.ttx_mode = ttx_mode
             self.auto_squeeze = auto_squeeze
             self.edge_mask = edge_mask
+            self.auto_detect_standard = auto_detect_standard
+            self.preferred_ntsc_core = preferred_ntsc_core
 
     def status(self):
         with self.lock:
@@ -433,7 +464,7 @@ class Settings:
                                 pal_output=self.pal_output, pal_sd_hmode=self.pal_sd_hmode,
                                 pal_sd_aspect=self.pal_sd_aspect,
                                 cc_mode=self.cc_mode, ttx_mode=self.ttx_mode, auto_squeeze=self.auto_squeeze, edge_mask=self.edge_mask,
-                                ire0_auto=self.ire0_auto,
+                                doc_mode=self.doc_mode, ire0_auto=self.ire0_auto,
                                 active_analog_resampler=state.get("analog_resampler") if active and (source == "analog" or (source == "ac3" and self.ac3_output == "stereo")) else None,
                                 active_resampler=state.get("resampler") if active and source == "digital" else None,
                                 selected=source if active else None,
@@ -446,7 +477,7 @@ class Settings:
                                 sources={s:dict(available=None, reason=("Selected decoder; track availability not independently qualified" if active and s==source else "Not monitored")) for s in SOURCES})
                 except (OSError, ValueError, KeyError, TypeError):
                     pass
-            return dict(preference=self.preference, resampler=self.resampler, analog_resampler=self.analog_resampler, ac3_output=self.ac3_output, dts_output=self.dts_output, analog_cx=self.analog_cx, analog_channel=self.analog_channel, lip_sync_ms=self.lip_sync_ms, zoom_mode=self.zoom_mode, zoom_vstart=self.zoom_vstart, zoom_vstart_pal=self.zoom_vstart_pal, direct480_scan=self.direct480_scan, direct480_hmode=self.direct480_hmode, direct480_aspect=self.direct480_aspect, pal_output=self.pal_output, pal_sd_hmode=self.pal_sd_hmode, pal_sd_aspect=self.pal_sd_aspect, cc_mode=self.cc_mode, ttx_mode=self.ttx_mode, auto_squeeze=self.auto_squeeze, edge_mask=self.edge_mask, ire0_auto=self.ire0_auto, active_resampler=None, active_analog_resampler=None, selected=None, switching_available=False,
+            return dict(preference=self.preference, resampler=self.resampler, analog_resampler=self.analog_resampler, ac3_output=self.ac3_output, dts_output=self.dts_output, analog_cx=self.analog_cx, analog_channel=self.analog_channel, lip_sync_ms=self.lip_sync_ms, zoom_mode=self.zoom_mode, zoom_vstart=self.zoom_vstart, zoom_vstart_pal=self.zoom_vstart_pal, direct480_scan=self.direct480_scan, direct480_hmode=self.direct480_hmode, direct480_aspect=self.direct480_aspect, pal_output=self.pal_output, pal_sd_hmode=self.pal_sd_hmode, pal_sd_aspect=self.pal_sd_aspect, cc_mode=self.cc_mode, ttx_mode=self.ttx_mode, auto_squeeze=self.auto_squeeze, edge_mask=self.edge_mask, doc_mode=self.doc_mode, ire0_auto=self.ire0_auto, active_resampler=None, active_analog_resampler=None, selected=None, switching_available=False,
                         state="Hardware control not connected",
                         message="Preference saved for future audio switching. Current playback is unchanged.",
                         sources={s: dict(available=None, reason="Not monitored") for s in SOURCES})
@@ -514,11 +545,16 @@ class Server(VideoHardwareMixin, ThreadingHTTPServer):
                  video_cc_path=None,
                  video_wss_path=None,
                  video_health_path=None,
+                 video_doc_path=None,
                  video_zoom_path=None,
                  video_snapshot_path=None,
                  core_firmware_dir=DEFAULT_FIRMWARE_DIR,
                  core_file=DEFAULT_CORE_FILE,
                  core_active_file=DEFAULT_ACTIVE_FILE,
+                 core_switch_script=DEFAULT_SWITCH_SCRIPT,
+                 switch_core_fn=None,
+                 rf_probe_fn=None,
+                 rf_diag_fn=None,
                  reboot_fn=None,
                  audio_ctrl_path=None,
                  audio_telemetry_path=None,
@@ -559,9 +595,11 @@ class Server(VideoHardwareMixin, ThreadingHTTPServer):
         self.video_cc_path = base_sysfs / 'video_cc' if video_cc_path is None else video_cc_path
         self.video_wss_path = base_sysfs / 'video_wss' if video_wss_path is None else video_wss_path
         self.video_health_path = base_sysfs / 'video_health' if video_health_path is None else video_health_path
+        self.video_doc_path = base_sysfs / 'video_doc' if video_doc_path is None else video_doc_path
         self.video_osd_lock = threading.Lock()
         self.video_cc_lock = threading.Lock()
         self.video_health_lock = threading.Lock()
+        self.video_doc_lock = threading.Lock()
         self.auto_ire0_ctrl = AutoIre0Controller(confirm_polls=5, min_blocks_raw=4)
         self.disc_health = DiscHealthLogger(max_samples=7200)
         self._video_health_last = None
@@ -570,8 +608,22 @@ class Server(VideoHardwareMixin, ThreadingHTTPServer):
         self.core_firmware_dir = core_firmware_dir
         self.core_file = core_file
         self.core_active_file = core_active_file
+        self.core_switch_script = core_switch_script
+        self.switch_core_fn = switch_core_fn
+        self.rf_probe_fn = rf_probe_fn
+        self.rf_diag_fn = rf_diag_fn
         self.reboot_fn = reboot_fn
         self.core_lock = threading.Lock()
+        self._rf_probe_lock = threading.Lock()
+        self._core_switching_event = threading.Event()
+        self._core_switch_state = {
+            "switching": False,
+            "target": None,
+            "step": "",
+            "error": "",
+            "reboot_required": False,
+        }
+        self.auto_std_ctrl = AutoStandardController()
         self.video_zoom_lock = threading.Lock()
         self.cc_decoder = Cea608Decoder(channel=self.settings.cc_mode)
         self.ttx_decoder = TeletextDecoder(mode=self.settings.ttx_mode)
@@ -591,12 +643,15 @@ class Server(VideoHardwareMixin, ThreadingHTTPServer):
         self._cached_web_addr_ts = 0.0
         self._osd_last_web_addr = None
         self._osd_last_payload = None
+        self._osd_notice_text = None
+        self._osd_notice_until = 0.0
         self._osd_stop = threading.Event()
         self._osd_thread = None
         self.token = secrets.token_urlsafe(32)
         super().__init__(address, Handler)
         self.restore_video_dnr()
         self.restore_video_cti()
+        self.restore_video_doc()
         self.restore_video_fm_wb()
         self.restore_video_rf_eq()
         self.restore_video_phase2()
@@ -607,6 +662,9 @@ class Server(VideoHardwareMixin, ThreadingHTTPServer):
         self.restore_video_wss()
         self.restore_video_health()
         self.write_audio_ctrl()
+        cinfo = self.fpga_core_info()
+        if cinfo.get("dual_standard_installed") and cinfo.get("live_switch_supported") and self.settings.auto_detect_standard:
+            self.ensure_osd_thread()
 
 
     def server_close(self):
@@ -619,7 +677,220 @@ class Server(VideoHardwareMixin, ThreadingHTTPServer):
         super().server_close()
 
     def fpga_core_info(self):
-        return core_status(self.core_firmware_dir, self.core_file, self.core_active_file)
+        info = core_status(
+            self.core_firmware_dir,
+            self.core_file,
+            self.core_active_file,
+            self.core_switch_script,
+        )
+        if self.switch_core_fn is not None:
+            info["live_switch_supported"] = True
+        with self.core_lock:
+            sw = dict(self._core_switch_state)
+        obs = self.auto_std_ctrl.last_observation
+        info.update({
+            "switching": sw["switching"],
+            "switching_target": sw["target"],
+            "switching_step": sw["step"],
+            "switch_error": sw["error"],
+            "reboot_required": sw["reboot_required"] or (info["pending_reboot"] and not info["live_switch_supported"]),
+            "auto_detect_standard": self.settings.auto_detect_standard,
+            "preferred_ntsc_core": self.settings.preferred_ntsc_core,
+            "last_detected_standard": self.auto_std_ctrl.last_detected_standard,
+            "last_auto_message": self.auto_std_ctrl.last_switch_message,
+            "last_probe": {
+                "standard": obs["standard"],
+                "confidence": obs["confidence"],
+                "f_p5_mhz": obs["f_p5_mhz"],
+                "band_ratio_db": obs["band_ratio_db"],
+            } if obs else None,
+        })
+        return info
+
+    def _capture_busy(self):
+        if self.capture is not None:
+            cap_phase = self.capture.status().get("phase")
+            if cap_phase not in (None, "idle", "ready", "unavailable"):
+                return True
+        return False
+
+    def _stream_replay_busy(self):
+        rt = self.settings.status()
+        if rt.get("rf_source") == "stream":
+            return True
+        if rt.get("selected") is not None and rt.get("rf_source") != "adc":
+            return True
+        try:
+            if int(Path("/sys/module/endgame_rf_dma/refcnt").read_text().strip()) > 0:
+                return True
+        except (OSError, ValueError):
+            pass
+        return False
+
+    def start_live_core_switch(self, target_core: str, *, manual: bool = True, sync: bool = False):
+        """Start (or run synchronously) a ~3 s zero-reboot live FPGA core switch."""
+        if self._capture_busy():
+            raise LiveSwitchError("Wait for active RF capture to finish before switching FPGA core.", busy=True)
+        # Validate core & SHA-256 up front without mutating core_file before live switch succeeds
+        validate_core_target(target_core, firmware_dir=self.core_firmware_dir, verify_sha=True)
+        if self.switch_core_fn is None:
+            info_pre = core_status(self.core_firmware_dir, self.core_file, self.core_active_file, self.core_switch_script)
+            if not info_pre["live_switch_supported"]:
+                write_selected_core(target_core, firmware_dir=self.core_firmware_dir, core_file=self.core_file, verify_sha=False)
+                raise LiveSwitchError("Live switching is not installed on this device; cold reboot required.", reboot_required=True)
+        if manual and is_ntsc_core(target_core) and target_core in ("ntsc", "direct480"):
+            try:
+                self.settings.save(preferred_ntsc_core=target_core)
+            except OSError:
+                pass
+
+        with self.core_lock:
+            if self._core_switch_state["switching"]:
+                raise LiveSwitchError("An FPGA core switch is already in progress.", busy=True)
+            self._core_switching_event.set()
+            self._core_switch_state.update(
+                switching=True,
+                target=target_core,
+                step="Preparing live FPGA core switch…",
+                error="",
+                reboot_required=False,
+            )
+
+        def _on_step(msg: str):
+            with self.core_lock:
+                self._core_switch_state["step"] = msg
+
+        def _run():
+            err_msg = ""
+            reboot_req = False
+            try:
+                # Wait for any in-flight sysfs poll or /dev/endgame-rf-capture auto-probe to close cleanly
+                time.sleep(0.15)
+                with self._rf_probe_lock:
+                    pass
+                if self.switch_core_fn is not None:
+                    self.switch_core_fn(target_core, on_step=_on_step)
+                else:
+                    switch_core_live(
+                        target_core,
+                        firmware_dir=self.core_firmware_dir,
+                        core_file=self.core_file,
+                        active_file=self.core_active_file,
+                        switch_script=self.core_switch_script,
+                        verify_sha=False,  # already verified above
+                        on_step=_on_step,
+                    )
+                _on_step("Restoring picture & audio settings…")
+                if not manual:
+                    lbl = {"ntsc": "NTSC 720p", "direct480": "NTSC 480p/i", "pal": "PAL 720p/576p"}.get(
+                        target_core, target_core.upper()
+                    )
+                    self._osd_notice_text = f"AUTO-SWITCH -> {lbl}"
+                    self._osd_notice_until = time.monotonic() + 5.0
+                self.restore_all_video_after_core_switch()
+                self.auto_std_ctrl.reset_for_switch(
+                    manual=manual,
+                    message=("" if manual else self.auto_std_ctrl.last_switch_message),
+                )
+            except LiveSwitchError as exc:
+                err_msg = str(exc)
+                reboot_req = exc.reboot_required
+                if reboot_req:
+                    try:
+                        write_selected_core(target_core, firmware_dir=self.core_firmware_dir, core_file=self.core_file, verify_sha=False)
+                    except (OSError, ValueError):
+                        pass
+            except Exception as exc:
+                err_msg = str(exc) or "Live FPGA core switch failed."
+                reboot_req = True
+                try:
+                    write_selected_core(target_core, firmware_dir=self.core_firmware_dir, core_file=self.core_file, verify_sha=False)
+                except (OSError, ValueError):
+                    pass
+            finally:
+                with self.core_lock:
+                    self._core_switch_state.update(
+                        switching=False,
+                        target=None,
+                        step="",
+                        error=err_msg,
+                        reboot_required=reboot_req,
+                    )
+                    self._core_switching_event.clear()
+
+        if sync:
+            _run()
+            info = self.fpga_core_info()
+            if info["switch_error"]:
+                raise LiveSwitchError(info["switch_error"], reboot_required=info["reboot_required"])
+            return info
+
+        threading.Thread(target=_run, name="endgame-core-switch", daemon=True).start()
+        return self.fpga_core_info()
+
+    def poll_auto_standard(self):
+        """Non-intrusive background check for NTSC/PAL mismatch on live ADC input."""
+        if not self.settings.auto_detect_standard:
+            return None
+        if self._core_switching_event.is_set() or self._capture_busy():
+            return None
+        if self.ethadc is not None and ethadc_enabled(self.ethadc.path):
+            return None
+        cinfo = core_status(self.core_firmware_dir, self.core_file, self.core_active_file, self.core_switch_script)
+        live_ok = cinfo["live_switch_supported"] or (self.switch_core_fn is not None)
+        if not (cinfo["dual_standard_installed"] and live_ok):
+            return None
+        if self._stream_replay_busy():
+            return None
+
+        video_active = self._video_signal_active()
+        if not self.auto_std_ctrl.should_probe(enabled=True, video_active=video_active):
+            return None
+
+        probe_fn = self.rf_probe_fn or probe_live_rf_standard
+        try:
+            with self._rf_probe_lock:
+                if self._core_switching_event.is_set():
+                    return None
+                obs = probe_fn()
+        except Exception:
+            return None
+        target = self.auto_std_ctrl.observe(
+            obs,
+            active_is_pal=bool(cinfo["is_pal"]),
+            preferred_ntsc_core=self.settings.preferred_ntsc_core,
+            video_active=video_active,
+        )
+        if target and target != cinfo["active"]:
+            try:
+                self.start_live_core_switch(target, manual=False, sync=False)
+                return target
+            except (LiveSwitchError, ValueError, OSError):
+                return None
+        return None
+
+    def rf_diagnostics_snapshot(self, *, std_hint: str | None = None):
+        """Capture a single non-intrusive RF Spectrum + Waveform + Vectorscope snapshot."""
+        if self._core_switching_event.is_set():
+            return 409, {"error": "FPGA core switch is in progress.", "busy": True}
+        if self._capture_busy():
+            return 409, {"error": "RF recording is active; live scopes paused.", "busy": True}
+        if self.ethadc is not None and ethadc_enabled(self.ethadc.path):
+            return 409, {"error": "ETHADC live RF stream is active; live scopes paused.", "busy": True}
+        if self._stream_replay_busy():
+            return 409, {"error": "Ethernet RF replay stream is active; live scopes paused.", "busy": True}
+        hint = std_hint or ("pal" if self.is_pal_active() else "ntsc")
+        diag_fn = self.rf_diag_fn or (lambda h: capture_live_rf_diagnostics(std_hint=h))
+        with self._rf_probe_lock:
+            if self._core_switching_event.is_set():
+                return 409, {"error": "FPGA core switch is in progress.", "busy": True}
+            try:
+                res = diag_fn(hint)
+            except Exception:
+                res = None
+        if res is None:
+            return 503, {"error": "RF diagnostics unavailable (device busy or native library missing).", "busy": False}
+        return 200, res
 
     def schedule_reboot(self):
         if self.reboot_fn is not None:
@@ -728,6 +999,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == '/api/audio-telemetry':
             return self.reply(200, self.server.audio_telemetry())
+        if self.path == '/api/rf-diag' or self.path.startswith('/api/rf-diag?'):
+            code, payload = self.server.rf_diagnostics_snapshot()
+            return self.reply(code, payload)
         if self.path == '/api/ethadc' and self.server.ethadc is not None:
             try:
                 return self.reply(200, self.server.ethadc.status())
@@ -762,7 +1036,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.valid_host():
             return self.reply(403, {"error": "Use the device address"})
-        if self.path not in ("/api/preference", "/api/resampler", "/api/ac3-output", "/api/dts-output", "/api/analog-cx", "/api/analog-channel", "/api/lip-sync", '/api/rf/capture', '/api/rf/discard', '/api/video-rate', '/api/video-zoom', '/api/direct480', '/api/pal-output', '/api/fpga-core', '/api/reboot', '/api/video-edge-mask', '/api/video-auto-squeeze', '/api/video-ire0-auto', '/api/disc-health/reset', '/api/rf-correction', '/api/video-dnr', '/api/video-cti', '/api/video-rf-eq', '/api/video-fm-wb', '/api/video-phase2', '/api/video-preset', '/api/video-deint/reset', '/api/video-osd', '/api/video-cc', '/api/ethadc'):
+        if self.path not in ("/api/preference", "/api/resampler", "/api/ac3-output", "/api/dts-output", "/api/analog-cx", "/api/analog-channel", "/api/lip-sync", '/api/rf/capture', '/api/rf/discard', '/api/video-rate', '/api/video-zoom', '/api/direct480', '/api/pal-output', '/api/fpga-core', '/api/fpga-auto-standard', '/api/reboot', '/api/video-edge-mask', '/api/video-auto-squeeze', '/api/video-ire0-auto', '/api/disc-health/reset', '/api/rf-correction', '/api/video-dnr', '/api/video-cti', '/api/video-doc', '/api/video-rf-eq', '/api/video-fm-wb', '/api/video-phase2', '/api/video-preset', '/api/video-deint/reset', '/api/video-osd', '/api/video-cc', '/api/ethadc'):
             return self.reply(404, {"error": "Not found"})
         if not secrets.compare_digest(self.headers.get("X-Endgame-Token", ""), self.server.token):
             return self.reply(403, {"error": "Reload this device page"})
@@ -973,6 +1247,27 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError:
                         return self.reply(503, {'error': 'Could not persist chroma edge setting'})
                 return self.reply(200, state)
+            if self.path == '/api/video-doc':
+                if (not isinstance(data, dict) or set(data) != {'doc_mode'} or
+                        type(data['doc_mode']) is not int or data['doc_mode'] not in DOC_MODES):
+                    return self.reply(400, {'error': 'Expected doc_mode 0..2'})
+                doc_m = data['doc_mode']
+                path = self.server.video_doc_path
+                with self.server.video_doc_lock:
+                    if self.server.doc_state(path) is None:
+                        return self.reply(409, {'error': 'Dropout concealment control is unavailable'})
+                    try:
+                        path.write_text(f"{doc_m}\n")
+                    except OSError:
+                        return self.reply(503, {'error': 'Dropout concealment write failed'})
+                    state = self.server.doc_state(path)
+                    if state is None or state['requested'] != doc_m:
+                        return self.reply(503, {'error': 'Dropout concealment readback failed'})
+                    try:
+                        self.server.settings.save(doc_mode=doc_m)
+                    except OSError:
+                        return self.reply(503, {'error': 'Could not persist dropout concealment setting'})
+                return self.reply(200, state)
             if self.path == '/api/video-rf-eq':
                 if (not isinstance(data, dict) or set(data) != {'mode'} or
                         data['mode'] not in RF_EQ_MODES):
@@ -1111,6 +1406,17 @@ class Handler(BaseHTTPRequestHandler):
                         if cti_st is None or cti_st['requested'] != p['cti']:
                             return self.reply(503, {'error': 'Preset CTI readback failed'})
                         save_kwargs['cti'] = p['cti']
+                doc_st = None
+                with self.server.video_doc_lock:
+                    if self.server.doc_state(self.server.video_doc_path) is not None:
+                        try:
+                            self.server.video_doc_path.write_text(f"{p['doc_mode']}\n")
+                        except OSError:
+                            return self.reply(503, {'error': 'Preset DOC write failed'})
+                        doc_st = self.server.doc_state(self.server.video_doc_path)
+                        if doc_st is None or doc_st['requested'] != p['doc_mode']:
+                            return self.reply(503, {'error': 'Preset DOC readback failed'})
+                        save_kwargs['doc_mode'] = p['doc_mode']
                 fm_wb_st = None
                 with self.server.video_fm_wb_lock:
                     if self.server.switch_state(self.server.video_fm_wb_path) is not None:
@@ -1186,6 +1492,7 @@ class Handler(BaseHTTPRequestHandler):
                     preset=name,
                     video_dnr=dnr_st,
                     video_cti=cti_st,
+                    video_doc=doc_st,
                     video_rf_eq=rf_eq_st,
                     video_fm_wb=fm_wb_st,
                     video_phase2=p2_st,
@@ -1360,12 +1667,30 @@ class Handler(BaseHTTPRequestHandler):
                         self.server._wss_manual_override = bool(wss_sq and aspect != 2)
                 return self.reply(200, self.server._annotate_zoom_for_core(state))
             if self.path == '/api/fpga-core':
-                if not isinstance(data, dict) or set(data) != {'core'} or not isinstance(data['core'], str):
+                if (not isinstance(data, dict) or not (set(data) <= {'core', 'apply', 'sync'}) or
+                        'core' not in data or not isinstance(data['core'], str)):
                     return self.reply(400, {'error': 'Expected FPGA core name'})
+                apply_mode = data.get('apply', 'reboot')
+                if apply_mode not in ('reboot', 'live'):
+                    return self.reply(400, {'error': 'Expected apply mode live or reboot'})
+                sync_mode = bool(data.get('sync', False))
+                target_core = data['core'].strip()
+                if apply_mode == 'live':
+                    try:
+                        cinfo = self.server.start_live_core_switch(target_core, manual=True, sync=sync_mode)
+                    except LiveSwitchError as exc:
+                        return self.reply(409, {'error': str(exc), 'busy': exc.busy, 'reboot_required': exc.reboot_required})
+                    except FileNotFoundError as exc:
+                        return self.reply(409, {'error': str(exc)})
+                    except ValueError as exc:
+                        return self.reply(400, {'error': str(exc)})
+                    except OSError:
+                        return self.reply(503, {'error': 'Could not switch FPGA core'})
+                    return self.reply(200, cinfo)
                 with self.server.core_lock:
                     try:
                         write_selected_core(
-                            data['core'].strip(),
+                            target_core,
                             firmware_dir=self.server.core_firmware_dir,
                             core_file=self.server.core_file,
                             verify_sha=True,
@@ -1376,8 +1701,24 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(400, {'error': str(exc)})
                     except OSError:
                         return self.reply(503, {'error': 'Could not persist selected FPGA core'})
-                    cinfo = self.server.fpga_core_info()
-                return self.reply(200, cinfo)
+                if is_ntsc_core(target_core) and target_core in ('ntsc', 'direct480'):
+                    try:
+                        self.server.settings.save(preferred_ntsc_core=target_core)
+                    except OSError:
+                        pass
+                return self.reply(200, self.server.fpga_core_info())
+            if self.path == '/api/fpga-auto-standard':
+                if not isinstance(data, dict) or set(data) != {'auto_detect_standard'} or type(data['auto_detect_standard']) is not bool:
+                    return self.reply(400, {'error': 'Expected boolean auto_detect_standard'})
+                try:
+                    self.server.settings.save(auto_detect_standard=data['auto_detect_standard'])
+                except OSError:
+                    return self.reply(503, {'error': 'Could not persist auto-detect setting'})
+                if data['auto_detect_standard']:
+                    self.server.auto_std_ctrl.reset_for_switch(manual=False)
+                    self.server.auto_std_ctrl._cooldown_until = 0.0
+                    self.server.ensure_osd_thread()
+                return self.reply(200, self.server.fpga_core_info())
             if self.path == '/api/reboot':
                 if not isinstance(data, dict) or data:
                     return self.reply(400, {'error': 'Expected empty JSON object'})

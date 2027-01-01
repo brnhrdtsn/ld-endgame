@@ -26,6 +26,7 @@ module tb_comb3d_temporal_doc;
     logic mem_rep[0:WIDTH-1];
     logic mem_sh[0:WIDTH-1];
     logic [3:0] mem_drep[0:WIDTH-1];
+    logic [1:0] mem_vrep[0:WIDTH-1];
 
     logic [19:0] row_data[0:16];
     logic [19:0] cached_c2[0:6];
@@ -33,6 +34,8 @@ module tb_comb3d_temporal_doc;
     logic original_repaired;
     logic original_shallow;
     logic [3:0] donor_repaired;
+    logic [1:0] vert_repaired;
+    logic [1:0] doc_mode = 2'd1;
     logic dup_prev = 1'b0, dup_next = 1'b0;
     logic [16:0] row_valid = 17'h1ffff;
     logic [16:0] row_phase_good = 17'h1ffff;
@@ -47,10 +50,12 @@ module tb_comb3d_temporal_doc;
             original_repaired <= mem_rep[cache_x];
             original_shallow  <= mem_sh[cache_x];
             donor_repaired    <= mem_drep[cache_x];
+            vert_repaired     <= mem_vrep[cache_x];
         end
     end
 
     wire blend_ready, blend_valid, blend_good;
+    wire line_doc_temp_hit, line_doc_spat_hit;
     wire signed [25:0] blend_y;
     wire signed [24:0] blend_c;
     wire [31:0] blend_tag;
@@ -60,13 +65,16 @@ module tb_comb3d_temporal_doc;
         .fast_clk,
         .clk, .reset, .start, .ready,
         .row_data, .cached_c2, .row_valid, .row_phase_good, .row_phase,
-        .original_residual, .original_repaired, .original_shallow, .donor_repaired, .scene_pair_good,
+        .original_residual, .original_repaired, .original_shallow, .donor_repaired,
+        .vert_repaired, .doc_mode, .scene_pair_good,
         .dup_prev, .dup_next,
         .cache_read, .donor_read(), .cache_micro(), .cache_x,
         .out_valid(line_valid), .out_ready(blend_ready),
         .out_y(line_y), .out_c(line_c), .out_good(line_good), .out_pixel(line_pixel),
         .done, .fault, .out_decision, .out_difference_previous, .out_difference_next,
-        .out_scene_region, .out_hd_delta(), .elapsed_clocks
+        .out_scene_region, .out_hd_delta(),
+        .out_doc_temp_hit(line_doc_temp_hit), .out_doc_spat_hit(line_doc_spat_hit),
+        .elapsed_clocks
     );
 
     comb3d_scene_blend blend (
@@ -78,6 +86,10 @@ module tb_comb3d_temporal_doc;
     );
 
     real out_y_ire[0:WIDTH-1], out_c_ire[0:WIDTH-1];
+    logic signed [25:0] out_y_raw[0:WIDTH-1];
+    logic signed [24:0] out_c_raw[0:WIDTH-1];
+    bit out_temp_hit[0:WIDTH-1], out_spat_hit[0:WIDTH-1];
+    int temp_hit_cnt, spat_hit_cnt;
 
     function automatic logic [19:0] pack_q7(input real ire);
         int q7;
@@ -132,12 +144,15 @@ module tb_comb3d_temporal_doc;
             mem_rep[x]  = 1'b0;
             mem_sh[x]   = 1'b0;
             mem_drep[x] = 4'b0000;
+            mem_vrep[x] = 2'b00;
         end
     endtask
 
     task automatic run_one_line(input bit pair_good_flag);
         int got, cyc;
         blend_pair_good = pair_good_flag;
+        temp_hit_cnt = 0; spat_hit_cnt = 0;
+        for (int i = 0; i < WIDTH; i++) begin out_temp_hit[i] = 1'b0; out_spat_hit[i] = 1'b0; end
         while (!ready) @(posedge clk);
         start <= 1'b1;
         @(posedge clk);
@@ -148,11 +163,19 @@ module tb_comb3d_temporal_doc;
             @(posedge clk);
             cyc++;
             if (fault) $fatal(1, "comb3d_board_line fault!");
+            if (line_valid && blend_ready) begin
+                out_temp_hit[line_pixel] = line_doc_temp_hit;
+                out_spat_hit[line_pixel] = line_doc_spat_hit;
+                if (line_doc_temp_hit) temp_hit_cnt++;
+                if (line_doc_spat_hit) spat_hit_cnt++;
+            end
             if (blend_valid) begin
                 int px;
                 px = blend_tag[9:0];
                 out_y_ire[px] = $itor(blend_y) / 4096.0;
                 out_c_ire[px] = $itor(blend_c) / 4096.0;
+                out_y_raw[px] = blend_y;
+                out_c_raw[px] = blend_c;
                 got++;
             end
             if (cyc > 20000) $fatal(1, "timeout waiting for 910 pixels (got %0d)", got);
@@ -193,7 +216,8 @@ module tb_comb3d_temporal_doc;
 
         // =====================================================================
         // TEST 2: Moving scene dropout (t-2=20 IRE, t+2=80 IRE, t=50 IRE;
-        //         spatial repair at x=300..320 is 48 IRE -> MUST fall back to spatial!)
+        //         cur corrupted to 48 IRE -> Spatial ELA rescues to true 50.0 IRE
+        //         when y+/-1 clean, and backs off to 48.0 IRE under multi-line rot!)
         // =====================================================================
         clear_rows(50.0, 10.0, 20.0, 5.0, 80.0, 5.0, 1'b1, 1'b1);
         for (x = 300; x <= 320; x++) begin
@@ -204,10 +228,17 @@ module tb_comb3d_temporal_doc;
             mem_rep[x]    = 1'b1;
         end
         run_one_line(1'b1);
+        err_y = (out_y_ire[312] > 50.0) ? (out_y_ire[312] - 50.0) : (50.0 - out_y_ire[312]);
+        if (err_y > 0.5 || !out_spat_hit[312] || out_temp_hit[312])
+            $fatal(1, "Test 2 moving Spatial ELA DOC failed! Y=%.2f (exp 50.0) spat=%0b temp=%0b",
+                   out_y_ire[312], out_spat_hit[312], out_temp_hit[312]);
+        for (x = 300; x <= 320; x++) mem_vrep[x] = 2'b11; // both y-1 and y+1 also rotted
+        run_one_line(1'b1);
         err_y = (out_y_ire[312] > 48.0) ? (out_y_ire[312] - 48.0) : (48.0 - out_y_ire[312]);
-        if (err_y > 0.5)
-            $fatal(1, "Test 2 moving DOC ghosted! Y=%.2f (expected spatial fallback 48.0)", out_y_ire[312]);
-        $display("[PASS] Test 2: Moving scene safely fell back to spatial Y=%.2f IRE (zero ghosting)", out_y_ire[312]);
+        if (err_y > 0.5 || out_spat_hit[312])
+            $fatal(1, "Test 2 multi-line rot backoff failed! Y=%.2f (exp 48.0) spat=%0b",
+                   out_y_ire[312], out_spat_hit[312]);
+        $display("[PASS] Test 2: Moving scene Spatial ELA restored Y=50.00 IRE (zero ghosting) & multi-line rot backed off cleanly (48.00 IRE)");
 
         // =====================================================================
         // TEST 3: 2:3 Film-cadence 1-sided duplicate!
@@ -445,6 +476,119 @@ module tb_comb3d_temporal_doc;
             $fatal(1, "Test 14 N3 co-sited t+-1 backup DOC failed! Y=%.2f (exp 55), C=%.2f (exp 14)", out_y_ire[312], out_c_ire[312]);
         $display("[PASS] Test 14 (N3): Co-sited t+-1 rescued 24p sandwiched-field scratch (Y=%.2f, C=%.2f)",
                  out_y_ire[312], out_c_ire[312]);
+
+        // =====================================================================
+        // TEST 15 (v1.6.0 ELA): Moving +45 deg & -45 deg diagonal edges + vertical bias!
+        //         t-2=10 IRE, t+2=90 IRE -> motion-vetoed (wy=0).
+        //         +45 deg (/) edge at x=310: up=80 for x>=311, dn=80 for x>=309 -> true y(310)=80!
+        //         Vertical avg would give 50 IRE (30 IRE stair-step!); ELA MUST give 80.0 IRE!
+        //         -45 deg (\) edge at x=510: up=80 for x<=509, dn=80 for x<=511 -> true y(510)=80!
+        //         Flat+1.5 IRE tilt at x=710: +2 IRE vertical bias MUST prefer 0-deg vertical!
+        // =====================================================================
+        clear_rows(20.0, 0.0, 10.0, 0.0, 90.0, 0.0, 1'b1, 1'b1);
+        for (x = 280; x <= 340; x++) begin
+            mem_row[1][x] = pack_q7((x >= 311) ? 80.0 : 20.0);
+            mem_row[2][x] = pack_q7((x >= 310) ? 80.0 : 20.0);
+            mem_row[3][x] = pack_q7((x >= 309) ? 80.0 : 20.0);
+        end
+        for (x = 480; x <= 540; x++) begin
+            mem_row[1][x] = pack_q7((x <= 509) ? 80.0 : 20.0);
+            mem_row[2][x] = pack_q7((x <= 510) ? 80.0 : 20.0);
+            mem_row[3][x] = pack_q7((x <= 511) ? 80.0 : 20.0);
+        end
+        // Vertical bias test at x=710: up(709..711) = [50.0, 50.0, 51.5], dn(709..711) = [51.5, 51.5, 50.0]
+        // d0 = |50.0 - 51.5| = 1.5 IRE (< 2.0 IRE bias!), dp = |51.5 - 51.5| = 0.0 IRE -> vertical avg 50.75 wins!
+        for (x = 690; x <= 730; x++) begin
+            mem_row[1][x] = pack_q7((x >= 711) ? 51.5 : 50.0);
+            mem_row[2][x] = pack_q7(50.75);
+            mem_row[3][x] = pack_q7((x >= 711) ? 50.0 : 51.5);
+        end
+        for (x = 306; x <= 314; x++) begin mem_row[2][x] = pack_q7(0.0); mem_rep[x] = 1'b1; end
+        for (x = 506; x <= 514; x++) begin mem_row[2][x] = pack_q7(0.0); mem_rep[x] = 1'b1; end
+        for (x = 708; x <= 712; x++) begin mem_row[2][x] = pack_q7(0.0); mem_rep[x] = 1'b1; end
+        run_one_line(1'b0);
+        err_y = (out_y_ire[310] > 80.0) ? (out_y_ire[310] - 80.0) : (80.0 - out_y_ire[310]);
+        if (err_y > 1.0 || !out_spat_hit[310])
+            $fatal(1, "Test 15 +45 deg ELA failed at x=310: Y=%.2f (exp 80.0, vert would be 50) spat=%0b", out_y_ire[310], out_spat_hit[310]);
+        err_y = (out_y_ire[510] > 80.0) ? (out_y_ire[510] - 80.0) : (80.0 - out_y_ire[510]);
+        if (err_y > 1.0 || !out_spat_hit[510])
+            $fatal(1, "Test 15 -45 deg ELA failed at x=510: Y=%.2f (exp 80.0, vert would be 50) spat=%0b", out_y_ire[510], out_spat_hit[510]);
+        err_y = (out_y_ire[710] > 50.75) ? (out_y_ire[710] - 50.75) : (50.75 - out_y_ire[710]);
+        if (err_y > 0.25)
+            $fatal(1, "Test 15 +2 IRE vertical bias failed at x=710: Y=%.2f (exp 50.75, diag would be 51.50)", out_y_ire[710]);
+        $display("[PASS] Test 15 (v1.6.0 ELA): Moving +45 deg Y=%.2f, -45 deg Y=%.2f, +2 IRE bias Y=%.2f (spat_hits=%0d)",
+                 out_y_ire[310], out_y_ire[510], out_y_ire[710], spat_hit_cnt);
+
+        // =====================================================================
+        // TEST 16 (v1.6.0 Multi-line rot): Single-clean-neighbor fallback!
+        //         Moving scene (wy=0), y-1 corrupted to 5 IRE WITH vert_repaired[0]=1,
+        //         y+1 clean at 72 IRE (vert_repaired[1]=0), cur corrupted to 10 IRE -> MUST rescue 72.0 IRE!
+        // =====================================================================
+        clear_rows(72.0, 12.0, 15.0, 0.0, 90.0, 0.0, 1'b1, 1'b1);
+        for (x = 300; x <= 324; x++) begin
+            mem_row[1][x] = pack_q7(5.0);
+            mem_c2[1][x]  = pack_q7(0.0);
+            mem_row[2][x] = pack_q7(10.0);
+            mem_c2[0][x]  = pack_q7(0.0);
+            mem_rep[x]    = 1'b1;
+            mem_vrep[x]   = 2'b01; // y-1 is rotted, y+1 is clean!
+        end
+        run_one_line(1'b0);
+        err_y = (out_y_ire[312] > 72.0) ? (out_y_ire[312] - 72.0) : (72.0 - out_y_ire[312]);
+        err_c = (out_c_ire[312] > 12.0) ? (out_c_ire[312] - 12.0) : (12.0 - out_c_ire[312]);
+        if (err_y > 0.5 || err_c > 0.5 || !out_spat_hit[312])
+            $fatal(1, "Test 16 single-clean-neighbor fallback failed: Y=%.2f (exp 72), C=%.2f (exp 12), spat=%0b",
+                   out_y_ire[312], out_c_ire[312], out_spat_hit[312]);
+        $display("[PASS] Test 16 (v1.6.0 Multi-line rot): Ignored rot y-1 and rescued clean y+1 (Y=%.2f, C=%.2f)",
+                 out_y_ire[312], out_c_ire[312]);
+
+        // =====================================================================
+        // TEST 17 (v1.6.0 doc_mode): 0-LSB clean invariance + Off(0) bypass + Heavy Rot(2) shallow ELA!
+        // =====================================================================
+        begin
+            logic signed [25:0] ref_y_m0[0:WIDTH-1];
+            logic signed [24:0] ref_c_m0[0:WIDTH-1];
+            // 17A: Clean pixels (no dropouts) MUST be 0-LSB bit-exact across doc_mode = 0, 1, 2!
+            clear_rows(63.25, 18.5, 63.25, 18.5, 63.25, 18.5, 1'b1, 1'b1);
+            doc_mode = 2'd0; run_one_line(1'b1);
+            if (temp_hit_cnt != 0 || spat_hit_cnt != 0)
+                $fatal(1, "Test 17A clean hits non-zero in Off mode: t=%0d s=%0d", temp_hit_cnt, spat_hit_cnt);
+            for (x = 0; x < WIDTH; x++) begin ref_y_m0[x] = out_y_raw[x]; ref_c_m0[x] = out_c_raw[x]; end
+            doc_mode = 2'd1; run_one_line(1'b1);
+            if (temp_hit_cnt != 0 || spat_hit_cnt != 0)
+                $fatal(1, "Test 17A clean hits non-zero in Normal mode: t=%0d s=%0d", temp_hit_cnt, spat_hit_cnt);
+            for (x = 0; x < WIDTH; x++)
+                if (out_y_raw[x] !== ref_y_m0[x] || out_c_raw[x] !== ref_c_m0[x])
+                    $fatal(1, "Test 17A clean 0-LSB mismatch Normal vs Off at x=%0d", x);
+            doc_mode = 2'd2; run_one_line(1'b1);
+            if (temp_hit_cnt != 0 || spat_hit_cnt != 0)
+                $fatal(1, "Test 17A clean hits non-zero in Heavy Rot mode: t=%0d s=%0d", temp_hit_cnt, spat_hit_cnt);
+            for (x = 0; x < WIDTH; x++)
+                if (out_y_raw[x] !== ref_y_m0[x] || out_c_raw[x] !== ref_c_m0[x])
+                    $fatal(1, "Test 17A clean 0-LSB mismatch Heavy Rot vs Off at x=%0d", x);
+
+            // 17B: doc_mode=0 (Off) completely bypasses static & spatial DOC!
+            clear_rows(70.0, 15.0, 70.0, 15.0, 70.0, 15.0, 1'b1, 1'b1);
+            for (x = 300; x <= 324; x++) begin mem_row[2][x] = pack_q7(20.0); mem_c2[0][x] = pack_q7(0.0); mem_rep[x] = 1'b1; end
+            doc_mode = 2'd0; run_one_line(1'b1);
+            err_y = (out_y_ire[312] > 20.0) ? (out_y_ire[312] - 20.0) : (20.0 - out_y_ire[312]);
+            if (err_y > 0.5 || temp_hit_cnt != 0 || spat_hit_cnt != 0)
+                $fatal(1, "Test 17B Off mode did not bypass DOC! Y=%.2f t=%0d s=%0d", out_y_ire[312], temp_hit_cnt, spat_hit_cnt);
+
+            // 17C: Moving shallow spark (+25 IRE excursion on wy==0): Normal leaves untouched, Heavy Rot rescues via ELA!
+            clear_rows(50.0, 0.0, 15.0, 0.0, 88.0, 0.0, 1'b1, 1'b1);
+            for (x = 300; x <= 320; x++) begin mem_row[2][x] = pack_q7(75.0); mem_sh[x] = 1'b1; end
+            doc_mode = 2'd1; run_one_line(1'b0);
+            if (out_y_ire[310] < 70.0 || out_spat_hit[310])
+                $fatal(1, "Test 17C Normal mode unexpectedly altered moving shallow pixel: Y=%.2f spat=%0b", out_y_ire[310], out_spat_hit[310]);
+            doc_mode = 2'd2; run_one_line(1'b0);
+            err_y = (out_y_ire[310] > 50.0) ? (out_y_ire[310] - 50.0) : (50.0 - out_y_ire[310]);
+            if (err_y > 0.5 || !out_spat_hit[310])
+                $fatal(1, "Test 17C Heavy Rot failed to ELA-rescue moving shallow spark: Y=%.2f spat=%0b", out_y_ire[310], out_spat_hit[310]);
+            doc_mode = 2'd1;
+            $display("[PASS] Test 17 (v1.6.0 doc_mode): 0-LSB clean invariance (0/1/2), Off bypass (Y=20.00), Heavy Rot moving shallow spark (75 -> %.2f IRE, spat_hits=%0d)",
+                     out_y_ire[310], spat_hit_cnt);
+        end
 
         $display("PASS ALL COMB3D TEMPORAL DOC CHECKS");
         $finish;

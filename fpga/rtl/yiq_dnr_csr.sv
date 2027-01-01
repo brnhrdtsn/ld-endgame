@@ -9,9 +9,10 @@
 //   Writes 0x52500000 | (idx[2:0]<<17) | (imag<<16) | coeff_q14[15:0] -> A1 shadow tap write
 //   Writes 0x50320000 | (b5_slope[3:0]<<8) | (b5_en<<4) | (cfl_en<<3) | (asym_iq<<2) | (yc_align<<1) | rfsic_en -> Phase 2 control
 //   Writes 0x5A4D0000 | (zoom_mode[1:0]<<7) | zoom_vstart[6:0] -> Aspect/Zoom (0=4:3, 1=16:9 Letterbox, 2=16:9 Squeeze LD) + vshift (0..120, default 60)
+//   Writes 0x444F0000 | doc_mode[1:0] -> Dropout Concealment mode (0=Off, 1=Normal [default], 2=Heavy Rot)
 //   Readback of RF-EQ/FM-WB status & 256-burst telemetry is exposed via vbi_philips_csr sel=8..13;
 //   Phase 2 status & telemetry (Y/C lag, B5 noise floor, RF-SIC lock/weights) via sel=14..15;
-//   Zoom requested/applied status via sel=16.
+//   Zoom requested/applied status via sel=16; DOC mode & rescue telemetry via sel=22..23.
 // Uses independent ipm_cdc_1clk_sync chains plus a 4-cycle stability filter in
 // core_clk so multi-bit updates cross cleanly with zero CDC bus-skew glitches.
 module yiq_dnr_csr #(
@@ -36,7 +37,8 @@ module yiq_dnr_csr #(
  input wire [1:0] cti_applied = 2'd0,
  output wire [23:0] rf_eq_ctrl_bus,
  output logic [8:0] p2_ctrl_bus,
- output logic [8:0] zoom_ctrl_bus
+ output logic [8:0] zoom_ctrl_bus,
+ output logic [1:0] doc_mode_requested
 );
  logic [9:0] req_bus;
  wire [9:0] req_sync, app_sync;
@@ -111,6 +113,37 @@ module yiq_dnr_csr #(
                          writedata[31:16] == 16'h5A4D &&
                          writedata[15:9] == 7'd0 && writedata[8:7] <= 2'd2 &&
                          ((writedata[6:0] <= ZOOM_VSTART_MAX) || pal_sd_vstart_ok);
+ wire valid_doc_write  = cti_write && !cti_read && byteenable == 4'hF &&
+                         writedata[31:16] == 16'h444F &&
+                         writedata[15:2] == 14'd0 && writedata[1:0] <= 2'd2;
+
+ // DOC mode control bus_clk -> core_clk CDC (0=Off, 1=Normal [default], 2=Heavy Rot)
+ localparam logic [1:0] DOC_INIT = 2'd1;
+ logic [1:0] doc_req_bus;
+ wire  [1:0] doc_req_sync;
+ for (genvar dm = 0; dm < 2; dm++) begin: doc_cdc
+  ipm_cdc_1clk_sync #(.NUM_STAGES(3), .INITIAL_VALUE(DOC_INIT[dm])) u_dm (
+   .clk(core_clk), .async_in(doc_req_bus[dm]), .sync_out(doc_req_sync[dm])
+  );
+ end
+ logic [1:0] doc_req_prev;
+ logic [1:0] doc_stable_cnt;
+ always_ff @(posedge core_clk) begin
+  if (core_reset) begin
+   doc_req_prev       <= DOC_INIT;
+   doc_stable_cnt     <= 2'd0;
+   doc_mode_requested <= DOC_INIT;
+  end else begin
+   doc_req_prev <= doc_req_sync;
+   if (doc_req_sync != doc_req_prev) begin
+    doc_stable_cnt <= 2'd0;
+   end else if (doc_stable_cnt != 2'd3) begin
+    doc_stable_cnt <= doc_stable_cnt + 2'd1;
+   end else begin
+    doc_mode_requested <= doc_req_prev;
+   end
+  end
+ end
 
  // Zoom control bus_clk -> core_clk CDC (9x ipm_cdc_1clk_sync + 4-cycle stability filter)
  // {zoom_mode[1:0], zoom_vstart[6:0]}, reset {2'd0, 7'd60} (NTSC) / {2'd0, 7'd36} (PAL)
@@ -249,6 +282,7 @@ module yiq_dnr_csr #(
    req_bus             <= 10'd0;
    p2_req_bus          <= {4'd4, 5'd0};
    zoom_req_bus        <= ZOOM_INIT;
+   doc_req_bus         <= DOC_INIT;
    rfeq_en_bus         <= 1'b0;
    fm_wb_bus           <= 1'b0;
    rfeq_commit_pend_bus <= 1'b0;
@@ -268,6 +302,7 @@ module yiq_dnr_csr #(
    if (valid_cti_write) req_bus[9:8] <= writedata[1:0];
    if (valid_p2_write)   p2_req_bus   <= {writedata[11:8], writedata[4:0]};
    if (valid_zoom_write) zoom_req_bus <= writedata[8:0];
+   if (valid_doc_write)  doc_req_bus  <= writedata[1:0];
    if (valid_rfeq_ctrl && !cti_waitrequest) begin
     rfeq_en_bus <= writedata[0];
     fm_wb_bus   <= writedata[1];

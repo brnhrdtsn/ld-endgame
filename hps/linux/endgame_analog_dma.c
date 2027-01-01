@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Polling, copied blocks only. No unload/reconfiguration; successful probe pins
- * DMA and MMIO until reboot, including detach and failed/abandoned sessions. */
+/* Polling, copied blocks only. Unloadable only when no FD is open and hardware
+ * confirms DMA quiescence; any quiesce failure permanently pins the module. */
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
@@ -13,6 +13,7 @@
 #include <linux/compat.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/delay.h>
 #include <linux/version.h>
 #include "analog_dma_core.h"
 #include "analog_dma_uapi.h"
@@ -23,10 +24,27 @@ MODULE_PARM_DESC(cached_ring, "Use explicit-sync cacheable DMA storage (experime
 struct an_device {
  struct device *dev;void __iomem *regs;struct resource *region;
  struct miscdevice misc;struct mutex lock;struct an_core core;
- void *cpu;u8 *scratch;dma_addr_t dma;bool opened,online;
+ void *cpu;u8 *scratch;dma_addr_t dma;bool opened,online,pinned;
 };
 static u32 an_rd(void *ctx,unsigned w){struct an_device *d=ctx;return readl(d->regs+4*w);}
 static void an_wr(void *ctx,unsigned w,u32 v){struct an_device *d=ctx;writel(v,d->regs+4*w);readl(d->regs+4);}
+static void an_pin_forever(struct an_device *d){
+ if(!d->pinned){__module_get(THIS_MODULE);d->pinned=true;}
+}
+static int an_wait_quiesced(struct an_device *d,unsigned int timeout_ms){
+ unsigned int i;
+ u32 status,front;
+ an_stop(&d->core);
+ for(i=0;i<=timeout_ms;++i){
+  status=an_read(&d->core,1);
+  front=an_read(&d->core,12);
+  if((status&4u) && !(status&256u) && !(front&2u))
+   return 0;
+  if(i<timeout_ms)
+   usleep_range(1000,2000);
+ }
+ return -EBUSY;
+}
 static int an_open_file(struct inode *inode,struct file *file){
  struct an_device *d=container_of(file->private_data,struct an_device,misc);int ret=0;
  mutex_lock(&d->lock);
@@ -36,7 +54,10 @@ static int an_open_file(struct inode *inode,struct file *file){
 }
 static int an_close_file(struct inode *inode,struct file *file){
  struct an_device *d=file->private_data;mutex_lock(&d->lock);
- if(d->online)an_stop(&d->core);
+ if(d->online && an_wait_quiesced(d,500)){
+  an_pin_forever(d);
+  dev_err(d->dev,"analog DMA failed to quiesce on close; module pinned until reboot\n");
+ }
  d->opened=false;mutex_unlock(&d->lock);return 0;
 }
 static long an_ioctl_file(struct file *file,unsigned cmd,unsigned long arg){
@@ -134,7 +155,7 @@ static int an_probe(struct platform_device *pdev)
 	/* No devm allocations: detach must never implicitly release live DMA. */
 	get_device(d->dev);
 	platform_set_drvdata(pdev, d);
-	dev_info(d->dev, "experimental polling DMA, ring=%pad bytes=%u cached=%u, retained until reboot\n", &d->dma, AN_RING, cached_ring);
+	dev_info(d->dev, "experimental polling DMA, ring=%pad bytes=%u cached=%u\n", &d->dma, AN_RING, cached_ring);
 	return 0;
 free_pool:
  if(cached_ring)dma_free_noncoherent(d->dev,AN_RING,d->cpu,d->dma,DMA_FROM_DEVICE);
@@ -151,14 +172,29 @@ free_state:
 static void an_detach(struct platform_device *pdev)
 {
 	struct an_device *d = platform_get_drvdata(pdev);
+	struct device *dev = d->dev;
+	bool clean;
+
 	misc_deregister(&d->misc);
 	mutex_lock(&d->lock);
-	/* Detach is not evidence of bus quiescence. Retain ALL resources. */
-	if (d->opened)
-		an_stop(&d->core);
+	clean = !d->opened && !d->pinned && an_identity(&d->core) &&
+		(an_wait_quiesced(d, 500) == 0);
 	d->online = false;
 	mutex_unlock(&d->lock);
-	dev_warn(d->dev, "detached; DMA resources quarantined until reboot\n");
+	if (clean) {
+		if (cached_ring)
+			dma_free_noncoherent(dev, AN_RING, d->cpu, d->dma, DMA_FROM_DEVICE);
+		else
+			dma_free_coherent(dev, AN_RING, d->cpu, d->dma);
+		iounmap(d->regs);
+		release_mem_region(d->region->start, resource_size(d->region));
+		put_device(dev);
+		kfree(d->scratch);
+		kfree(d);
+		dev_info(dev, "analog DMA quiesced and detached cleanly\n");
+	} else {
+		dev_warn(dev, "detached; DMA resources quarantined until reboot\n");
+	}
 }
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
 static int an_remove(struct platform_device *pdev)
@@ -183,7 +219,9 @@ static struct platform_driver an_driver = {
 };
 static int __init an_driver_init(void)
 { return platform_driver_register(&an_driver); }
+static void __exit an_driver_exit(void)
+{ platform_driver_unregister(&an_driver); }
 module_init(an_driver_init);
-/* Intentionally no module_exit: even an idle pool remains permanently mapped. */
+module_exit(an_driver_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Experimental endgame analog DMA polling driver (reboot to unload)");
+MODULE_DESCRIPTION("Endgame analog DMA polling driver (quiesce-verified unload)");
