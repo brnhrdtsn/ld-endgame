@@ -1,7 +1,7 @@
 # Modular FPGA Cores & Frozen SoC Shell Contract
 
 > **Why separate FPGA cores instead of stuffing every TV standard and output raster into one image?**
-> The Agilex 5 `A5EB013BB23BE4SCS` fabric is at **94% ALMs / 90% M20K** for the full NTSC 3D comb + Phase 2 PQ + 2:3 IVTC + Direct720 pipeline. Keeping each video standard / raster pipeline as its own clean, timing-closed `.core.rbf` bitstream gives every FPGA core the full 46,800 ALMs, 358 M20Ks, and 188 DSPs without sacrificing picture quality.
+> The Agilex 5 `A5EB013BB23BE4SCS` fabric is at **94% ALMs / 91% M20K** for the full NTSC 3D comb + multi-field DOC + Phase 2 PQ + 2:3 IVTC + Direct720 pipeline. Keeping each video standard / raster pipeline as its own clean, timing-closed `.core.rbf` bitstream gives every FPGA core the full 46,800 ALMs, 358 M20Ks, and 188 DSPs without sacrificing picture quality.
 
 ## 1. Frozen SoC Shell Contract
 
@@ -52,7 +52,7 @@ Instead, FPGA core switching is strictly cold-boot atomic:
 
 ## 4. `direct480` FPGA Core Capabilities (`audio_video_board_direct480` Revision)
 
-Built from the single `fpga/rtl/` source tree (`DIRECT_480 = 1`, `fpga/ip/pixel_pll_27m.ip` @ exact `27.000000 MHz` = `0.000 ppm` `59.940060 Hz`), `direct480` retains **100% of the RF front-end, closed-loop pilot TBC, 240 MHz 5-field 3D comb, Y/C align, and Phase 2 YIQ DNR / De-Halo / CfL** while supporting VBLANK-atomic live switching (`POST /api/direct480`) between:
+Built from the single `fpga/rtl/` source tree (`DIRECT_480 = 1`, `fpga/ip/pixel_pll_27m.ip` @ exact `27.000000 MHz` = `0.000 ppm` `59.940060 Hz`), `direct480` retains **100% of the RF front-end, closed-loop pilot TBC, 240 MHz 5-field 3D comb, multi-field temporal DOC & donor quarantine, Y/C align, and Phase 2 YIQ DNR / De-Halo / CfL** while supporting VBLANK-atomic live switching (`POST /api/direct480`) between:
 
 - **Scan modes:** `720×480p59.94` (`CEA-861D VIC 2/3`, `1×` PR, 2:3 IVTC + 3-field BWDIF v7, 1:1 vertical) and `1440×480i59.94` (`CEA-861D VIC 6/7`, `2×` PR, 1:1 native interlaced field passthrough with automatic 1-field post-track-jump parity re-lock).
 - **Horizontal sampling:** `Rec.601 13.5 MHz` (exact `35:33` 33-phase Q12 Lanczos-2) and `1:1 Raw 4fsc` (centered `720` samples `x = 40..759`, zero horizontal resampling).
@@ -60,7 +60,7 @@ Built from the single `fpga/rtl/` source tree (`DIRECT_480 = 1`, `fpga/ip/pixel_
 
 ## 5. `pal` FPGA Core Capabilities (`audio_video_board_pal` Revision)
 
-Built from the same `fpga/rtl/` source tree (`PAL_MODE = 1`, `PAL_COMB_MODE = 2`, dual-output `pixel_pll_pal_dual.ip` @ `VCO = 2970 MHz` generating exact `74.250000 MHz` + `27.000000 MHz` through a glitch-free `audio_clk_mux`), `pal` provides full 625/50 PAL LaserDisc decoding (`64 µs` line, `4.43361875 MHz` subcarrier, `928 × 576` active raster, `4 × fsc` WLS TBC, **N±2 3D PAL comb** + 3-line fallback, **2:2 film IVTC** + 3-field BWDIF v7, **PAL analog FM stereo** at `683.6 / 1066.4 kHz` + **EFM digital PCM**) with VBLANK-atomic live runtime output switching (`POST /api/pal-output`) across three HDMI rasters:
+Built from the same `fpga/rtl/` source tree (`PAL_MODE = 1`, `PAL_COMB_MODE = 2`, dual-output `pixel_pll_pal_dual.ip` @ `VCO = 2970 MHz` generating exact `74.250000 MHz` + `27.000000 MHz` through a glitch-free `audio_clk_mux`), `pal` provides full 625/50 PAL LaserDisc decoding (`64 µs` line, `4.43361875 MHz` subcarrier, `928 × 576` active raster, `4 × fsc` WLS TBC, **N±2 3D PAL comb** + 3-tier motion-gated temporal DOC & donor quarantine + 3-line fallback, **2:2 film IVTC** + 3-field BWDIF v7, **PAL analog FM stereo** at `683.6 / 1066.4 kHz` + **EFM digital PCM**) with VBLANK-atomic live runtime output switching (`POST /api/pal-output`) across three HDMI rasters:
 
 - **`720p50` (`1280×720p50`, VIC 19 @ `74.250 MHz`):** Q12 Lanczos-2 scaling across **4:3 Normal** (`960×720`), **16:9 Letterbox Zoom** (`1280×720` with vertical pan), and **16:9 Squeeze LD**.
 - **`576p50` (`720×576p50`, VIC 17/18 @ `27.000 MHz`):** Direct 1:1 progressive SD output (`Rec.601 13.5 MHz` Lanczos-2 or `1:1 Raw 4fsc`) via a PAL progressive pair-line source cache (`0` underflows).
@@ -73,11 +73,11 @@ Built from the same `fpga/rtl/` source tree (`PAL_MODE = 1`, `PAL_COMB_MODE = 2`
 
 ```bash
 python3 deploy/package_release.py \
-  --version v1.4.0 \
-  --arm64-dir tmp/arm64 \
-  --core-rbf tmp/v140-cores/ntsc.core.rbf \
-  --fpga-core direct480=tmp/v140-cores/direct480.core.rbf \
-  --fpga-core pal=tmp/v140-cores/pal.core.rbf \
+  --version v1.5.0 \
+  --arm64-dir tmp/arm64-artifacts-v1.5.0 \
+  --core-rbf tmp/v150-cores/ntsc.core.rbf \
+  --fpga-core direct480=tmp/v150-cores/direct480.core.rbf \
+  --fpga-core pal=tmp/v150-cores/pal.core.rbf \
   --out-dir dist/
 ```
 

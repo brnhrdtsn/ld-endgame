@@ -15,7 +15,7 @@ Standalone real-time **NTSC & PAL LaserDisc RF decoder** targeting the **Terasic
   ├─► 17-tap Blind Burst RF Auto-EQ ─► 65-tap Analytic Hilbert BPF ─► Conjugate-Phase FM Demod
   │     ─► RF Audio Sideband Canceller ─► Adaptive 1-fsc RF Dropout Bridge
   │     ─► 30-DSP 5.4 MHz Wideband Post-FM IIR ─► Predicted-Pilot WLS 32-tap Group-Delay TBC
-  │     ─► 240 MHz 12-Slot Full 3D Comb (NTSC 5-field dup-twin aware / PAL N±2 3D + 3L + temporal DOC + Y/C-NR)
+  │     ─► 240 MHz 12-Slot Full 3D Comb (NTSC 5-field dup-twin + multi-field DOC / PAL N±2 3D + 3-tier temporal DOC + Y/C-NR)
   │     ─► Sub-Pixel Y/C Auto-Align ─► Wide-I / Narrow-Q (NTSC) or Rec.601 UV (PAL) Chroma LPF
   │     ─► 240 MHz Adaptive FM Luma DNR (3-line detail guard) + 13-tap Rim-Guided De-Halo + CfL Chroma-SR
   │     ─► 10-bit YCbCr 4:4:4 DDR Framebuffer ─► 2:3 / 2:2 Film IVTC Weave + Per-Row Interlaced / 3-Field BWDIF v7
@@ -37,6 +37,9 @@ Standalone real-time **NTSC & PAL LaserDisc RF decoder** targeting the **Terasic
 ## Key Features
 
 - **RF Front-End & Real-time 3D Comb / TBC (`v1.1.0`):** Blind color-burst 17-tap RF dispersion Auto-EQ (canceling per-disc differential phase), 5.4 MHz wideband post-FM IIR, RF audio sideband canceller, adaptive RF dropout bridge, closed-loop predicted-pilot TBC with WLS 32-tap fractional-delay ROM (`fpga/data/coefficients.bin`, live crosshatch straightness `0.0044 px` RMS), and full 240 MHz 12-slot 3D comb with 2:3 cadence duplicate-field awareness, chroma-guarded VLP, phasor + 1-sided serif rescue, and 5-field Y/C-NR.
+- **Motion-Gated Multi-Field Temporal DOC & Donor Quarantine (`v1.5.0`):** Real-time laser-rot dropout concealment across all three FPGA cores (`ntsc`, `direct480`, `pal`) with 100% bit-exact pass-through on clean pixels:
+  - **NTSC & Direct480 (`comb3d_donor_flags_cache` + `comb3d_board_line`):** `1`-M20K per-pixel donor dropout flag cache tracks dropout status across neighbor fields (`t-2`, `t-1`, `t+1`, `t+2`), quarantining bad temporal donors so neighbor-field dropouts cannot bleed into clean pixels; adds motion-gated exact 2:3 film duplicate-twin DOC, co-sited `t±1` backup DOC, and shallow click healing — cutting live HDMI dropout spikes on heavily rotted discs (*Night of the Living Dead*) by **`-36.4%` to `-43.6%` mean spikes/frame** (up to **`-95.2%`** on individual frames).
+  - **PAL (`pal_n2_comb_worker`):** 3-tier N±2 temporal DOC with chroma-free, phase-jitter-immune motion detection, sin/cos chroma de-rotation, 3-pixel donor quarantine, 8-pixel delayed clean-neighbor EMA history, and vertical-corroborated shallow spark/chroma-click healing.
 - **Chroma & Cleanup Engine (`v1.1.0` / `v1.3.0`):** Vector-edge sub-pixel Y/C delay auto-aligner, asymmetric Wide-I / Narrow-Q chroma demodulation, 13-tap matched-LPF Chroma-from-Luma edge sharpening, **Adaptive FM Luma DNR** (auto-calibrated to each disc's blanking noise floor with a 3-line vertical detail guard), and strictly additive 13-tap rim-guided dark-halo removal.
 - **10-bit Broadcast Deinterlacing, 3-Mode Scaling & VBI Automation (`v1.2.0` / `v1.3.0`):** Full 10-bit YCbCr 4:4:4 DDR framebuffer + scaler path, 2:3 film IVTC weave with per-row 60i detection, 3-field BWDIF v7 fallback (live mode + fallback counter on web UI & OSD), Direct720 Q12 Lanczos-2 + anti-ringing scaling with Bayer dither to 720p59.94 across **3 frame-atomic aspect modes** (**4:3 Normal** `960×720`, **16:9 Letterbox Zoom** `1280×720` with `-60..+60` line vertical subtitle pan, and **16:9 Squeeze LD** anamorphic `480→720`), **Line 20 WSS Auto-Squeeze LD** with live **HDMI AVI InfoFrame** aspect signaling (`4:3` ↔ `16:9`, zero video interruption), **Overscan Edge Mask** (`Off / Light / Med / Heavy`), **Line 21 CEA-608 Closed Captions** (`CC1–CC4` bottom-screen HDMI overlay), and **Auto NTSC-J / US Black-Level (`0 IRE`) detection** + **Disc Health Logger** (`JSON` / `CSV` export).
 - **Full LaserDisc Audio Suite (`v1.2.0` / `v1.3.0`):** Fast `Auto` track probe (`~0.5 s` carrier-absence reject for AC-3 RF & EFM with VBI Lead-In/CAV Still guard), glitch-free 44.1 kHz / 48 kHz muxed MCLK supporting analog FM stereo (Philips VBI-driven CX14 with 3 s dropout holdover + click-free **Dual-Mono / Commentary** routing: `Stereo`, `Left / Ch 1`, `Right / Ch 2`), EFM digital PCM stereo, AC-3 RF (2.0 LPCM with exact `48k→44.0979k` rate matching or 5.1 IEC 61937 bitstream @ 48 kHz), and DTS-LD (2.0 LPCM or 5.1 bitstream, including legacy 1997–1999 14-bit `FSIZE` compatibility), plus click-free **Lip-Sync Delay (`-40..+150 ms`)** across all 4 decoders and **5 Hz live Audio Health / Stereo Peak & RMS VU / CX14 telemetry**.
@@ -113,19 +116,19 @@ https://github.com/user-attachments/assets/86f39d87-70ea-44ce-b122-7c756ee33b0d
 
 ---
 
-## Verified FPGA Fit & Signoff (`v1.4.0`, 2026-12-29)
+## Verified FPGA Fit & Signoff (`v1.5.0`, 2027-01-01)
 
 Canonical project: [`fpga/audio_video_board.qpf`](fpga/audio_video_board.qpf) (Quartus Prime Pro **26.1.1**, 100% relative paths, zero redistributed Intel/Altera generated RTL — see [`fpga/README.md`](fpga/README.md) and [`docs/fpga-cores.md`](docs/fpga-cores.md)). All three cores pass **`0.000 ns` TNS** across every clock domain, **`0 / 34` High DRC**, **`0 / 7` Expanded CDC (`signoff.tcl`)**, and preserve the exact frozen **HPS IO Hash `2C6BA7E8...`**:
 
 | Metric (`A5EB013BB23BE4SCS`) | `ntsc` (`720p59.94`, `SEED 29`) | `direct480` (`480p/480i`, `SEED 29`) | `pal` (`720p/576p/576i`, `SEED 32`) | Device Limit |
 |---|---|---|---|---|
-| ALMs | 43,700 (93%) | 43,013 (92%) | 40,776 (87%) | 46,800 |
-| LABs | 4,680 (100%) | 4,651 (99%) | 4,589 (98%) | 4,680 |
-| M20K RAM blocks | 322 (90%) | 313 (87%) | 308 (86%) | 358 |
-| Physical DSP Blocks Needed | 153 (81%) | 147 (78%) | 147 (78%) | 188 |
+| ALMs | 43,848 (94%) | 43,069 (92%) | 42,181 (90%) | 46,800 |
+| LABs | 4,675 (100%) | 4,668 (100%) | 4,653 (99%) | 4,680 |
+| M20K RAM blocks | 326 (91%) | 317 (89%) | 309 (86%) | 358 |
+| Physical DSP Blocks Needed | 153 (81%) | 147 (78%) | 148 (79%) | 188 |
 | IOPLLs | 7 | 7 | 7 | 11 |
-| Worst setup slack (all clocks) | `+0.151 ns` (`240 MHz`) | `+0.186 ns` (`240 MHz`) | `+0.064 ns` (`hdmi_capture`; `+0.275 ns` @ `240 MHz`) | `≥ 0.000 ns` (`0.000 ns` TNS) |
-| Hold / Recovery / Removal / MPW | `0.000 / +4.025 / +0.085 / +0.220 ns` | `0.000 / +3.936 / +0.051 / +0.220 ns` | `0.000 / +4.126 / +0.043 / +0.220 ns` | `≥ 0.000 ns` (`0.000 ns` TNS) |
+| Worst setup slack (all clocks) | `+0.155 ns` (`240 MHz`) | `+0.168 ns` (`240 MHz`) | `+0.104 ns` (`hdmi_capture`; `+0.303 ns` @ `240 MHz`) | `≥ 0.000 ns` (`0.000 ns` TNS) |
+| Hold / Recovery / Removal / MPW | `0.000 / +4.257 / +0.160 / +0.220 ns` | `0.000 / +4.641 / +0.012 / +0.220 ns` | `0.000 / +3.919 / +0.032 / +0.220 ns` | `≥ 0.000 ns` (`0.000 ns` TNS) |
 | DRC / Expanded CDC (`signoff.tcl`) | `0/34` High · `0/7` CDC | `0/34` High · `0/7` CDC | `0/34` High · `0/7` CDC | `0` violations |
 | HPS IO Hash & Cold Boot | `2C6BA7E8...` · `fpga0=operating` | `2C6BA7E8...` · `fpga0=operating` | `2C6BA7E8...` · `fpga0=operating` | Frozen match |
 
@@ -175,7 +178,7 @@ python -m host.tcp_recording --bind 127.0.0.1 --port 9900 --output-dir ./capture
 ## Quick Start & Regression Tests
 
 ### 1. Production RTL Simulation + HPS/Host Python Tests (Windows + Questa FSE)
-Runs all **72 self-checking Questa testbenches** against `fpga/rtl/` (NTSC, Direct 480p/480i, PAL 720p50/576p50/576i50, N±2 3D comb, 2:3 & 2:2 IVTC, BWDIF, Teletext/WSS/CC) plus **202 Windows Python unit tests**:
+Runs all **65 self-checking Questa testbenches** against `fpga/rtl/` (NTSC, Direct 480p/480i, PAL 720p50/576p50/576i50, N±2 3D comb, multi-field temporal DOC & donor quarantine, 2:3 & 2:2 IVTC, BWDIF, Teletext/WSS/CC) — omit `-ProductionOnly` to also run all **202 Windows Python unit tests**:
 ```powershell
 ./scripts/run_sim.ps1 -ProductionOnly
 ```
@@ -191,7 +194,7 @@ python -m unittest scripts.test_hdmi_pq_metrics -v
 ```
 
 ### 4. Linux Drivers, C/C++ UBSan, Native Libs & ARM64 Kernel Modules (Linux / WSL)
-Runs 6 C driver/ring UBSan suites, 2 UAPI header checks, 7 C++20 audio/DMA UBSan suites (+ AC-3 RF & DTS-LD UBSan suites), native `ethadc_packets.so` / `rf_live_pack.so` builds + 108 POSIX Python tests, and (when `KDIR` is set) `W=1 -Werror` out-of-tree ARM64 `.ko` builds:
+Runs 6 C driver/ring UBSan suites, 2 UAPI header checks, 7 C++20 audio/DMA UBSan suites (+ AC-3 RF & DTS-LD UBSan suites), native `ethadc_packets.so` / `rf_live_pack.so` builds + 113 POSIX Python tests, and (when `KDIR` is set) `W=1 -Werror` out-of-tree ARM64 `.ko` builds:
 ```sh
 bash scripts/check_linux_driver.sh
 # With the pinned Terasic DE25 ARM64 kernel tree (hps/linux/de25-bsp.json):
